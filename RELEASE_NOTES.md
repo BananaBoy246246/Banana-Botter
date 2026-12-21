@@ -1,32 +1,30 @@
-# Banana Botter v1.2.0
+# Banana Botter v1.3.0
 
 Self-contained, ultra-obfuscated release for Gorilla Tag (`YellowBotMenu.dll`, `BotEngine.exe`, and one-click `BananaBotterInstaller.exe`). No saved accounts or personal data are included.
 
 ```diff
+FIXED:
++ Fixed --ultra obfuscated YellowBotMenu.dll Unity 6 Mono JIT OverflowException crash so the menu loads cleanly in-game
++ Fixed Stealth Snowball from My Hand remote visibility on unmodded clients (safe server timestamp, reliable throwable arming, scale range guard & dual-hand anchor)
++ Fixed Console ServerData asset URL alignment (assets-url / custom-assets-url) so remote console items load properly
++ Fixed Forest Train SizeChanger detection and enabled unmodded-visible Train Shrink sync pulse for both player and bots
+
 ADDED:
-+ One-click BananaBotterInstaller.exe (auto-detects Gorilla Tag, installs BepInEx 5 x64 if missing, installs plugin & BotEngine to Downloads, checks VC++/.NET runtimes)
-+ Stealth Hand Blaster (hidden bots fire custom-tinted snowballs smoothly from your hand)
-+ In-Stump VR Headset portal FX burst & loop (menu user + bots)
-+ Native GTFX Suite: Geode Crystal Crack, Surface Hand-Tap particles/audio, Snow Burst Aura, Water Ripple Aura & Lightshow Combo
-+ Dual-protocol Console networking (Event 68 + 69) with late-joiner sync & menu-color user detection
-+ Floating GTConsole-style Admin Nameplates, stacked live screen notification feed & Stump Console Status Board
-+ Ultra obfuscation (--ultra) across YellowBotMenu.dll, BotEngine.exe & BananaBotterInstaller.exe
++ Hyper-Speed Friendship Bracelet Particle Spam [BETA] (alternating L/R break+appear burst for bots & player)
++ Quest Score Badge Counter [BETA] (100 / 999 / 9999 / Live Counter via RPC_UpdateQuestScore)
++ Ranked Tier Badge Flex [BETA] (Bronze through Max 4000 ELO / Cycle Tiers via RPC_UpdateRankedInfo)
++ High-Five / Fist-Bump Fireworks Ring [BETA] (Mode 105 paired ring triggering vanilla hand explosions)
++ Lobby-Wide Snow Burst Wave & Snow Burst Target Gun [BETA] (Event 3 subcode 6 snow-puff gun & lobby ripple)
++ Critters Zone FX Spawner [BETA] (authority-safe Stun Explosion, Noise Maker, Sticky Deploy & Sticky Pop)
 
 CHANGED:
-+ Upgraded HeavyObfuscator --ultra (12 string vault decoders, 10 call-proxy classes, 92% call proxying, deeper CFLOW, 3-key constant mutation, 120 decoy classes)
-+ Improved Lightning Strike & Admin Laser to dual-layer beams with hit sparks and thunder tap audio
-+ Expanded asset-* console commands (settransform, submove, smoothtp, settext, setvideo, settexture, setvolume, destroycolliders)
-
-FIXED:
-+ Train Shrink now stays small with zero teleporting or snap-back flicker
-+ Wired previously stubbed remote console handlers (holotext, beacon, beacon_clear, holdablefx, fireworks, badge-icon)
-+ Fixed mute/unmute to sync with Gorilla Tag scoreboard mute buttons and setfog/resetfog to drive ZoneShaderSettings
-+ Cleaned up unused shrink-pulse state fields in BotEngine
++ Moved all FX spam tools and Hoverboard controls into the Beta tab
++ Upgraded Water Splash FX to Gorilla Tag max safe scale (1.0 scale, 0.5 radius)
++ Expanded Surface Hand-Tap FX to 10 surfaces (Snow, Ice, Crystal, Water, Metal, Wood, Leaves, Glass, Trampoline, Stone + Cycle All) at full particle intensity
 
 REMOVED:
-- Shrink teleport/pulse cycling and snap-back timers
-- Unrequested fake muzzle flash and non-repo placeholder admin guns
-- Legacy cluttered buttons on the wrist hand GUI
+- Stump Console Status Board and In-Stump VR Headset FX
+- SHA256SUMS.txt from GitHub releases
 ```
 
 ## Downloads

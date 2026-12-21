@@ -29,8 +29,5 @@ REMOVED:
 - Legacy cluttered buttons on the wrist hand GUI
 ```
 
-## Downloads & Verification
-Attach/download `BananaBotterInstaller.exe`, `YellowBotMenu.dll`, `BotEngine.exe`, and `SHA256SUMS.txt` from this release. Verify integrity in PowerShell:
-```powershell
-Get-FileHash .\BananaBotterInstaller.exe, .\YellowBotMenu.dll, .\BotEngine.exe -Algorithm SHA256
-```
+## Downloads
+Download `BananaBotterInstaller.exe`, `YellowBotMenu.dll`, and `BotEngine.exe` from this release.

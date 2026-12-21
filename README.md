@@ -43,7 +43,6 @@ REMOVED:
 - **`BananaBotterInstaller.exe`** -- Self-contained one-click Windows quick installer.
 - **`YellowBotMenu.dll`** -- BepInEx plugin for Gorilla Tag (`netstandard2.1`), with embedded live event assets and ultra obfuscation.
 - **`BotEngine.exe`** -- Self-contained Windows x64 bot engine with all 412+ emotes, built-in soundboard MP3s, and required native runtime libraries compiled inside.
-- **`SHA256SUMS.txt`** -- SHA-256 verification checksums for all release binaries.
 - **`RELEASE_NOTES.md`** -- Full changelog for the latest release (see the **Releases** tab to download the binaries).
 
 ## Install & Run
@@ -60,9 +59,3 @@ REMOVED:
 ## Controls
 - **PC:** Press **`Insert`** to open/close the in-game menu overlay.
 - **VR:** Use the controller chord configured in the menu to open/close, poke or laser-point to click buttons, and grab the separate pulled-out keyboard when typing.
-
-## Verification
-Compare downloaded files against `SHA256SUMS.txt`:
-```powershell
-Get-FileHash .\BananaBotterInstaller.exe, .\YellowBotMenu.dll, .\BotEngine.exe -Algorithm SHA256
-```

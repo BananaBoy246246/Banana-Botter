@@ -1,30 +1,21 @@
-# Banana Botter v1.3.0
+# Banana Botter v1.4.0
 
 Self-contained, ultra-obfuscated release for Gorilla Tag (`YellowBotMenu.dll`, `BotEngine.exe`, and one-click `BananaBotterInstaller.exe`). No saved accounts or personal data are included.
 
 ```diff
 FIXED:
-+ Fixed --ultra obfuscated YellowBotMenu.dll Unity 6 Mono JIT OverflowException crash so the menu loads cleanly in-game
-+ Fixed Stealth Snowball from My Hand remote visibility on unmodded clients (safe server timestamp, reliable throwable arming, scale range guard & dual-hand anchor)
-+ Fixed Console ServerData asset URL alignment (assets-url / custom-assets-url) so remote console items load properly
-+ Fixed Forest Train SizeChanger detection and enabled unmodded-visible Train Shrink sync pulse for both player and bots
++ Fixed Golden Sparkles (My Gold Pulse & Bots Gold Pulse [BETA]) visibility on local and remote rigs (MirrorOnly layer fix, particle clear-before-replay, CosmeticsController sync trigger & safe replay cadence)
 
 ADDED:
-+ Hyper-Speed Friendship Bracelet Particle Spam [BETA] (alternating L/R break+appear burst for bots & player)
-+ Quest Score Badge Counter [BETA] (100 / 999 / 9999 / Live Counter via RPC_UpdateQuestScore)
-+ Ranked Tier Badge Flex [BETA] (Bronze through Max 4000 ELO / Cycle Tiers via RPC_UpdateRankedInfo)
-+ High-Five / Fist-Bump Fireworks Ring [BETA] (Mode 105 paired ring triggering vanilla hand explosions)
-+ Lobby-Wide Snow Burst Wave & Snow Burst Target Gun [BETA] (Event 3 subcode 6 snow-puff gun & lobby ripple)
-+ Critters Zone FX Spawner [BETA] (authority-safe Stun Explosion, Noise Maker, Sticky Deploy & Sticky Pop)
++ Custom Projectile Color [BETA] with 11 modes (Match Bot Color, Custom RGB, Rainbow, White, Banana Gold, Crimson Fire, Electric Cyan, Toxic Lime, Hot Pink, Midnight Purple, Strobe Random) and live RGB picker across bot launchers, Mode 5 Stealth From My Hand (hidden blaster), held throwables, local throws, and Impact Burst
++ 19 Unmodded-Visible World FX [BETA] (Status Particle Aura, Gold Wave Choreography, Quest Points Chime, Magic Cauldron Splash, Self-Only Instrument Riff, Ambient Hand-Tap Beatbox, Stilt Tap Sparkles, VStump Teleport VFX, Free Kiosk Celebration, Material Cycler Wave, Ballista Fire, Barrel Cannon Blast, Whack-a-Mole Start, Non-Cosmetic Hand Item Flash, authority-guarded Guardian Shockwave, authority-guarded Soda Bubble Burst, Tappable Crystal Idol Pulse, Flag Color Cycle, Rainbow Impact Burst)
++ New Bot Construct Modes: Bot Escalator / Staircase, 3D Rotating Cube Cage, Bot Swarm Wings, and Bot Giant Hand Puppet
++ Mini-Map Bot Radar (VR wrist / PC corner), Floating Mini HUD Bar, and 3rd-Person Multi-Bot PiP Mosaic Camera
++ 5 New Material Menu Themes (Obsidian Gold, Netherite Ember, Prismarine Ocean, Amethyst Crystal, Bamboo Moss)
++ Direct-URL Cinema Screen support (including authenticated streaming sessions via host browser), Bot Music DJ & Beat-Sync FX, Browser BotDeck Remote Control Server, and Installer Diagnostics ZIP export
 
 CHANGED:
-+ Moved all FX spam tools and Hoverboard controls into the Beta tab
-+ Upgraded Water Splash FX to Gorilla Tag max safe scale (1.0 scale, 0.5 radius)
-+ Expanded Surface Hand-Tap FX to 10 surfaces (Snow, Ice, Crystal, Water, Metal, Wood, Leaves, Glass, Trampoline, Stone + Cycle All) at full particle intensity
-
-REMOVED:
-- Stump Console Status Board and In-Stump VR Headset FX
-- SHA256SUMS.txt from GitHub releases
++ Expanded BotEngine self-test verification suite to 101 passing checks
 ```
 
 ## Downloads

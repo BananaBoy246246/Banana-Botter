@@ -1,28 +1,36 @@
-﻿# Banana Botter -- Photon Bots & Console Menu for Gorilla Tag
+# Banana Botter -- Photon Bots & Console Menu for Gorilla Tag
 
 Self-contained, ultra-obfuscated release package for **Gorilla Tag** with **no saved accounts** and **no personal data**.
 
-## Latest Updates (v1.4.1)
+## Latest Updates (v1.5.0)
 
 ```diff
 ADDED:
-+ Custom Menu Backdrop Image: drop any PNG/JPG into BananaBotMenu\Backdrops\ for a subtle translucent menu background alongside all 28 built-in themes
-+ Live Backdrop Opacity, Dim, and 5-level Blur sliders (Off / Soft / Frosted / Dreamy / Heavy) with instant 0ms opacity/dim updates, aspect-fill cropping, SDF rounded corners, and optional Left/Right Arc Wing mirroring
-+ In-menu Backdrops folder quick-open button, live Refresh button, and bounded texture cache cleanup
++ Fake Ghost BEES (Mode 9) + 1-Tap Preset: arms-back nose-first glide, synchronized hovering row, tight converging face dive-swoops, high sky spiral, eerie upright perch stare, bright Bee Yellow theme, and 'BEE' nickname preset
++ Massive Floating Gorilla Tag Hand (Mode 109): chunky floating Gorilla Tag hand in the air mirroring your real hand delta, rotation, and live Thumb / Index / Grip finger curls, plus Right / Left / Dual Both Hands, Scale, and Air Height controls
++ 31 Beta World, Stage, Toy, Ghost Reactor & Super Infection FX features under new Band & Stage, Ghost & SI, and Toys & Props chips (Paper Plane Squadron, Artillery Cannon, Photo Booth, Social Camera Director, Arcade Cabinet, GR Flash/Lantern/Shield, SI Zipline/Wing/Teleporter/Dash Yo-Yo, Spinner Turbo, Metro Spotlights, Bubble & Cloud Parade, Party Horn & Wizard Staff, Wearable State Lightshow, Guitar & Drum Jam Band, Toy Car Fleet, Fishing & Fish Flock, Butterfly & Bee Swarm Director, Kite & Pinwheel Wind, Shopping Cart Derby, Second-Look Skeleton, X-Ray Skeleton, Ghost Pal, Battery Charger Crank, ID Card Scanner, Geode ATM & Builder Kiosk visual sparkle, Flag Cauldron Wave, Voting Card Applause, Finger Flag Twirl, and World Clock Sweep)
++ 8 New Bot Formation Modes (Modes 112-119): Arcade Cabinet Squad, Ghost Shield Phalanx, Bubble & Cloud Parade, Shopping Cart Convoy, Cheer & Voting Squad, Zero-G Orbital Sphere, Parachute Drop Squad, and Prop Hunt Freeze Statues
++ All-Map SizeChanger Scanner (auto-scans SizeChanger & NativeSizeVolume masks in the loaded map), Size-Reactive Movement, Zero-G & Radial Planet Gravity, Max-Slip Ice Skating / Super-Sticky Climb, Bubble Gum Pop, Hand FX & Sticky Slap, Parachute & Paintbrawl Balloons, and Prop Hunt & Material Mirror FX
++ Networked World & Rig Suite: High-Five / Fist-Bump Greeters (Mode 110), Bot Rope Swing Orchestra (Mode 111), Player Effect & Balloon Pop Guns, Giant Growing Snowballs, Monke Blocks Paint & BuilderResizeWatch Size, RC Bumper, Ghost Lab Doors, and Owner-Only SS Size Changer (VR Right Trigger Grow / Grip Shrink / A Reset) + Bot Scale Orchestra
+
+FIXED:
++ Fixed Golden Sparkles (My Gold Pulse / Bots Gold Pulse / Gold Wave) reflection access and local particle visibility
++ Hardened BotEngine & YellowBotMenu with 105 passing isolated selftests (Selftests #1-#89) and zero compiler warnings
 
 CHANGED:
-+ MenuPaths automatically creates BananaBotMenu\Backdrops\ on startup
++ Organized Beta tab with dedicated Band & Stage, Ghost & SI, and Toys & Props filter chips
 ```
 
 ## Highlights
 - **One-Click Quick Installer (`BananaBotterInstaller.exe`)** -- Auto-detects Gorilla Tag (Steam & Oculus), installs official BepInEx 5 (x64) if missing, copies `YellowBotMenu.dll` into `BepInEx\plugins\`, extracts `BotEngine.exe` + `Accounts\` into `Downloads\BananaBotter\`, checks/installs missing runtimes (VC++ 2015-2022 x64 / .NET 8), exports diagnostics ZIP packages, and optionally creates a Desktop shortcut.
-- **Custom Projectile Color [BETA]** -- 11 color modes plus a live RGB picker wired into all bot projectile launchers, Mode 5 Stealth From My Hand (hidden blaster), held throwables, local throws, and Impact Burst.
+- **Fake Ghost BEES (Mode 9) & Massive Floating Gorilla Hand (Mode 109)** -- 4-phase arms-back nose-first Ghost BEES choreography with a 1-tap bright yellow `BEE` preset, plus a floating chunky Gorilla Tag hand mirroring your real hand position, rotation, and live Thumb/Index/Grip finger curls (Right, Left, or Dual Both Hands).
+- **119+ Bot Formations & Construct Modes** -- Orbit, Follow, Walk Sim, Bipedal Linked Monke, Centaur, Mech, Sky Dragon, Punch Mod (Ragdoll), Wall-Climb Parkour, Rope Swing Orchestra, Moving Platform Ride, High-Five / Fist-Bump Greeters, Arcade Cabinet Squad, Ghost Shield Phalanx, Bubble & Cloud Parade, Shopping Cart Convoy, Cheer & Voting Squad, Zero-G Orbital Sphere, Parachute Drop Squad, Prop Hunt Freeze Statues, AI voice chat & trivia host, and more.
+- **31+ Stage, Toy, Ghost Reactor & Super Infection FX [BETA]** -- Organized under dedicated `Band & Stage`, `Ghost & SI`, and `Toys & Props` chips with rate-limited cached-reflection triggers and loops.
+- **All-Map SizeChanger Scanner & Rig Modifiers** -- Auto-discovers `SizeChanger` and `NativeSizeVolume` masks in loaded maps, plus Size-Reactive Movement, Zero-G & Radial Planet Gravity, Max-Slip Ice Skating / Super-Sticky Climb, Bubble Gum Pop, Hand FX & Sticky Slap, Parachute & Paintbrawl Balloons, Prop Hunt & Material Mirror FX, and Owner-Only SS Size Changer + Bot Scale Orchestra.
+- **Custom Projectile Color [BETA] & Stealth Hand Blaster** -- 11 color modes plus a live RGB picker wired into all bot projectile launchers, Mode 5 Stealth From My Hand, held throwables, local throws, and Impact Burst.
 - **412+ Emotes & Dances** -- Full `fn`, `atlasemotes` (with 3D body rotations), and `colossalemotes` built straight into `BotEngine.exe`, plus bundled soundboard audio and Bot Music DJ with beat-sync FX.
-- **100+ Bot Formations & Construct Modes** -- Orbit, Follow, Walk Sim, Bipedal Linked Monke, Centaur, Mech, Sky Dragon, Punch Mod (Ragdoll), Wall-Climb Parkour, Rope Swing, Moving Platform Ride, High-Five Fireworks Ring, Bot Escalator / Staircase, 3D Rotating Cube Cage, Bot Swarm Wings, Bot Giant Hand Puppet, AI voice chat & trivia host, and more.
-- **Stealth Hand Blaster** -- Bots tuck hidden underground within native Gorilla Tag validation range (`< 4.0m`) and fire staggered custom-tinted snowballs smoothly straight from your hand.
-- **Unmodded-Visible World FX [BETA] Suite** -- Golden Sparkles (fixed for local & remote rigs), Status Particle Aura, Gold Wave Choreography, Quest Points Chime, Magic Cauldron Splash, Self-Only Instrument Riff, Ambient Hand-Tap Beatbox, Stilt Tap Sparkles, VStump Teleport VFX, Free Kiosk Celebration, Material Cycler Wave, Ballista Fire, Barrel Cannon Blast, Whack-a-Mole Start, Non-Cosmetic Hand Item Flash, authority-guarded Guardian Shockwave & Soda Bubble Burst, Tappable Crystal Idol Pulse, Flag Color Cycle, Rainbow Impact Burst, Hyper-Speed Friendship Bracelet Particle Spam, Quest Score Badge Counter, Ranked Tier Badge Flex, Snow Burst Wave & Target Gun, Water Splash FX, and 10-surface Hand-Tap FX.
-- **HUD, Camera, Themes & Custom Backdrops** -- Mini-Map Bot Radar (VR wrist / PC corner), Floating Mini HUD Bar, 3rd-Person Multi-Bot PiP Mosaic Camera, 28 themes (including Obsidian Gold, Netherite Ember, Prismarine Ocean, Amethyst Crystal, Bamboo Moss), Custom Studio, and **Custom Menu Backdrop Images** (`BananaBotMenu\Backdrops\` with live opacity/dim/blur sliders and optional Arc Wing mirroring).
-- **Remote Control & Cinema Screen** -- Browser BotDeck Remote Control Server, direct-URL Cinema Screen (including authenticated streaming sessions via host browser), and Dual-Protocol Console (`Event 68 + 69`).
+- **HUD, Camera, Themes & Custom Backdrops** -- Mini-Map Bot Radar (VR wrist / PC corner), Floating Mini HUD Bar, 3rd-Person Multi-Bot PiP Mosaic Camera, 28 themes, Custom Studio, and Custom Menu Backdrop Images (`BananaBotMenu\Backdrops\`).
+- **Remote Control & Cinema Screen** -- Browser BotDeck Remote Control Server, direct-URL Cinema Screen, and Dual-Protocol Console (`Event 68 + 69`).
 
 ## Files
 - **`BananaBotterInstaller.exe`** -- Self-contained one-click Windows quick installer.

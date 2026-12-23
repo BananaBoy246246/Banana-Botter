@@ -2,27 +2,24 @@
 
 Self-contained, ultra-obfuscated release package for **Gorilla Tag** with **no saved accounts** and **no personal data**.
 
-## Latest Updates (v1.8.0)
+## Latest Updates (v1.9.0)
 
 ```diff
-FIXED:
-+ VR stereo visibility for 3D admin held items, guns, and props (forced Default layer 0 across children and URP/UberShader shader remap preserving textures and colors)
-+ Continuous 3D gun firing, animation restart from frame 0, sequence-safe pistol reset, pitch-jittered audio fallbacks, and throttled Event 68/ConsoleU gun animation + sound sync
-+ Cross-menu Event 68 wire formats (setmaterial, setfog, weather, platf, togglemenu, asset-spawn prefab resolution), full-room broadcast on Filter 0, boosted fling velocity, and Photon outgoing flushes
-+ Overhead symbol reflection initialization order and full-RGB sprite overlay shader fix
-+ Verified 110/110 isolated BotEngine selftests and Installer selftests with zero warnings in HeavyObfuscator and Banana_Botter_Menu.dll
-
 ADDED:
-+ DTASLOI-Free mod checker integration (seeded public database + live startup refresh, passive Event 63/100/135/136 and 53/74 scanners, color-coded flagged vs utility mods in Lobby Inspector and Minecraft nametags, Flagged Menu Join Toast)
-+ Public Overhead Mod-Menu Symbols (with DTASLOI, Gemstone, Flagged, Hamburbur, ii Stupid, ii Reborn & more), Official GT Rare Badges + Join Toast, Room & Mod Summary HUD, 3D Box ESP, Tracers, Skeleton ESP, Hand-Tap Gamesense Rings, and Ghost Reactor ESP
-+ Embedded headless ConsoleU client directly inside Banana_Botter_Menu.dll (no external menu DLL or keybinds needed in BepInEx/plugins) + DTASLOI.Console.Console, Hamburbur, and StdEv68 bridge with auto-selected cross-menu transport routing
-+ Live Event cross-menu mirroring (Travis Scott variants, Concert Stage, and Repo Live Events visible to other Console 68 / ConsoleU users)
-+ New "In-Game Menu (All)" tab in BotEngine.exe (plus Control Deck /api/menu/features) to search, toggle, run, and change presets for every in-game menu feature directly from BotEngine
-+ Live lobby room code, player count, region, game mode, host status, bot count, mod count, and ping telemetry for Banana Bot Watcher
++ Full-screen PC Fortnite Emote Wheel (hold B to open, move mouse to select, Left/Right click to change pages at 8 per page, press N to stop all emotes) with real icons, Burbank font, audio SFX, and smart target auto-mode
++ NullAgent local AI voice assistant integration (github.com/toasta-xx/AI-LIB)
++ Persistent config saving for all mod-check spoofs, ESP overlays, and Minecraft nametag settings
++ Dedicated Beta "Legs" tab with 1:1 zero-delay Mode 120 Bot Legs + Networked Hamburbur/ZlothY Legs WalkSim (walk, sprint, crouch, baseball slide, jump, lp instant menu-to-engine sync, Slot 0 priority wire rate)
 
 CHANGED:
-+ Upgraded Lobby Mod Checker (default ON) and Minecraft nametags to list exact detected menus, custom property mods, and official GT rare badges
-+ Auto-kick and Cross-Menu actions automatically pick the matching transport (Bot rejoin, Ev69, ConsoleU+Ev68, Ev68, or Auto)
++ Lobby join retries now fire every 0.5 seconds across regions, room-full/closed responses, and send/auth retries (keeping ghost timeout safety on 32750/32746)
++ BotEngine.exe now always auto-launches on menu startup with a retry watchdog and faster 500ms menu auto-link loop
++ Moved all Legs features (My Legs Mode 120, WASD Bot-Legs WalkSim, WASD Legs WalkSim, Legs Not Arms, Speed, and Footstep/Slide SFX) to Beta-only access
+
+FIXED:
++ Eliminated per-packet JsonSerializerOptions allocations in BotEngine.exe and added latest-wins ~180-byte lp pose packets to prevent queue lag
++ Added live velocity and ground height sync for running, jumping, and baseball slides in Mode 120
++ Verified 110/110 isolated BotEngine selftests and Installer selftests with zero warnings in HeavyObfuscator and Banana_Botter_Menu.dll
 ```
 
 ## Highlights
@@ -30,7 +27,7 @@ CHANGED:
 - **DTASLOI-Free Mod Checker & Expanded ESP (For Everyone)** -- Live mod database refresh, passive Event `63`/`100`/`135`/`136` & `53`/`74` scanners, color-coded flagged vs utility mods in Lobby Inspector & Minecraft nametags, Overhead Mod-Menu Symbols, Official GT Rare Badges, Join Toasts, Room Summary HUD, 3D Box ESP, Tracers, Skeleton ESP, Hand-Tap Gamesense Rings, and Ghost Reactor ESP.
 - **Embedded Headless ConsoleU & Cross-Menu Sync** -- Runs the official headless ConsoleU client directly inside `Banana_Botter_Menu.dll` (no extra menu DLL or keybinds needed), bridges `DTASLOI.Console`, `Hamburbur`, and `StdEv68` with auto-selected transport routing, and mirrors 3D assets, VR-visible continuous guns, Travis Scott variants, Concert Stage, and Repo Live Events.
 - **One-Click Quick Installer (`BananaBotterInstaller.exe`)** -- Auto-detects Gorilla Tag (Steam & Oculus), installs official BepInEx 5 (x64) if missing, removes any legacy `YellowBotMenu.dll`, copies `Banana_Botter_Menu.dll` into `BepInEx\plugins\`, extracts `BotEngine.exe` + `Accounts\` into `Downloads\BananaBotter\`, checks/installs missing runtimes (VC++ 2015-2022 x64 / .NET 8), exports diagnostics ZIP packages, and optionally creates a Desktop shortcut.
-- **My Legs (Mode 120 -- For Everyone)** -- Gives you animated Gorilla Tag legs visible to unmodded players using a color-matched, hidden-head bot beneath your torso that walks, pivots, dances, dangles in mid-air, and supports 7 gaits plus voice commands.
+- **My Legs & WalkSim (Mode 120 -- Beta Only)** -- Gives you animated Gorilla Tag legs visible to unmodded players (and networked Hamburbur/ZlothY `LegsNotArms`) with 1:1 zero-delay local lockstep, instant `lp` pose sync, Priority Slot 0 wire rate, walk/sprint/crouch/baseball-slide/jump animations, 7 gaits, and voice commands.
 - **Gorilla Tag 1.1.155 Ready** -- Preserves case-sensitive Photon room names with automatic uppercase fallback, live connected `AppId`/`AppVersion` mirroring from the running game, updated `MothershipDeploymentId`, automatic stale `config.json` upgrades, and deadlock-free per-account Steam sign-in locking.
 - **Wireframe ESP & Minecraft Nametags (For Everyone)** -- Through-wall skinned mesh wireframe tinted to each player's color plus crisp Minecraft-style nametags displaying pixel-art platform icons, FPS, Ping, `0-9` color code, and detected community mods.
 - **Profile, Mod-Checker Properties & Stats Suite (For Everyone)** -- Clean Vanilla Props Guard, 36-mod picker, custom comma-separated mod key input, All-Mods Showcase, live Lobby Mod Checker Inspector, Platform tag override, Ranked Badge & ELO picker, custom FPS/Target FPS/Ping display overrides, Spaz Stats, and full bot syncing.
@@ -60,3 +57,6 @@ CHANGED:
 ## Controls
 - **PC:** Press **`Insert`** to open/close the in-game menu overlay.
 - **VR:** Use the controller chord configured in the menu to open/close, poke or laser-point to click buttons, and grab the separate pulled-out keyboard when typing.
+
+## Credits
+- **Local AI Voice Assistant:** **NullAgent by Toast** ([github.com/toasta-xx/AI-LIB](https://github.com/toasta-xx/AI-LIB)) — runs Llama 3.2 3B (llama.cpp) and Whisper.cpp locally on your PC with no API keys. See `BotModMenu/NullAgentLib/LICENSE` and `TRADEMARK.md` for full attribution terms.

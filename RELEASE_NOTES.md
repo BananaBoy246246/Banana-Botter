@@ -1,19 +1,20 @@
-# Banana Botter v1.9.1
+# Banana Botter v1.10.0
 
 Self-contained, ultra-obfuscated release for Gorilla Tag (`Banana_Botter_Menu.dll`, `BotEngine.exe`, and one-click `BananaBotterInstaller.exe`). No saved accounts or personal data are included.
 
 ```diff
-FIXED:
-+ Fixed bots disconnecting/getting kicked when entering Stump, City, or changing maps inside private rooms (sameRoom now compares room/region/joinOnly case-insensitively instead of respawning on zone changes)
-+ Fixed Photon Cloud & MonkeAgent kicks on Mode 120 leg bot (safe 28 Hz Slot 0 wire cap, calmer reliable Event 206 keyframes, 35ms-gated FlushLegBotImmediate, 2.5s color RPC cooldown, genuine-only teleport bursts)
-+ Buried Mode 120 leg bot head deep behind chest wall (Euler(35, 0, 180) + local (0, -0.14, -0.04) tuck) so face/mouth never z-fight or poke through
-+ Aligned Mode 120 leg bot coaxially with main body (fwdBias 0.00f), lowered height (topGap 0.48f, crouch/land 0.38f), kept Baseball Slide anchored below hips (-0.34f, pitch -22 deg, floor-level feet), and forced exact player fur color code matching
-+ Fixed flailing walk/sprint leg animations by calibrating bipedal cadence (1.05-1.75 Hz walk, 1.6-2.45 Hz sprint), removing lateral hip sway, and keeping strides inside natural IK reach
-+ Added WalkSim center-screen FPS mouse lock on PC (automatically unlocks when opening the Insert GUI, B Emote Wheel, or text input) and V key 1st-person / 3rd-person camera toggle
-+ Fixed WalkSim 1st-person (V) black screen on PC by snapping the desktop camera with Cinemachine disabled and MirrorOnly masked out instead of deactivating thirdPersonCamera
-+ Fixed post-emote stuck tilted head on non-VR PC by capturing/restoring VRRig.LocalRig.head.rigTarget.localRotation, stopping BotEngine emotes on WASD cancel, and keeping zero roll on solo emote turn-back
-+ Fixed WalkSim + Mode 120 animations (natural hip-height upper arms with zero jump bunny ears, raised walk/sprint leg extension eliminating crab knees, matched slide/crouch torso pitch and forward tuck hiding bot chest)
-+ Verified 110/110 isolated BotEngine selftests and Installer selftests with zero warnings in HeavyObfuscator and Banana_Botter_Menu.dll
+NEW & IMPROVED:
++ Unlocked Legs, WalkSim, Mode 120 (My Legs), Mode 124 (Nemesis Fused Pair), and 2-Bot Puppet Avatar Ride for ALL users (moved out of Beta into the Poses -> Legs tab)
++ Added 2-Bot Puppet Avatar Ride (Mode 124): pilot the fused 2-bot avatar directly with split audio (your live mic streams through Top Bot Slot 0 with independent lip-sync while emotes/soundboard/TTS stream from Leg Bot Slot 1+)
++ Real player rig is automatically muted and parked visibly on the ground watching your 2-bot avatar; press RightShift + > anytime to instantly switch back to your main account and restore your mic
++ Rebuilt 1:1 reference bot proportions & posture (compact 0.34m torso gap, 0.07m natural knee bend, hidden leg head at 112/0/0) with live Torso Gap, Knee Bend, and 0-50ms Sync Delay sliders plus Nemesis 1:1 / Tall Athletic / Chibi Compact presets
++ Rebuilt WalkSim & bot walk animations to scale smoothly with velocity, adapt to full 2D movement direction (forward, strafe left/right, diagonals), and cleanly reverse when backing up (fixed inverted Z stride sign under Rz(180))
++ Added controller-space palm/hand rotations for Idle, Walk, Sprint, Crouch, Sit, Slide, Wave, Point, Salute, Clap (palms facing each other), Hands Up (palms forward), and Mode 124 emotes (preserving real ef.LHandRot / ef.RHandRot + clamped BodyOffset)
++ Added natural +-28 deg dance torso groove to non-acrobatic emotes while keeping upside-down over-tilts blocked
++ Upgraded Mode 120 server-sided sync: always-on native hold-weld through emotes/gestures, 30 Hz paired back-to-back UDP flushes, removal of shadow backward drag, and tunable 0-50ms Main-Rig Sync Buffer
++ Added Nemesis Nametags customizer, Visuals & ESP suite, World & Cam tools, and pixel-width-sorted Advanced ArrayList matching the active menu theme
++ Added top-right Emote Wheel search bar with live click/star results and dedicated Hold-M Favorites-Only wheel
++ Verified zero client-sided bot overrides, zero PII leaks, zero warnings in Banana_Botter_Menu.dll, and 100% isolated empty-folder selftest pass across Release, Obfuscated, and GitHub Release builds
 ```
 
 ## Downloads

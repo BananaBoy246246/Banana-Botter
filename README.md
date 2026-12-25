@@ -2,18 +2,14 @@
 
 Self-contained, ultra-obfuscated release package for **Gorilla Tag** with **no saved accounts** and **no personal data**.
 
-## Latest Updates (v1.10.3)
+## Latest Updates (v1.10.4)
 
 ```diff
 ADDED & FIXED:
-+ Networked Player Models (Admin -> Models) with 4 built-in embedded models (Buff Gorilla, Monkus, Penguin Paradise, Yeeps Hide & Seek) + 19 on-demand .gtmodel presets, FastIKFabric 2-bone arm IK, and GorillaTag/UberShader both-eyes VR stereo rendering
-+ Massive 14m Networked Christmas Tree Event (Admin -> Events) with twinkling bulbs, ornaments, gifts, snowfall, and procedural Jingle Bells audio
-+ Video/Phone URL Resolver (YouTube / Hulu / search / MP4) + synced floating Screen Controller GUI for all video-capable console assets
-+ Expanded 41 console assets and split every Admin -> Items holdable into its own toggleable module
-+ Fixed Noli Star Layer1/2/3 soundtrack & direct-hit explosion SFX, Mini Travis Right Hand placement/audio/animators, Basketball dunk-kick, Rainbow Sword & Pistol 5x transforms, and Bait Menu world prop
-+ PC Emote Wheel opens on Hold B and plays on Release B (Favorites Wheel removed, ON/OFF toggle kept)
-+ Fixed VR main menu panel scaling with player size and removed floating OWNER/BANANA text above the Owner Banana icon
-+ Verified zero warnings, zero illegal proxies, zero PII leaks, zero emojis, and 111/111 isolated selftests across all builds
++ All 23 Player Models Built-In & Embedded: all 4 re-baked clean 8-bone .blend rigs (Buff Gorilla, Monkus, Penguin Paradise, Yeeps Hide & Seek) plus all 19 NachoEngine .gtmodel AssetBundles are now embedded directly inside Banana_Botter_Menu.dll for instant offline loading (zero downloads)
++ Fixed Player Model Limbs, Normals & Colors: fixed inverted FastIKFabric rotations, matched NachoEngine AssignModel parenting & V3 100x arm scaling order before IK init, added zero-stretch segment-aligned arm driving for built-in rigs, fixed outward normals on all 4 .blend models, respected CustomColors/colorMat material matching, and switched stereo materials to double-sided (_Cull = 0) for both VR eyes
++ Desktop Microsoft Edge URL Launcher & Stream Controller: clicking any video-capable console item (iPhone, Samsung Phone, Video Player, Media Player, TV, Netflix, or Cinema Screen) now opens native dark-themed desktop popups powered by Microsoft Edge (--disable-gpu with persistent login profile) and streams live cropped 854x480 BGRA frames straight onto the in-game screen with browser, playback, screen size/move, and bot audio loopback controls
++ Verified zero warnings, zero illegal proxies, zero PII leaks, zero emojis, and isolated selftests across all builds
 ```
 
 ## Highlights

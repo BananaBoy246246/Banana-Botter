@@ -1,0 +1,1037 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Photon.Pun;
+using Photon.Realtime;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.XR;
+
+namespace YellowBotMenu
+{
+    public sealed partial class BotBridgeClient : IDisposable
+    {
+        // Public custom Visual Mods Suite flags & settings
+        public static readonly string[] VisualChamsColorLabels = { "Tag Status", "Player Fur RGB", "Violet Glow", "Rainbow" };
+        public static readonly string[] VisualHandTrailColorLabels = { "Violet Glow", "Rainbow", "Player Fur RGB", "Neon Cyan" };
+        public static readonly string[] VisualWorldThemeLabels = { "Default", "Midnight Neon", "Night Mode", "Sunset Neon", "Fullbright", "Rainbow Ambient" };
+        public static readonly string[] VisualCrosshairLabels = { "Off", "Crisp Dot", "Crisp Cross", "Dynamic Ring" };
+
+        public bool VisualArrayListEnabled;
+        public bool VisualArrayListLowercase = true;
+        public bool VisualArrayListRightSide = false;
+        public bool VisualWatermarkEnabled;
+        public bool VisualChamsEnabled;
+        public int VisualChamsColorMode;
+        public bool VisualCornerBoxEspEnabled;
+        public bool VisualHandTrailsEnabled;
+        public bool VisualHandTrailsAllPlayers;
+        public int VisualHandTrailsColorMode;
+        public int VisualWorldTheme;
+        public bool VisualNoFog;
+        public bool VisualFullbright;
+        public bool VisualFootstepParticles;
+        public bool VisualPcFovEnabled;
+        public float VisualPcFov = 80f;
+        public bool VisualThirdPersonCamEnabled;
+        public float VisualThirdPersonDist = 2.6f;
+        public int VisualCrosshairMode;
+        public bool VisualTargetHudEnabled;
+        public bool VisualMiniRadarEnabled;
+
+        // Cached runtime objects
+        private readonly Dictionary<VRRig, BananaChamsOverlay> activeChams = new Dictionary<VRRig, BananaChamsOverlay>();
+        private readonly Dictionary<VRRig, TrailPairEntry> activeHandTrails = new Dictionary<VRRig, TrailPairEntry>();
+        private readonly List<SparkleBurstEntry> activeSparkles = new List<SparkleBurstEntry>(24);
+        private float lastVisualModsScanAt = -10f;
+        private float lastSparkleCheckAt = -10f;
+
+        private GameObject visualModsOverlayGo;
+        private BananaVisualModsOverlay visualModsOverlay;
+
+        // Original World/Camera restore snapshots
+        private bool worldSnapshotSaved;
+        private bool origFog;
+        private Color origAmbientLight;
+        private float origAmbientIntensity;
+        private AmbientMode origAmbientMode;
+        private Color origFogColor;
+        private Color origCamBgColor;
+        private bool worldThemeApplied;
+
+        private bool fovSnapshotSaved;
+        private float origCameraFov = 60f;
+        private Camera fovTargetCam;
+
+        private bool thirdPersonActiveLast;
+        private Vector3 tpSmoothedPos;
+        private bool tpHasSmoothed;
+
+        private static Texture2D sWhiteTex;
+        private static GUIStyle sHudTitleStyle;
+        private static GUIStyle sHudSmallStyle;
+        private static GUIStyle sHudArrayStyle;
+        private static readonly Color HudBg = new Color(0.059f, 0.043f, 0.102f, 0.86f);
+        private static readonly Color HudBorder = new Color(0.45f, 0.33f, 0.72f, 0.65f);
+        private static readonly Color HudAccent = new Color(0.718f, 0.580f, 0.957f, 1f);
+
+        private sealed class TrailPairEntry
+        {
+            public GameObject LeftGo;
+            public GameObject RightGo;
+            public TrailRenderer Left;
+            public TrailRenderer Right;
+            public Material Mat;
+        }
+
+        private sealed class SparkleBurstEntry
+        {
+            public GameObject Go;
+            public LineRenderer Line;
+            public Material Mat;
+            public Vector3 Center;
+            public Color Color;
+            public float SpawnTime;
+        }
+
+        private sealed class BananaChamsOverlay : MonoBehaviour
+        {
+            public SkinnedMeshRenderer Source;
+            private GameObject shellGo;
+            private MeshFilter mf;
+            private MeshRenderer mr;
+            private Mesh baked;
+            private Material mat;
+            private int nextBakeFrame;
+
+            private void Awake()
+            {
+                Source = GetComponent<SkinnedMeshRenderer>();
+                shellGo = new GameObject("BananaChamsShell");
+                shellGo.transform.SetParent(transform, false);
+                mf = shellGo.AddComponent<MeshFilter>();
+                mr = shellGo.AddComponent<MeshRenderer>();
+                Shader sh = Shader.Find("Sprites/Default") ?? Shader.Find("UI/Default") ?? GetEspOverlayShader();
+                mat = sh != null ? new Material(sh) : new Material(Shader.Find("Unlit/Color"));
+                mat.renderQueue = 3992;
+                mr.material = mat;
+                mr.shadowCastingMode = ShadowCastingMode.Off;
+                mr.receiveShadows = false;
+                baked = new Mesh();
+                mf.mesh = baked;
+            }
+
+            public void SetColor(Color c)
+            {
+                if (mat == null) return;
+                c.a = 0.34f;
+                mat.color = c;
+            }
+
+            private void LateUpdate()
+            {
+                if (Source == null || !Source.enabled)
+                {
+                    if (mr != null) mr.enabled = false;
+                    return;
+                }
+                if (mr != null && !mr.enabled) mr.enabled = true;
+                if (Time.frameCount < nextBakeFrame) return;
+                Camera cam = Camera.main;
+                float dist = cam != null ? Vector3.Distance(transform.position, cam.transform.position) : 0f;
+                nextBakeFrame = Time.frameCount + (dist < 12f ? 1 : (dist < 24f ? 2 : 3));
+                Source.BakeMesh(baked);
+            }
+
+            private void OnDestroy()
+            {
+                if (baked != null) { Destroy(baked); baked = null; }
+                if (mat != null) { Destroy(mat); mat = null; }
+                if (shellGo != null) { Destroy(shellGo); shellGo = null; }
+            }
+        }
+
+        private sealed class BananaVisualModsOverlay : MonoBehaviour
+        {
+            public BotBridgeClient Owner;
+
+            private void OnGUI()
+            {
+                if (Owner == null || Event.current == null || Event.current.type != EventType.Repaint) return;
+                Owner.DrawVisualModsOnGui();
+            }
+
+            private void LateUpdate()
+            {
+                if (Owner != null)
+                    Owner.UpdateVisualCameraLate();
+            }
+        }
+
+        private void ResetVisualMods()
+        {
+            VisualArrayListEnabled = false;
+            VisualWatermarkEnabled = false;
+            VisualChamsEnabled = false;
+            VisualCornerBoxEspEnabled = false;
+            VisualHandTrailsEnabled = false;
+            VisualWorldTheme = 0;
+            VisualNoFog = false;
+            VisualFullbright = false;
+            VisualFootstepParticles = false;
+            VisualPcFovEnabled = false;
+            VisualThirdPersonCamEnabled = false;
+            VisualCrosshairMode = 0;
+            VisualTargetHudEnabled = false;
+            VisualMiniRadarEnabled = false;
+            ClearAllChams();
+            ClearAllHandTrails();
+            ClearAllSparkles();
+            RestoreWorldVisuals();
+            RestorePcFov();
+            tpHasSmoothed = false;
+            thirdPersonActiveLast = false;
+        }
+
+        private void DisposeVisualMods()
+        {
+            ClearAllChams();
+            ClearAllHandTrails();
+            ClearAllSparkles();
+            RestoreWorldVisuals();
+            RestorePcFov();
+            if (visualModsOverlayGo != null)
+            {
+                UnityEngine.Object.Destroy(visualModsOverlayGo);
+                visualModsOverlayGo = null;
+                visualModsOverlay = null;
+            }
+        }
+
+        private void ClearAllChams()
+        {
+            foreach (var kv in activeChams)
+            {
+                if (kv.Value != null) UnityEngine.Object.Destroy(kv.Value);
+            }
+            activeChams.Clear();
+        }
+
+        private void ClearAllHandTrails()
+        {
+            foreach (var kv in activeHandTrails)
+            {
+                var t = kv.Value;
+                if (t == null) continue;
+                if (t.LeftGo != null) UnityEngine.Object.Destroy(t.LeftGo);
+                if (t.RightGo != null) UnityEngine.Object.Destroy(t.RightGo);
+                if (t.Mat != null) UnityEngine.Object.Destroy(t.Mat);
+            }
+            activeHandTrails.Clear();
+        }
+
+        private void ClearAllSparkles()
+        {
+            for (int i = 0; i < activeSparkles.Count; i++)
+            {
+                var s = activeSparkles[i];
+                if (s?.Mat != null) UnityEngine.Object.Destroy(s.Mat);
+                if (s?.Go != null) UnityEngine.Object.Destroy(s.Go);
+            }
+            activeSparkles.Clear();
+        }
+
+        private void EnsureVisualModsOverlay()
+        {
+            bool needOverlay = VisualArrayListEnabled || VisualWatermarkEnabled || VisualCornerBoxEspEnabled ||
+                               VisualCrosshairMode > 0 || VisualTargetHudEnabled || VisualMiniRadarEnabled ||
+                               VisualThirdPersonCamEnabled;
+            if (!needOverlay)
+            {
+                if (visualModsOverlayGo != null) visualModsOverlayGo.SetActive(false);
+                return;
+            }
+            if (visualModsOverlayGo == null)
+            {
+                visualModsOverlayGo = new GameObject("BananaVisualModsOverlay");
+                UnityEngine.Object.DontDestroyOnLoad(visualModsOverlayGo);
+                visualModsOverlay = visualModsOverlayGo.AddComponent<BananaVisualModsOverlay>();
+                visualModsOverlay.Owner = this;
+            }
+            else if (!visualModsOverlayGo.activeSelf)
+            {
+                visualModsOverlayGo.SetActive(true);
+            }
+        }
+
+        private void TickVisualMods(float now)
+        {
+            EnsureVisualModsOverlay();
+            ApplyWorldVisuals(now);
+            ApplyPcFov();
+
+            if (!VisualChamsEnabled && activeChams.Count > 0) ClearAllChams();
+            if (!VisualHandTrailsEnabled && activeHandTrails.Count > 0) ClearAllHandTrails();
+            if (!VisualFootstepParticles && activeSparkles.Count > 0) ClearAllSparkles();
+
+            if (VisualChamsEnabled || VisualHandTrailsEnabled)
+            {
+                UnityEngine.Object[] objs = WsFindObjects("VRRig", 1.25f);
+                var seen = new HashSet<VRRig>();
+
+                for (int i = 0; i < objs.Length; i++)
+                {
+                    var rig = objs[i] as VRRig;
+                    if (rig == null || !rig.gameObject.activeInHierarchy) continue;
+                    seen.Add(rig);
+                    bool isOwnLeg = IsOwnLegBotRig(rig);
+
+                    if (VisualChamsEnabled)
+                    {
+                        if (rig.isLocal || isOwnLeg || rig.mainSkin == null)
+                        {
+                            if (activeChams.TryGetValue(rig, out var oldC))
+                            {
+                                if (oldC != null) UnityEngine.Object.Destroy(oldC);
+                                activeChams.Remove(rig);
+                            }
+                        }
+                        else
+                        {
+                            if (!activeChams.TryGetValue(rig, out var ch) || ch == null)
+                            {
+                                ch = rig.mainSkin.gameObject.GetComponent<BananaChamsOverlay>();
+                                if (ch == null) ch = rig.mainSkin.gameObject.AddComponent<BananaChamsOverlay>();
+                                activeChams[rig] = ch;
+                            }
+                            ch.SetColor(ResolveChamsColor(rig, now));
+                        }
+                    }
+
+                    if (VisualHandTrailsEnabled)
+                    {
+                        bool wantTrail = rig.isLocal || (VisualHandTrailsAllPlayers && !isOwnLeg);
+                        if (!wantTrail)
+                        {
+                            RemoveHandTrail(rig);
+                        }
+                        else
+                        {
+                            UpdateHandTrailForRig(rig, now);
+                        }
+                    }
+                }
+
+                if (now - lastVisualModsScanAt >= 1.0f)
+                {
+                    lastVisualModsScanAt = now;
+                    PruneVisualMods(seen);
+                }
+            }
+
+            if (VisualFootstepParticles)
+                TickFootstepSparkles(now);
+        }
+
+        private void RemoveHandTrail(VRRig rig)
+        {
+            if (activeHandTrails.TryGetValue(rig, out var t))
+            {
+                if (t?.LeftGo != null) UnityEngine.Object.Destroy(t.LeftGo);
+                if (t?.RightGo != null) UnityEngine.Object.Destroy(t.RightGo);
+                if (t?.Mat != null) UnityEngine.Object.Destroy(t.Mat);
+                activeHandTrails.Remove(rig);
+            }
+        }
+
+        private void UpdateHandTrailForRig(VRRig rig, float now)
+        {
+            if (rig == null) return;
+            Transform lh = rig.leftHandTransform;
+            Transform rh = rig.rightHandTransform;
+            if (lh == null && rh == null) return;
+
+            if (!activeHandTrails.TryGetValue(rig, out var entry) || entry == null)
+            {
+                Shader sh = Shader.Find("Sprites/Default") ?? GetEspOverlayShader();
+                var mat = sh != null ? new Material(sh) : new Material(Shader.Find("Unlit/Color"));
+                mat.renderQueue = 3996;
+                entry = new TrailPairEntry { Mat = mat };
+                if (lh != null) entry.Left = CreateTrailChild(lh, "BananaHandTrailL", mat, out entry.LeftGo);
+                if (rh != null) entry.Right = CreateTrailChild(rh, "BananaHandTrailR", mat, out entry.RightGo);
+                activeHandTrails[rig] = entry;
+            }
+
+            Color c = VisualHandTrailsColorMode switch
+            {
+                1 => Color.HSVToRGB((now * 0.4f) % 1f, 0.85f, 1f),
+                2 => (rig.playerColor.maxColorComponent > 0.08f ? rig.playerColor : HudAccent),
+                3 => new Color(0.22f, 0.92f, 1f, 1f),
+                _ => HudAccent
+            };
+            c.a = 1f;
+            if (entry.Mat != null) entry.Mat.color = c;
+            var grad = new Gradient();
+            grad.SetKeys(
+                new[] { new GradientColorKey(c, 0f), new GradientColorKey(new Color(c.r, c.g, c.b), 1f) },
+                new[] { new GradientAlphaKey(0.88f, 0f), new GradientAlphaKey(0f, 1f) });
+            if (entry.Left != null) entry.Left.colorGradient = grad;
+            if (entry.Right != null) entry.Right.colorGradient = grad;
+        }
+
+        private static TrailRenderer CreateTrailChild(Transform parent, string name, Material mat, out GameObject go)
+        {
+            go = new GameObject(name);
+            go.transform.SetParent(parent, false);
+            go.transform.localPosition = Vector3.zero;
+            var tr = go.AddComponent<TrailRenderer>();
+            tr.material = mat;
+            tr.time = 0.42f;
+            tr.minVertexDistance = 0.04f;
+            tr.startWidth = 0.042f;
+            tr.endWidth = 0.004f;
+            tr.shadowCastingMode = ShadowCastingMode.Off;
+            tr.receiveShadows = false;
+            return tr;
+        }
+
+        private Color ResolveChamsColor(VRRig rig, float now)
+        {
+            switch (VisualChamsColorMode)
+            {
+                case 1:
+                    {
+                        Color c = rig.playerColor;
+                        return c.maxColorComponent > 0.08f ? c : HudAccent;
+                    }
+                case 2:
+                    return HudAccent;
+                case 3:
+                    return Color.HSVToRGB((now * 0.25f) % 1f, 0.8f, 1f);
+                default:
+                    return IsRigTaggedMaterial(rig) ? new Color(1f, 0.25f, 0.25f, 1f) : new Color(0.35f, 1f, 0.58f, 1f);
+            }
+        }
+
+        private void PruneVisualMods(HashSet<VRRig> seen)
+        {
+            if (activeChams.Count > 0)
+            {
+                var dead = new List<VRRig>();
+                foreach (var kv in activeChams)
+                    if (kv.Key == null || !seen.Contains(kv.Key)) dead.Add(kv.Key);
+                for (int i = 0; i < dead.Count; i++)
+                {
+                    if (activeChams[dead[i]] != null) UnityEngine.Object.Destroy(activeChams[dead[i]]);
+                    activeChams.Remove(dead[i]);
+                }
+            }
+            if (activeHandTrails.Count > 0)
+            {
+                var dead = new List<VRRig>();
+                foreach (var kv in activeHandTrails)
+                    if (kv.Key == null || !seen.Contains(kv.Key)) dead.Add(kv.Key);
+                for (int i = 0; i < dead.Count; i++)
+                    RemoveHandTrail(dead[i]);
+            }
+        }
+
+        private void TickFootstepSparkles(float now)
+        {
+            // Spawn subtle star burst when WalkSim is moving on ground periodically
+            if (BananaLegsWalkSim.WalkSimLegsEnabled && BananaLegsWalkSim.CurrentHorizSpeedNorm > 0.15f &&
+                now - lastSparkleCheckAt >= 0.24f)
+            {
+                lastSparkleCheckAt = now;
+                if (BananaLegsWalkSim.TryGetWalkSimGroundY(out float gy) && VRRig.LocalRig != null && activeSparkles.Count < 20)
+                {
+                    Vector3 p = VRRig.LocalRig.transform.position;
+                    p.y = gy + 0.05f;
+                    SpawnSparkleBurst(p, HudAccent, now);
+                }
+            }
+
+            for (int i = activeSparkles.Count - 1; i >= 0; i--)
+            {
+                var s = activeSparkles[i];
+                float age = now - s.SpawnTime;
+                if (s == null || s.Go == null || age >= 0.55f)
+                {
+                    if (s?.Mat != null) UnityEngine.Object.Destroy(s.Mat);
+                    if (s?.Go != null) UnityEngine.Object.Destroy(s.Go);
+                    activeSparkles.RemoveAt(i);
+                    continue;
+                }
+                float t = age / 0.55f;
+                float r = Mathf.Lerp(0.06f, 0.36f, t);
+                Color c = s.Color;
+                c.a = (1f - t) * 0.9f;
+                s.Mat.color = c;
+                s.Line.widthMultiplier = Mathf.Lerp(0.018f, 0.004f, t);
+                for (int k = 0; k < 8; k++)
+                {
+                    float a = k * (Mathf.PI * 0.25f) + t * 1.4f;
+                    float rr = (k % 2 == 0) ? r : r * 0.42f;
+                    s.Line.SetPosition(k, s.Center + new Vector3(Mathf.Cos(a) * rr, 0.02f + t * 0.08f, Mathf.Sin(a) * rr));
+                }
+            }
+        }
+
+        private void SpawnSparkleBurst(Vector3 pos, Color col, float now)
+        {
+            var go = new GameObject("BananaFootSparkle");
+            var lr = go.AddComponent<LineRenderer>();
+            lr.useWorldSpace = true;
+            lr.loop = true;
+            lr.positionCount = 8;
+            Shader sh = Shader.Find("Sprites/Default") ?? GetEspOverlayShader();
+            var mat = sh != null ? new Material(sh) : new Material(Shader.Find("Unlit/Color"));
+            mat.color = col;
+            lr.material = mat;
+            lr.widthMultiplier = 0.018f;
+            lr.shadowCastingMode = ShadowCastingMode.Off;
+            lr.receiveShadows = false;
+            activeSparkles.Add(new SparkleBurstEntry { Go = go, Line = lr, Mat = mat, Center = pos, Color = col, SpawnTime = now });
+        }
+
+        private void ApplyWorldVisuals(float now)
+        {
+            bool wantAny = VisualWorldTheme != 0 || VisualNoFog || VisualFullbright;
+            if (!wantAny)
+            {
+                if (worldThemeApplied) RestoreWorldVisuals();
+                return;
+            }
+            if (!worldSnapshotSaved)
+            {
+                worldSnapshotSaved = true;
+                origFog = RenderSettings.fog;
+                origFogColor = RenderSettings.fogColor;
+                origAmbientLight = RenderSettings.ambientLight;
+                origAmbientIntensity = RenderSettings.ambientIntensity;
+                origAmbientMode = RenderSettings.ambientMode;
+                Camera mc = Camera.main;
+                origCamBgColor = mc != null ? mc.backgroundColor : Color.black;
+            }
+            worldThemeApplied = true;
+            RenderSettings.fog = !VisualNoFog && origFog;
+
+            if (VisualFullbright || VisualWorldTheme == 4)
+            {
+                RenderSettings.ambientMode = AmbientMode.Flat;
+                RenderSettings.ambientLight = new Color(0.95f, 0.95f, 1.0f, 1f);
+                RenderSettings.ambientIntensity = 1.65f;
+            }
+            else if (VisualWorldTheme == 1) // custom Midnight
+            {
+                RenderSettings.ambientMode = AmbientMode.Flat;
+                RenderSettings.ambientLight = new Color(0.24f, 0.16f, 0.38f, 1f);
+                RenderSettings.ambientIntensity = 0.9f;
+                RenderSettings.fogColor = new Color(0.08f, 0.05f, 0.16f, 1f);
+                if (Camera.main != null) Camera.main.backgroundColor = new Color(0.06f, 0.04f, 0.12f, 1f);
+            }
+            else if (VisualWorldTheme == 2) // Night Mode
+            {
+                RenderSettings.ambientMode = AmbientMode.Flat;
+                RenderSettings.ambientLight = new Color(0.10f, 0.12f, 0.22f, 1f);
+                RenderSettings.ambientIntensity = 0.55f;
+                RenderSettings.fogColor = new Color(0.03f, 0.04f, 0.08f, 1f);
+                if (Camera.main != null) Camera.main.backgroundColor = new Color(0.02f, 0.03f, 0.06f, 1f);
+            }
+            else if (VisualWorldTheme == 3) // Sunset Neon
+            {
+                RenderSettings.ambientMode = AmbientMode.Flat;
+                RenderSettings.ambientLight = new Color(0.88f, 0.42f, 0.36f, 1f);
+                RenderSettings.ambientIntensity = 1.15f;
+                RenderSettings.fogColor = new Color(0.45f, 0.18f, 0.34f, 1f);
+                if (Camera.main != null) Camera.main.backgroundColor = new Color(0.22f, 0.08f, 0.18f, 1f);
+            }
+            else if (VisualWorldTheme == 5) // Rainbow Ambient
+            {
+                Color rc = Color.HSVToRGB((now * 0.12f) % 1f, 0.55f, 0.95f);
+                RenderSettings.ambientMode = AmbientMode.Flat;
+                RenderSettings.ambientLight = rc;
+                RenderSettings.ambientIntensity = 1.15f;
+                RenderSettings.fogColor = rc * 0.45f;
+            }
+            else
+            {
+                RenderSettings.ambientMode = origAmbientMode;
+                RenderSettings.ambientLight = origAmbientLight;
+                RenderSettings.ambientIntensity = origAmbientIntensity;
+                RenderSettings.fogColor = origFogColor;
+            }
+        }
+
+        private void RestoreWorldVisuals()
+        {
+            if (!worldSnapshotSaved) return;
+            try
+            {
+                RenderSettings.fog = origFog;
+                RenderSettings.fogColor = origFogColor;
+                RenderSettings.ambientMode = origAmbientMode;
+                RenderSettings.ambientLight = origAmbientLight;
+                RenderSettings.ambientIntensity = origAmbientIntensity;
+                if (Camera.main != null) Camera.main.backgroundColor = origCamBgColor;
+            }
+            catch { }
+            worldThemeApplied = false;
+        }
+
+        private void ApplyPcFov()
+        {
+            if (XRSettings.isDeviceActive || !VisualPcFovEnabled || BananaLegsWalkSim.IsFirstPerson)
+            {
+                RestorePcFov();
+                return;
+            }
+            Camera cam = GetActiveEspCamera();
+            if (cam == null) return;
+            if (!fovSnapshotSaved || fovTargetCam != cam)
+            {
+                RestorePcFov();
+                fovTargetCam = cam;
+                origCameraFov = cam.fieldOfView;
+                fovSnapshotSaved = true;
+            }
+            cam.fieldOfView = Mathf.Clamp(VisualPcFov, 60f, 120f);
+        }
+
+        private void RestorePcFov()
+        {
+            if (!fovSnapshotSaved) return;
+            try
+            {
+                if (fovTargetCam != null)
+                    fovTargetCam.fieldOfView = origCameraFov;
+            }
+            catch { }
+            fovSnapshotSaved = false;
+            fovTargetCam = null;
+        }
+
+        private void UpdateVisualCameraLate()
+        {
+            bool active = !XRSettings.isDeviceActive && VisualThirdPersonCamEnabled && !BananaLegsWalkSim.IsFirstPerson;
+            if (!active)
+            {
+                thirdPersonActiveLast = false;
+                tpHasSmoothed = false;
+                return;
+            }
+            VRRig rig = VRRig.LocalRig;
+            Camera cam = GetActiveEspCamera();
+            if (rig == null || cam == null) return;
+
+            Vector3 fwd = BananaLegsWalkSim.GetWalkSimForward(rig);
+            Vector3 pivot = rig.transform.position + Vector3.up * (0.48f * Mathf.Max(0.4f, rig.scaleFactor));
+            float dist = Mathf.Clamp(VisualThirdPersonDist, 1.4f, 5.0f);
+            Vector3 desired = pivot - fwd * dist + Vector3.up * 0.55f;
+
+            Vector3 dir = desired - pivot;
+            float dLen = dir.magnitude;
+            if (dLen > 0.1f && Physics.SphereCast(pivot, 0.16f, dir / dLen, out RaycastHit hit, dLen, ~0, QueryTriggerInteraction.Ignore))
+            {
+                desired = pivot + (dir / dLen) * Mathf.Max(0.55f, hit.distance - 0.18f);
+            }
+
+            if (!tpHasSmoothed || !thirdPersonActiveLast)
+            {
+                tpSmoothedPos = desired;
+                tpHasSmoothed = true;
+                thirdPersonActiveLast = true;
+            }
+            else
+            {
+                tpSmoothedPos = Vector3.Lerp(tpSmoothedPos, desired, 1f - Mathf.Exp(-16f * Time.unscaledDeltaTime));
+            }
+            cam.transform.position = tpSmoothedPos;
+            cam.transform.LookAt(pivot + Vector3.up * 0.08f);
+        }
+
+        private static Texture2D GetWhiteTex()
+        {
+            if (sWhiteTex != null) return sWhiteTex;
+            sWhiteTex = new Texture2D(1, 1);
+            sWhiteTex.SetPixel(0, 0, Color.white);
+            sWhiteTex.Apply();
+            return sWhiteTex;
+        }
+
+        private static void EnsureGuiStyles()
+        {
+            if (sHudTitleStyle != null) return;
+            sHudTitleStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 13,
+                fontStyle = FontStyle.Bold,
+                normal = { textColor = Color.white },
+                richText = true
+            };
+            sHudSmallStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 11,
+                normal = { textColor = new Color(0.84f, 0.80f, 0.94f, 1f) },
+                richText = true
+            };
+            sHudArrayStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 14,
+                fontStyle = FontStyle.Normal,
+                alignment = TextAnchor.MiddleLeft,
+                padding = new RectOffset(0, 0, 0, 0),
+                margin = new RectOffset(0, 0, 0, 0),
+                normal = { textColor = new Color(0.86f, 0.86f, 0.90f, 1f) }
+            };
+        }
+
+        private static void DrawRectSolid(Rect r, Color c)
+        {
+            Color prev = GUI.color;
+            GUI.color = c;
+            GUI.DrawTexture(r, GetWhiteTex());
+            GUI.color = prev;
+        }
+
+        private static void DrawRectBorder(Rect r, float thick, Color c)
+        {
+            DrawRectSolid(new Rect(r.x, r.y, r.width, thick), c);
+            DrawRectSolid(new Rect(r.x, r.yMax - thick, r.width, thick), c);
+            DrawRectSolid(new Rect(r.x, r.y, thick, r.height), c);
+            DrawRectSolid(new Rect(r.xMax - thick, r.y, thick, r.height), c);
+        }
+
+        private void DrawVisualModsOnGui()
+        {
+            EnsureGuiStyles();
+            float now = Time.realtimeSinceStartup;
+            Color rainbow = Color.HSVToRGB((now * 0.25f) % 1f, 0.72f, 1f);
+            Camera cam = GetActiveEspCamera();
+
+            if (VisualWatermarkEnabled)
+                DrawWatermarkPill();
+
+            if (VisualArrayListEnabled)
+                DrawArrayListHud(now);
+
+            if (VisualCornerBoxEspEnabled && cam != null)
+                DrawCornerBoxes(cam);
+
+            if (VisualCrosshairMode > 0)
+                DrawCrosshair(VisualCrosshairMode);
+
+            if (VisualTargetHudEnabled && cam != null)
+                DrawTargetHud(cam);
+
+            if (VisualMiniRadarEnabled)
+                DrawMiniRadar();
+        }
+
+        private void DrawWatermarkPill()
+        {
+            int fps = Mathf.Clamp(Mathf.RoundToInt(1f / Mathf.Max(0.001f, Time.smoothDeltaTime)), 0, 999);
+            int ping = PhotonNetwork.InRoom ? PhotonNetwork.GetPing() : 0;
+            string room = PhotonNetwork.InRoom && PhotonNetwork.CurrentRoom != null ? PhotonNetwork.CurrentRoom.Name : "Menu";
+            int pCount = PhotonNetwork.InRoom && PhotonNetwork.CurrentRoom != null ? PhotonNetwork.CurrentRoom.PlayerCount : 0;
+            string txt = $"<color=#FFD733><b>Banana Botter</b></color> <color=#6D6487>|</color> {fps}fps  <color=#B8B0CC>{ping}ms</color>  <color=#6D6487>|</color>  {room} ({pCount})";
+            Vector2 sz = sHudSmallStyle.CalcSize(new GUIContent(txt));
+            Rect r = new Rect(14f, 14f, Mathf.Max(210f, sz.x + 28f), 28f);
+            DrawRectSolid(r, HudBg);
+            DrawRectBorder(r, 1.2f, HudBorder);
+            DrawRectSolid(new Rect(r.x, r.y, 3f, r.height), HudAccent);
+            DrawRectSolid(new Rect(r.x + 10f, r.y + 11f, 6f, 6f), new Color(0.33f, 1f, 0.56f, 1f));
+            GUI.Label(new Rect(r.x + 22f, r.y + 4f, r.width - 28f, 20f), txt, sHudSmallStyle);
+        }
+
+        private void DrawArrayListHud(float now)
+        {
+            var rawItems = new List<string>(40);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddMod(string m)
+            {
+                if (string.IsNullOrWhiteSpace(m)) return;
+                string txt = VisualArrayListLowercase ? m.Trim().ToLowerInvariant() : m.Trim();
+                if (seen.Add(txt)) rawItems.Add(txt);
+            }
+
+            // Visuals & ESP
+            AddMod("advanced arraylist");
+            if (MinecraftNametagsEnabled) AddMod("custom nametags");
+            if (VisualWatermarkEnabled) AddMod("watermark pill");
+            if (VisualChamsEnabled) AddMod("player chams");
+            if (VisualCornerBoxEspEnabled) AddMod("2d corner box esp");
+            if (BoxEspEnabled) AddMod("3d bounding box esp");
+            if (SkeletonEspEnabled) AddMod("skeleton esp");
+            if (WireframeEspEnabled) AddMod("wireframe esp");
+            if (TracersEspEnabled) AddMod("hand tracers");
+            if (VisualHandTrailsEnabled) AddMod("hand trails");
+            if (GamesenseRingsEnabled) AddMod("hand-tap rings");
+            if (GhostReactorEspEnabled) AddMod("ghost reactor esp");
+            if (VisualTargetHudEnabled) AddMod("target info hud");
+            if (VisualMiniRadarEnabled) AddMod("mini 2d radar");
+            if (RoomSummaryHudEnabled) AddMod("room summary hud");
+            if (OverheadModSymbolsEnabled) AddMod("overhead mod symbols");
+            if (OfficialGtBadgesEnabled) AddMod("official gt badges");
+            if (VisualPcFovEnabled) AddMod($"pc custom fov ({Mathf.RoundToInt(VisualPcFov)})");
+            if (VisualThirdPersonCamEnabled) AddMod("3rd person orbit cam");
+            if (VisualCrosshairMode > 0) AddMod("custom crosshair");
+            if (VisualNoFog) AddMod("disable fog");
+            if (VisualFullbright) AddMod("fullbright");
+            if (VisualFootstepParticles) AddMod("footstep sparkles");
+            if (VisualWorldTheme != 0)
+                AddMod(VisualWorldThemeLabels[Mathf.Clamp(VisualWorldTheme, 0, VisualWorldThemeLabels.Length - 1)]);
+
+            // Legs, WalkSim & Active Bot Mode
+            if (BananaLegsWalkSim.BotLegsWalkSimEnabled) AddMod("bot legs walksim");
+            else if (BananaLegsWalkSim.NetworkedWalkSimEnabled) AddMod("networked walksim");
+            if (BananaLegsWalkSim.LegsNotArmsEnabled) AddMod("legs not arms");
+            if (BananaLegsWalkSim.IsFirstPerson) AddMod("1st person cam");
+            if (Mode > 0 && Mode < ModeLabels.Length && !CopyMovement && !FreezeBots)
+                AddMod(ModeLabels[Mode]);
+
+            // Bot Controls, Tag, Grab, Profile & Console
+            if (CopyMovement) AddMod("copy movement");
+            if (FreezeBots) AddMod("freeze bots");
+            if (GrabBots) AddMod("grab bots");
+            if (AllowOthersGrab) AddMod("others can grab");
+            if (ThrowPhysics) AddMod("throw physics");
+            if (GravityEnabled) AddMod("gravity");
+            if (LocalPlayerEmote) AddMod("full-body emote");
+            if (TagAll) AddMod("tag all");
+            if (TagAura) AddMod("tag aura");
+            if (TagTarget) AddMod("tag target");
+            if (FlickTag) AddMod("flick tag");
+            if (AutoInfectBots) AddMod("auto infect bots");
+            if (TagNeverMe) AddMod("tag never me");
+            if (CleanVanillaPropsGuard) AddMod("clean vanilla guard");
+            if (AllModsShowcaseOn) AddMod("all mods showcase");
+            if (CustomFpsEnabled) AddMod("custom fps");
+            if (CustomPingEnabled) AddMod("custom ping");
+            if (SpazStatsEnabled) AddMod("spaz stats");
+            if (LocalRapidSnowball) AddMod("local rapid snowball");
+            if (LocalAutoSplash) AddMod("local auto splash");
+            var bc = BananaConsole.Instance;
+            if (bc != null)
+            {
+                if (bc.MenuUserTracers) AddMod("console tracers");
+                if (bc.MenuUserNametags) AddMod("console nametags");
+            }
+
+            if (rawItems.Count == 0) return;
+
+            sHudArrayStyle.alignment = VisualArrayListRightSide ? TextAnchor.MiddleRight : TextAnchor.MiddleLeft;
+
+            // Measure exact rendered pixel width and sort strictly descending (razor-sharp staircase taper)
+            var measured = new List<KeyValuePair<string, float>>(rawItems.Count);
+            for (int i = 0; i < rawItems.Count; i++)
+            {
+                string label = rawItems[i];
+                float textW = sHudArrayStyle.CalcSize(new GUIContent(label)).x;
+                measured.Add(new KeyValuePair<string, float>(label, textW));
+            }
+            measured.Sort((a, b) =>
+            {
+                int cmp = b.Value.CompareTo(a.Value);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Key, b.Key);
+            });
+
+            // Live-match active MenuTheme colors with harmonious flowing vertical gradient
+            Color accentA = config != null ? config.GetAccentColor() : HudAccent;
+            Color.RGBToHSV(accentA, out float h, out float s, out float v);
+            Color accentB;
+            if (s < 0.12f && config != null)
+            {
+                Color outline = config.GetWindowOutlineColor();
+                accentB = Color.Lerp(accentA, outline.maxColorComponent > 0.05f ? outline : new Color(0.55f, 0.65f, 0.85f, 1f), 0.55f);
+            }
+            else
+            {
+                accentB = Color.HSVToRGB((h + 0.14f) % 1f, Mathf.Clamp(s * 0.95f, 0.35f, 1f), Mathf.Clamp(v * 1.05f, 0.55f, 1f));
+            }
+            accentA.a = 1f;
+            accentB.a = 1f;
+
+            Color rawBg = config != null ? config.GetRecessedBgColor() : new Color(0.08f, 0.08f, 0.10f, 0.80f);
+            Color rowBg = new Color(rawBg.r * 0.68f, rawBg.g * 0.68f, rawBg.b * 0.72f, 0.82f);
+
+            Color rawText = config != null ? config.GetPrimaryTextColor() : Color.white;
+            Color textCol = Color.Lerp(rawText, new Color(0.84f, 0.84f, 0.88f, 1f), 0.25f);
+            textCol.a = 1f;
+            sHudArrayStyle.normal.textColor = textCol;
+
+            const float rowH = 22f;
+            const float rowPitch = 24f;
+            const float barW = 4f;
+            const float marginX = 12f;
+            float y = (VisualWatermarkEnabled && !VisualArrayListRightSide) ? 48f : 12f;
+
+            for (int i = 0; i < measured.Count; i++)
+            {
+                string label = measured[i].Key;
+                float textW = measured[i].Value;
+                float boxW = textW + 14f;
+
+                float wave = 0.5f + 0.5f * Mathf.Sin(now * 1.6f - i * 0.38f);
+                Color barCol = Color.Lerp(accentA, accentB, wave);
+                barCol.a = 1f;
+
+                if (VisualArrayListRightSide)
+                {
+                    float barX = Screen.width - marginX - barW;
+                    float boxX = barX - boxW;
+                    DrawRectSolid(new Rect(boxX, y, boxW, rowH), rowBg);
+                    DrawRectSolid(new Rect(barX, y, barW, rowH), barCol);
+                    GUI.Label(new Rect(boxX + 6f, y, textW + 2f, rowH), label, sHudArrayStyle);
+                }
+                else
+                {
+                    float barX = marginX;
+                    float boxX = barX + barW;
+                    DrawRectSolid(new Rect(barX, y, barW, rowH), barCol);
+                    DrawRectSolid(new Rect(boxX, y, boxW, rowH), rowBg);
+                    GUI.Label(new Rect(boxX + 6f, y, textW + 2f, rowH), label, sHudArrayStyle);
+                }
+
+                y += rowPitch;
+            }
+        }
+
+        private void DrawCornerBoxes(Camera cam)
+        {
+            UnityEngine.Object[] objs = WsFindObjects("VRRig", 1.25f);
+            for (int i = 0; i < objs.Length; i++)
+            {
+                var rig = objs[i] as VRRig;
+                if (rig == null || !rig.gameObject.activeInHierarchy || rig.isLocal || IsOwnLegBotRig(rig)) continue;
+                float sc = Mathf.Clamp(rig.scaleFactor, 0.25f, 4f);
+                Vector3 headW = (rig.headMesh != null ? rig.headMesh.transform.position : rig.transform.position) + Vector3.up * (0.28f * sc);
+                Vector3 footW = rig.transform.position - Vector3.up * (0.58f * sc);
+                Vector3 sTop = cam.WorldToScreenPoint(headW);
+                Vector3 sBot = cam.WorldToScreenPoint(footW);
+                if (sTop.z <= 0.1f || sBot.z <= 0.1f) continue;
+
+                float topY = Screen.height - sTop.y;
+                float botY = Screen.height - sBot.y;
+                float h = Mathf.Abs(botY - topY);
+                if (h < 10f || h > Screen.height * 1.4f) continue;
+                float w = h * 0.56f;
+                float x = sTop.x - w * 0.5f;
+                float y = Mathf.Min(topY, botY);
+                float cLen = Mathf.Max(5f, w * 0.26f);
+                Color col = GetRigEspColor(rig);
+
+                // 4 L-shaped corners
+                DrawRectSolid(new Rect(x, y, cLen, 2f), col);
+                DrawRectSolid(new Rect(x, y, 2f, cLen), col);
+                DrawRectSolid(new Rect(x + w - cLen, y, cLen, 2f), col);
+                DrawRectSolid(new Rect(x + w - 2f, y, 2f, cLen), col);
+                DrawRectSolid(new Rect(x, y + h - 2f, cLen, 2f), col);
+                DrawRectSolid(new Rect(x, y + h - cLen, 2f, cLen), col);
+                DrawRectSolid(new Rect(x + w - cLen, y + h - 2f, cLen, 2f), col);
+                DrawRectSolid(new Rect(x + w - 2f, y + h - cLen, 2f, cLen), col);
+            }
+        }
+
+        private void DrawCrosshair(int mode)
+        {
+            float cx = Screen.width * 0.5f;
+            float cy = Screen.height * 0.5f;
+            if (mode == 1)
+            {
+                DrawRectSolid(new Rect(cx - 2.5f, cy - 2.5f, 5f, 5f), new Color(0f, 0f, 0f, 0.85f));
+                DrawRectSolid(new Rect(cx - 1.5f, cy - 1.5f, 3f, 3f), HudAccent);
+            }
+            else if (mode == 2)
+            {
+                DrawRectSolid(new Rect(cx - 8f, cy - 1f, 5f, 2f), HudAccent);
+                DrawRectSolid(new Rect(cx + 3f, cy - 1f, 5f, 2f), HudAccent);
+                DrawRectSolid(new Rect(cx - 1f, cy - 8f, 2f, 5f), HudAccent);
+                DrawRectSolid(new Rect(cx - 1f, cy + 3f, 2f, 5f), HudAccent);
+            }
+            else if (mode == 3)
+            {
+                float spread = BananaLegsWalkSim.CurrentHorizSpeedNorm > 0.2f ? 10f : 6f;
+                DrawRectBorder(new Rect(cx - spread, cy - spread, spread * 2f, spread * 2f), 1.5f, HudAccent);
+                DrawRectSolid(new Rect(cx - 1.5f, cy - 1.5f, 3f, 3f), Color.white);
+            }
+        }
+
+        private void DrawTargetHud(Camera cam)
+        {
+            VRRig best = null;
+            float bestScore = float.MaxValue;
+            Vector2 center = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
+            UnityEngine.Object[] objs = WsFindObjects("VRRig", 1.25f);
+            for (int i = 0; i < objs.Length; i++)
+            {
+                var r = objs[i] as VRRig;
+                if (r == null || !r.gameObject.activeInHierarchy || r.isLocal || IsOwnLegBotRig(r)) continue;
+                Vector3 hp = r.headMesh != null ? r.headMesh.transform.position : r.transform.position;
+                float dist = Vector3.Distance(cam.transform.position, hp);
+                if (dist > 30f) continue;
+                Vector3 sp = cam.WorldToScreenPoint(hp);
+                if (sp.z <= 0.1f) continue;
+                float scDist = Vector2.Distance(center, new Vector2(sp.x, Screen.height - sp.y));
+                float score = scDist + dist * 4f;
+                if (score < bestScore) { bestScore = score; best = r; }
+            }
+            if (best == null) return;
+
+            NetPlayer creator = (sRigCreatorField?.GetValue(best) as NetPlayer) ?? best.Creator;
+            int actorNr = creator != null ? creator.ActorNumber : -1;
+            Player pp = (actorNr > 0 && PhotonNetwork.CurrentRoom != null) ? PhotonNetwork.CurrentRoom.GetPlayer(actorNr) : null;
+            string name = SanitizeRichText(pp?.NickName ?? creator?.NickName ?? "Player");
+            GetRigFpsAndPing(best, out int fps, out int ping);
+            Vector3 hpBest = best.headMesh != null ? best.headMesh.transform.position : best.transform.position;
+            int distM = Mathf.RoundToInt(Vector3.Distance(cam.transform.position, hpBest));
+            bool tagged = IsRigTaggedMaterial(best);
+            string status = tagged ? "<color=#FF5555>TAGGED</color>" : "<color=#55FF88>SAFE</color>";
+
+            Rect card = new Rect(Screen.width * 0.5f - 125f, Screen.height - 118f, 250f, 64f);
+            DrawRectSolid(card, HudBg);
+            DrawRectBorder(card, 1.3f, HudBorder);
+            DrawRectSolid(new Rect(card.x, card.y, 3f, card.height), tagged ? new Color(1f, 0.28f, 0.28f) : HudAccent);
+            DrawRectSolid(new Rect(card.x + 12f, card.y + 12f, 38f, 38f), best.playerColor.maxColorComponent > 0.05f ? best.playerColor : HudAccent);
+            DrawRectBorder(new Rect(card.x + 12f, card.y + 12f, 38f, 38f), 1f, new Color(1f, 1f, 1f, 0.35f));
+            GUI.Label(new Rect(card.x + 60f, card.y + 9f, 180f, 20f), $"{name}  {status}", sHudTitleStyle);
+            GUI.Label(new Rect(card.x + 60f, card.y + 29f, 180f, 20f), $"{distM}m  ·  <color=#55FF88>{fps}fps</color>  ·  {ping}ms", sHudSmallStyle);
+        }
+
+        private void DrawMiniRadar()
+        {
+            VRRig local = VRRig.LocalRig;
+            if (local == null) return;
+            const float sz = 144f;
+            const float range = 22f;
+            Rect r = new Rect(14f, Screen.height - sz - 14f, sz, sz);
+            Vector2 ctr = new Vector2(r.x + sz * 0.5f, r.y + sz * 0.5f);
+
+            DrawRectSolid(r, HudBg);
+            DrawRectBorder(r, 1.3f, HudBorder);
+            DrawRectSolid(new Rect(ctr.x - 1f, r.y + 6f, 2f, sz - 12f), new Color(1f, 1f, 1f, 0.08f));
+            DrawRectSolid(new Rect(r.x + 6f, ctr.y - 1f, sz - 12f, 2f), new Color(1f, 1f, 1f, 0.08f));
+            DrawRectSolid(new Rect(ctr.x - 3f, ctr.y - 3f, 6f, 6f), HudAccent);
+
+            Vector3 fwd = BananaLegsWalkSim.GetWalkSimForward(local);
+            Vector3 right = new Vector3(fwd.z, 0f, -fwd.x);
+            Vector3 origin = local.transform.position;
+
+            UnityEngine.Object[] objs = WsFindObjects("VRRig", 1.25f);
+            for (int i = 0; i < objs.Length; i++)
+            {
+                var rig = objs[i] as VRRig;
+                if (rig == null || !rig.gameObject.activeInHierarchy || rig.isLocal || IsOwnLegBotRig(rig)) continue;
+                Vector3 d = rig.transform.position - origin;
+                float dx = Vector3.Dot(d, right) / range;
+                float dz = Vector3.Dot(d, fwd) / range;
+                float mag = Mathf.Sqrt(dx * dx + dz * dz);
+                if (mag > 0.92f) { dx /= mag / 0.92f; dz /= mag / 0.92f; }
+                float px = ctr.x + dx * (sz * 0.46f);
+                float py = ctr.y - dz * (sz * 0.46f);
+                Color bc = IsRigTaggedMaterial(rig) ? new Color(1f, 0.28f, 0.28f, 1f) : (rig.playerColor.maxColorComponent > 0.08f ? rig.playerColor : Color.white);
+                DrawRectSolid(new Rect(px - 3f, py - 3f, 6f, 6f), bc);
+            }
+        }
+    }
+}

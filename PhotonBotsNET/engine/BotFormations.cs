@@ -1,0 +1,7860 @@
+using System;
+using System.Collections.Generic;
+
+namespace BotEngine;
+
+public struct BotFormationPose
+{
+    public bool Valid;
+    public V3 Pos;
+    public Q4 BodyRot;
+    public Q4 HeadRot;
+    public V3 LHandPos;
+    public Q4 LHandRot;
+    public V3 RHandPos;
+    public Q4 RHandRot;
+    public float Yaw;
+    public int HandPosition;
+    public bool RideLeftGrabbable;
+    public bool RideRightGrabbable;
+    public bool IsLowerLimbRole;
+    public bool UseForwardKneeIK;
+    public Q4 TargetBodyRot;
+    public V3 LeftElbowDir;
+    public V3 RightElbowDir;
+    public bool UseNativeHoldWeld;
+    public int NativeHoldViewId;
+    public V3 NativeHoldOffset;
+}
+
+/// <summary>
+/// Coordinates multi-bot articulated creatures, vehicles, and flying constructs (modes 14..29),
+/// densely re-indexing active eligible bots and supporting both VR joystick control and target following/circling.
+/// </summary>
+public sealed class BotFormationCoordinator
+{
+    public const int HandClosedRight = 999;
+    public const int HandClosedLeft = 999_000;
+    public const int HandClosedBoth = 999_999;
+
+    private const int SpineCap = 400;
+    private const float StandingRigHeight = 0.56f;
+    private static readonly V3 DefaultL = new(-0.22f, -0.35f, 0.25f);
+    private static readonly V3 DefaultR = new(0.22f, -0.35f, 0.25f);
+    // 170 deg pitch around local X folds the head mesh along torso local -Y (deep inside the torso)
+    // and tilts the snout inward into the chest core so nothing pokes out front or back.
+    private static readonly Q4 HiddenBackwardsHeadRot = RigMath.FromUnityEulerDeg(170f, 0f, 0f);
+    // 180 deg Z-roll folds the skull straight down into the torso core and +35 deg X buries face/mouth well behind the chest wall so nothing z-fights through.
+    private static readonly Q4 HiddenInsideBodyHeadRot = RigMath.FromUnityEulerDeg(165f, 95f, -5f);
+
+    private static float EffectiveRigScale(BotState s) =>
+        (s != null && s.betaUnlocked && s.trainShrink)
+            ? Math.Clamp(s.trainScale > 0.05f ? s.trainScale : 0.38f, 0.15f, 0.90f)
+            : 1.0f;
+
+    private int lastMode = -1;
+    private bool initialized;
+    private V3 rootPos;
+    private float rootYaw;
+    private float rootPitch;
+    private float rootRoll;
+    private float phase;
+    private float movePhase;
+    private float moveBlend;
+    private float orbitAngle;
+    private float wheelAngle;
+    private float heliRotorAngle;
+    private float treadProgress;
+    private float dominoTime;
+    private int lastCatapultSeq;
+    private float catapultLaunchTimer;
+    private V3 aiBipedalGoal;
+    private bool aiBipedalHasGoal;
+    private double aiBipedalNextPickAt = -100.0;
+    private float aiBipedalTalkPhase;
+    private int aiBipedalSeed;
+    private bool userLegsInit;
+    private int mode120EmoteFbSeq = -1;
+    private int mode120EmoteFbIdx = -1;
+    private double mode120EmoteFbStart;
+    private int mode124EmoteFbSeq = -1;
+    private int mode124EmoteFbIdx = -1;
+    private double mode124EmoteFbStart;
+
+    private static double ResolveFormationEmoteSampleTime(
+        int emoteSeq, int emoteIdx, float emoteSpeed, bool emoteFreeze, double now,
+        ref int fbSeq, ref int fbIdx, ref double fbStart)
+    {
+        if (emoteSeq != fbSeq || emoteIdx != fbIdx)
+        {
+            fbSeq = emoteSeq;
+            fbIdx = emoteIdx;
+            fbStart = now;
+        }
+        float eSpeed = emoteSpeed > 0.05f ? emoteSpeed : 1f;
+        double syncStart = fbStart;
+        if (EmoteSyncClock.TryGetState(emoteSeq, emoteIdx, out bool sPrep, out bool sReady, out double sStartAt))
+        {
+            if (sReady)
+                syncStart = sStartAt;
+            else if (sPrep && (now - fbStart) < 0.65)
+                syncStart = now;
+        }
+        double sampleTime = Math.Max(0.0, (now - syncStart) * eSpeed);
+        if (emoteFreeze) sampleTime = 0.25;
+        return sampleTime;
+    }
+    private V3 userLegsPrevPos;
+    private float userLegsPrevYaw;
+    private float userLegsSmoothedYaw;
+    private V3 userLegsVel;
+    private float userLegsStepPhase;
+    private float userLegsAmp;
+    private float userLegsAirBlend;
+    private float userLegsDancePhase;
+    private bool headTotemInit;
+    private V3 headTotemPrevPos;
+    private float headTotemPrevYaw;
+    private float headTotemSmoothedYaw;
+    private V3 headTotemVel;
+    private float headTotemTurnRate;
+    private enum PuppetHoldKind { None, Body, UpperLeftHand, UpperRightHand, LowerLeftFoot, LowerRightFoot, Head }
+
+    private sealed class LinkedBipedalPuppet
+    {
+        public bool Initialized;
+        public bool IsSolo;
+        public V3 RootPos;
+        public Q4 RootRot = RigMath.Identity;
+        public Q4 HeadRot = RigMath.Identity;
+        public V3 TopLPos = new(-0.26f, -0.58f, 0.04f);
+        public Q4 TopLRot = RigMath.Identity;
+        public V3 TopRPos = new(0.26f, -0.58f, 0.04f);
+        public Q4 TopRRot = RigMath.Identity;
+        public V3 LegLPos = new(-0.16f, 0.74f, 0.04f);
+        public Q4 LegLRot = RigMath.Identity;
+        public V3 LegRPos = new(0.16f, 0.74f, 0.04f);
+        public Q4 LegRRot = RigMath.Identity;
+        public V3 Velocity;
+        public V3 AngVel;
+        public bool PhysicsActive;
+        public bool Settled;
+    }
+
+    private sealed class PuppetHandHold
+    {
+        public PuppetHoldKind Kind = PuppetHoldKind.None;
+        public int PuppetIdx = -1;
+        public V3 LocalPosOffset;
+        public Q4 LocalRotOffset = RigMath.Identity;
+        public V3 PrevPos;
+        public V3 SmoothedVel;
+        public bool HasPrev;
+    }
+
+    private sealed class PuppetGrabberState
+    {
+        public readonly PuppetHandHold Left = new();
+        public readonly PuppetHandHold Right = new();
+        public bool TwoHandBodyActive;
+        public int TwoHandPuppetIdx = -1;
+        public V3 TwoHandInitSpan;
+        public V3 TwoHandInitMidOffset;
+        public Q4 TwoHandInitRot = RigMath.Identity;
+    }
+
+    private readonly List<LinkedBipedalPuppet> bipedalPuppets = new();
+    private readonly Dictionary<int, PuppetGrabberState> puppetGrabbers = new();
+    private int lastPuppetPoseResetSeq = -1;
+    private readonly List<V3> spineTrail = new(SpineCap);
+    private readonly Dictionary<int, BotFormationPose> slotPoses = new();
+
+    public static bool IsFormationMode(int mode) =>
+        (mode >= 14 && mode <= 29) ||
+        (mode >= 48 && mode <= 52) ||
+        (mode >= 56 && mode <= 65) ||
+        (mode >= 71 && mode <= 76) ||
+        (mode >= 78 && mode <= 93) ||
+        mode == 120 ||
+        mode == 123 ||
+        mode == 124;
+
+    public void Reset()
+    {
+        lastMode = -1;
+        initialized = false;
+        spineTrail.Clear();
+        slotPoses.Clear();
+        phase = 0f;
+        movePhase = 0f;
+        moveBlend = 0f;
+        orbitAngle = 0f;
+        wheelAngle = 0f;
+        heliRotorAngle = 0f;
+        treadProgress = 0f;
+        dominoTime = 0f;
+        lastCatapultSeq = 0;
+        catapultLaunchTimer = 0f;
+        aiBipedalHasGoal = false;
+        aiBipedalNextPickAt = -100.0;
+        aiBipedalTalkPhase = 0f;
+        aiBipedalSeed = 0;
+        userLegsInit = false;
+        userLegsPrevPos = default;
+        userLegsPrevYaw = 0f;
+        userLegsSmoothedYaw = 0f;
+        userLegsVel = default;
+        userLegsStepPhase = 0f;
+        userLegsAmp = 0f;
+        userLegsAirBlend = 0f;
+        userLegsDancePhase = 0f;
+        headTotemInit = false;
+        headTotemPrevPos = default;
+        headTotemPrevYaw = 0f;
+        headTotemSmoothedYaw = 0f;
+        headTotemVel = default;
+        headTotemTurnRate = 0f;
+        bipedalPuppets.Clear();
+        puppetGrabbers.Clear();
+        lastPuppetPoseResetSeq = -1;
+        rootPitch = 0f;
+        rootRoll = 0f;
+    }
+
+    public bool TryGetPose(int slot, out BotFormationPose pose) => slotPoses.TryGetValue(slot, out pose);
+
+    public void Update(
+        IReadOnlyList<Bot> bots,
+        BotState s,
+        V3 fallbackAnchorPos,
+        V3 fallbackAnchorFwd,
+        double now,
+        float dt,
+        bool requireJoined = true)
+    {
+        slotPoses.Clear();
+        if (s == null || bots == null || bots.Count == 0 || !IsFormationMode(s.mode) || s.copyMovement || s.freezeBots || s.grab != 0)
+        {
+            if (s == null || !IsFormationMode(s.mode))
+            {
+                initialized = false;
+                lastMode = -1;
+            }
+            return;
+        }
+
+        if (s.mode != lastMode)
+        {
+            lastMode = s.mode;
+            initialized = false;
+            spineTrail.Clear();
+            phase = 0f;
+            movePhase = 0f;
+            moveBlend = 0f;
+            dominoTime = 0f;
+            heliRotorAngle = 0f;
+            aiBipedalHasGoal = false;
+            aiBipedalNextPickAt = -100.0;
+            aiBipedalTalkPhase = 0f;
+            userLegsInit = false;
+            userLegsPrevPos = default;
+            userLegsPrevYaw = 0f;
+            userLegsSmoothedYaw = 0f;
+            userLegsVel = default;
+            userLegsStepPhase = 0f;
+            userLegsAmp = 0f;
+            userLegsAirBlend = 0f;
+            userLegsDancePhase = 0f;
+            headTotemInit = false;
+            headTotemPrevPos = default;
+            headTotemPrevYaw = 0f;
+            headTotemSmoothedYaw = 0f;
+            headTotemVel = default;
+            headTotemTurnRate = 0f;
+            bipedalPuppets.Clear();
+            puppetGrabbers.Clear();
+            lastPuppetPoseResetSeq = -1;
+            rootPitch = 0f;
+            rootRoll = 0f;
+        }
+
+        var active = new List<Bot>(bots.Count);
+        for (int i = 0; i < bots.Count; i++)
+        {
+            var b = bots[i];
+            if (b == null || b.Failed) continue;
+            if (requireJoined && !b.Joined) continue;
+            if (b.IsAnyGrabActive || b.IsPhysicsOrSuspended) continue;
+
+            var eff = Bot.ResolveEffectiveState(s, b.Slot);
+            if (eff == null || eff.mode != s.mode || eff.copyMovement || eff.freezeBots || eff.grab != 0)
+                continue;
+
+            if (eff.slotTargets != null && b.Slot >= 0 && b.Slot < eff.slotTargets.Length)
+            {
+                var st = eff.slotTargets[b.Slot];
+                if (!(st.x == 0f && st.y == 0f && st.z == 0f) && float.IsFinite(st.x))
+                    continue;
+            }
+            active.Add(b);
+        }
+
+        if (active.Count == 0) return;
+
+        float stepDt = Math.Clamp(dt, 0.001f, 0.08f);
+
+        bool useLobbyTarget = s.targetActor > 0 || !string.IsNullOrEmpty(s.targetName) || s.targetAuto;
+        bool useLocalLivePose = s.poseValid &&
+            s.localActorNr > 0 &&
+            s.targetActor == s.localActorNr &&
+            (Math.Abs(s.bodyPos.x) > 0.001f || Math.Abs(s.bodyPos.y) > 0.001f || Math.Abs(s.bodyPos.z) > 0.001f);
+        V3 anchorPos = fallbackAnchorPos;
+        V3 anchorFwd = fallbackAnchorFwd;
+        if (useLocalLivePose)
+        {
+            anchorPos = s.bodyPos;
+            anchorFwd = s.forward;
+        }
+        else if (useLobbyTarget && LobbyTracker.TryResolveTarget(s.targetActor, s.targetName, s.targetAuto, now, 0f, out var tPose, out _))
+        {
+            anchorPos = tPose.BodyPos;
+            anchorFwd = tPose.Forward;
+        }
+        anchorFwd = NormFlat(anchorFwd);
+
+        float surfaceY = ResolveSurfaceY(s, active, anchorPos);
+        float airY = anchorPos.y + 2.8f;
+
+        bool joyOnly = s.formationControlMode == 1;
+        float mx = joyOnly && Math.Abs(s.joyMoveX) > 0.12f ? Math.Clamp(s.joyMoveX, -1f, 1f) : 0f;
+        float my = joyOnly && Math.Abs(s.joyMoveY) > 0.12f ? Math.Clamp(s.joyMoveY, -1f, 1f) : 0f;
+        float mud = joyOnly && Math.Abs(s.joyUpDown) > 0.12f ? Math.Clamp(s.joyUpDown, -1f, 1f) : 0f;
+        float turnX = joyOnly && Math.Abs(s.joyTurnX) > 0.12f ? Math.Clamp(s.joyTurnX, -1f, 1f) : 0f;
+        bool hasJoyMove = joyOnly && (mx * mx + my * my) > 0.01f;
+        bool hasJoy = joyOnly && (hasJoyMove || Math.Abs(mud) > 0.01f || Math.Abs(turnX) > 0.01f);
+
+        double joyYawRad = s.joyYawDeg * Math.PI / 180.0;
+        V3 jFwd = new((float)Math.Sin(joyYawRad), 0f, (float)Math.Cos(joyYawRad));
+        V3 jRight = new(jFwd.z, 0f, -jFwd.x);
+        V3 joyDir = new(jRight.x * mx + jFwd.x * my, 0f, jRight.z * mx + jFwd.z * my);
+        float joyMag = (float)Math.Sqrt(joyDir.x * joyDir.x + joyDir.z * joyDir.z);
+        V3 joyUnit = joyMag > 0.01f ? new V3(joyDir.x / joyMag, 0f, joyDir.z / joyMag) : jFwd;
+
+        int k = active.Count;
+        float walkSpd = Math.Max(2.2f, s.walkSpeed);
+        float orbitSpd = Math.Max(1.0f, s.orbitSpeed);
+        float orbitR = Math.Max(1.8f, s.radius);
+
+        float flatFloorY = surfaceY + 0.20f;
+        float standFloorY = surfaceY + 0.56f;
+
+        switch (s.mode)
+        {
+            case 14:
+                UpdateCentipede(s, active, anchorPos, anchorFwd, flatFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, stepDt);
+                break;
+            case 15:
+                UpdateHelicopter(active, anchorPos, airY, surfaceY + 0.35f, joyOnly, joyUnit, joyMag, mx, mud, turnX, hasJoy, walkSpd, orbitSpd, orbitR, now, stepDt);
+                break;
+            case 16:
+                UpdateSkyDragon(active, anchorPos, airY, surfaceY + 0.35f, joyOnly, joyUnit, joyMag, mx, mud, turnX, hasJoy, walkSpd, orbitSpd, orbitR, now, stepDt);
+                break;
+            case 17:
+                UpdateGiantMech(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 18:
+                UpdateFighterJet(active, anchorPos, airY + 0.6f, surfaceY + 0.35f, joyOnly, joyUnit, joyMag, mx, mud, turnX, hasJoy, walkSpd, orbitSpd, Math.Max(2.8f, orbitR), now, stepDt);
+                break;
+            case 19:
+                UpdateRollingWheel(s, active, anchorPos, anchorFwd, surfaceY, flatFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 20:
+                UpdateSpiderScorpion(s, active, anchorPos, anchorFwd, surfaceY, surfaceY + 0.26f, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 21:
+                UpdateTankTreads(s, active, anchorPos, anchorFwd, surfaceY, flatFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, stepDt);
+                break;
+            case 22:
+                UpdateSpinningUfo(active, anchorPos, airY + 0.4f, surfaceY + 0.35f, joyOnly, joyUnit, joyMag, mud, turnX, hasJoy, walkSpd, orbitSpd, orbitR, now, stepDt);
+                break;
+            case 23:
+                UpdateInchworm(s, active, anchorPos, anchorFwd, flatFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, stepDt);
+                break;
+            case 24:
+                UpdateHumanPyramid(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, stepDt);
+                break;
+            case 25:
+                UpdateConveyorBelt(s, active, anchorPos, anchorFwd, surfaceY + 0.20f, 0f, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, stepDt);
+                break;
+            case 26:
+                UpdateTornadoVortex(active, anchorPos, surfaceY + 0.28f, 0f, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, orbitSpd, orbitR, stepDt);
+                break;
+            case 27:
+                UpdateDominoChain(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 28:
+                UpdateStadiumWave(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, stepDt);
+                break;
+            case 29:
+                UpdateBoxingSpar(s, active, anchorPos, surfaceY, standFloorY, orbitSpd, orbitR, stepDt);
+                break;
+            case 48:
+                UpdatePirateShip(s, active, anchorPos, anchorFwd, surfaceY, surfaceY + 0.24f, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 49:
+                UpdateGorillaTrain(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, stepDt);
+                break;
+            case 50:
+                UpdateCobraHydra(s, active, anchorPos, anchorFwd, surfaceY, flatFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 51:
+                UpdateMonsterTruck(s, active, anchorPos, anchorFwd, surfaceY, surfaceY + 0.36f, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, stepDt);
+                break;
+            case 52:
+                UpdateFerrisWheel(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, stepDt);
+                break;
+            case 56:
+                UpdateRocketShip(active, anchorPos, airY + 0.8f, surfaceY + 0.35f, joyOnly, joyUnit, joyMag, mx, mud, turnX, hasJoy, walkSpd, orbitSpd, orbitR, now, stepDt);
+                break;
+            case 57:
+                UpdateHotAirBalloon(active, anchorPos, airY + 1.0f, surfaceY + 0.35f, joyOnly, joyUnit, joyMag, mx, mud, turnX, hasJoy, walkSpd, orbitSpd, orbitR, now, stepDt);
+                break;
+            case 58:
+                UpdateSubmarine(active, anchorPos, airY + 0.2f, surfaceY + 0.35f, joyOnly, joyUnit, joyMag, mx, mud, turnX, hasJoy, walkSpd, orbitSpd, orbitR, now, stepDt);
+                break;
+            case 59:
+                UpdateSpeedboat(s, active, anchorPos, anchorFwd, surfaceY, surfaceY + 0.28f, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 60:
+                UpdateGiantTarantula(s, active, anchorPos, anchorFwd, surfaceY, surfaceY + 0.34f, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 61:
+                UpdateGiantTRex(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 62:
+                UpdatePartyBus(s, active, anchorPos, anchorFwd, surfaceY, surfaceY + 0.32f, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 63:
+                UpdateGiantWindmill(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 64:
+                UpdateMagicCarpet(active, anchorPos, airY, surfaceY + 0.35f, joyOnly, joyUnit, joyMag, mx, mud, turnX, hasJoy, walkSpd, orbitSpd, orbitR, now, stepDt);
+                break;
+            case 65:
+                UpdateBoxingGodzilla(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt);
+                break;
+            case 71:
+                UpdateRideableMechSuit(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, now, stepDt);
+                break;
+            case 72:
+                UpdateSkyBridgeStairs(s, active, anchorPos, anchorFwd, flatFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, mud, walkSpd, stepDt);
+                break;
+            case 73:
+                UpdateUfoTractorBeam(active, anchorPos, airY, standFloorY, joyOnly, joyUnit, joyMag, mx, mud, turnX, hasJoy, walkSpd, orbitSpd, orbitR, now, stepDt);
+                break;
+            case 74:
+                UpdateCatapultTrebuchet(s, active, anchorPos, anchorFwd, surfaceY, standFloorY, joyOnly, joyUnit, joyMag, mud, hasJoyMove, walkSpd, stepDt);
+                break;
+            case 75:
+                UpdateGiantAnalogClock(s, active, anchorPos, anchorFwd, standFloorY, orbitSpd, orbitR, turnX, now);
+                break;
+            case 76:
+                UpdateCustomFormation(s, active, anchorPos, anchorFwd, surfaceY, standFloorY);
+                break;
+            case 78:
+                UpdateBipedalMonke(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt, aiMode: false, turnX: turnX);
+                break;
+            case 79:
+                UpdateBipedalMonke(s, active, anchorPos, anchorFwd, surfaceY, joyOnly: false, joyUnit, joyMag: 0f, hasJoy: false, walkSpd, now, stepDt, aiMode: true, turnX: 0f);
+                break;
+            case 80:
+                UpdateGiantSlenderman(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt, turnX: turnX);
+                break;
+            case 81:
+                UpdateCentaur(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt, turnX: turnX);
+                break;
+            case 82:
+                UpdateBipedalEmoteDancer(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt, turnX: turnX);
+                break;
+            case 83:
+                UpdateBipedalMirrorClone(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt, turnX: turnX);
+                break;
+            case 84:
+                UpdateBipedalTagEvader(s, active, anchorPos, anchorFwd, surfaceY, walkSpd, now, stepDt);
+                break;
+            case 85:
+                UpdateScaledBipedalMonke(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt, turnX: turnX);
+                break;
+            case 86:
+                UpdateRideableKingKong(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt, turnX: turnX);
+                break;
+            case 87:
+                UpdateFlyingWingJetpack(s, active, anchorPos, anchorFwd, now);
+                break;
+            case 88:
+                UpdateScaledSpiderHydra(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt, turnX: turnX);
+                break;
+            case 89:
+                UpdateMonkeThroneChariot(s, active, anchorPos, anchorFwd, standFloorY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt, turnX: turnX);
+                break;
+            case 90:
+                UpdateBotTrampolinePad(s, active, anchorPos, anchorFwd, surfaceY, now);
+                break;
+            case 91:
+                UpdateBipedalFightClub(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 92:
+                UpdateBipedalSquadSync(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoyMove, walkSpd, now, stepDt, turnX: turnX);
+                break;
+            case 93:
+                UpdateGrabbableLinkedBipedal(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoyMove, mud, turnX, walkSpd, now, stepDt);
+                break;
+            case 120:
+                UpdateMenuUserLegs(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 123:
+                UpdateHeadStackTotem(s, active, anchorPos, anchorFwd, now, stepDt);
+                break;
+            case 124:
+                UpdateLeggedPuppetPair(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+        }
+    }
+
+    // Mode 14: Articulated Centipede (rank 0 leads directly; arms/legs move only when moving)
+
+    private void UpdateCentipede(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.4f, groundY, anchorPos.z + anchorFwd.z * 2.4f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+            spineTrail.Clear();
+            V3 back = ForwardFromYaw(rootYaw + 180f);
+            for (int i = 0; i < 60; i++)
+                spineTrail.Add(new V3(rootPos.x + back.x * (i * 0.14f), groundY, rootPos.z + back.z * (i * 0.14f)));
+        }
+
+        V3 before = rootPos;
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 1.1f, slither: true);
+        float moved = (float)Math.Sqrt((rootPos.x - before.x) * (rootPos.x - before.x) + (rootPos.z - before.z) * (rootPos.z - before.z));
+        if (moved > 0.003f)
+            PushSpineSample(rootPos);
+
+        const float segSpacing = 0.68f;
+        float amp = moveBlend;
+        V3 prevPos = rootPos;
+        for (int rank = 0; rank < active.Count; rank++)
+        {
+            V3 segPos;
+            float segYaw;
+            if (rank == 0)
+            {
+                // Front leader bot sits directly at the driven head root and leads all trailing joints.
+                segPos = rootPos;
+                segYaw = rootYaw;
+            }
+            else
+            {
+                var (sp, sDir) = SampleSpineAtDistance(rank * segSpacing, ForwardFromYaw(rootYaw));
+                segPos = sp;
+                float dx = prevPos.x - segPos.x;
+                float dz = prevPos.z - segPos.z;
+                segYaw = (dx * dx + dz * dz > 0.0004f) ? YawDegFrom(new V3(dx, 0f, dz)) : YawDegFrom(sDir);
+            }
+            prevPos = segPos;
+
+            float segY = SampleSlotSurfaceY(s, active[rank].Slot, groundY - 0.20f) + 0.20f;
+            float legWave = movePhase * 3.2f - rank * 1.15f;
+            float rollSway = (float)Math.Sin(legWave) * 10f * amp;
+            Q4 bRot = FaceDownYawRot(segYaw, pitchBiasDeg: 0f, rollDeg: rollSway);
+
+            float lStep = (float)Math.Sin(legWave) * amp;
+            float rStep = (float)Math.Sin(legWave + Math.PI) * amp;
+            V3 lPos, rPos;
+            Q4 lRot, rRot, hRot;
+            if (rank == 0)
+            {
+                float lReach = (float)Math.Cos(legWave) * 0.24f * amp;
+                float rReach = (float)Math.Cos(legWave + Math.PI) * 0.24f * amp;
+                lPos = new V3(-0.34f - 0.04f * amp, -0.14f + lStep * 0.12f, 0.34f + lReach);
+                rPos = new V3(0.34f + 0.04f * amp, -0.14f + rStep * 0.12f, 0.34f + rReach);
+                lRot = RigMath.FromUnityEulerDeg(lStep * 28f, 0f, -15f);
+                rRot = RigMath.FromUnityEulerDeg(rStep * 28f, 0f, 15f);
+                hRot = RigMath.FromUnityEulerDeg(-54f + (float)Math.Cos(legWave) * 8f * amp, (float)Math.Sin(legWave) * 20f * amp, 0f);
+            }
+            else
+            {
+                lPos = new V3(-0.68f - 0.06f * amp, -0.14f + lStep * 0.14f, 0.28f * (float)Math.Cos(legWave) * amp);
+                rPos = new V3(0.68f + 0.06f * amp, -0.14f + rStep * 0.14f, 0.28f * (float)Math.Cos(legWave + Math.PI) * amp);
+                lRot = RigMath.FromUnityEulerDeg(lStep * 32f, 0f, -20f);
+                rRot = RigMath.FromUnityEulerDeg(rStep * 32f, 0f, 20f);
+                hRot = RigMath.FromUnityEulerDeg(-15f, (float)Math.Sin(legWave) * 14f * amp, 0f);
+            }
+
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(segPos.x, segY, segPos.z),
+                BodyRot = bRot,
+                HeadRot = hRot,
+                LHandPos = lPos,
+                LHandRot = lRot,
+                RHandPos = rPos,
+                RHandRot = rRot,
+                Yaw = segYaw
+            };
+        }
+    }
+
+    // Mode 15: Combined Multi-Bot Helicopter (dual-stick flyable w/ yaw/pitch/roll/landing skids OR circling target)
+
+    private void UpdateHelicopter(
+        List<Bot> active, V3 anchorPos, float airY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, float stickX, float stickMud, float turnX, bool hasJoy,
+        float walkSpd, float orbitSpd, float orbitR, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            orbitAngle = 0f;
+            heliRotorAngle = 0f;
+            rootPos = new V3(anchorPos.x + orbitR, airY, anchorPos.z);
+            rootYaw = 0f;
+        }
+
+        float effOrbitR = Math.Max(2.2f, orbitR);
+        float minFloorY = groundY + 0.32f;
+        if (joyOnly)
+        {
+            float alpha = 1f - (float)Math.Exp(-6.0 * dt);
+            if (hasJoy)
+            {
+                float flySpd = walkSpd * 1.45f;
+                rootPos = new V3(
+                    Math.Clamp(rootPos.x + joyUnit.x * joyMag * flySpd * dt, -900f, 900f),
+                    Math.Clamp(Math.Max(minFloorY, rootPos.y + stickMud * flySpd * dt), -900f, 900f),
+                    Math.Clamp(rootPos.z + joyUnit.z * joyMag * flySpd * dt, -900f, 900f));
+
+                if (Math.Abs(turnX) > 0.01f)
+                    rootYaw = (rootYaw + turnX * 135f * dt) % 360f;
+                else if (joyMag > 0.08f)
+                    rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(joyUnit), 1f - (float)Math.Exp(-8.0 * dt));
+
+                rootPitch = LerpFloat(rootPitch, 18f * joyMag, 1f - (float)Math.Exp(-8.0 * dt));
+                rootRoll = LerpFloat(rootRoll, -24f * stickX - 16f * turnX, 1f - (float)Math.Exp(-8.0 * dt));
+            }
+            else
+            {
+                rootPitch = LerpFloat(rootPitch, 0f, alpha);
+                rootRoll = LerpFloat(rootRoll, 0f, alpha);
+            }
+        }
+        else
+        {
+            orbitAngle += orbitSpd * 0.38f * dt;
+            V3 desired = new(
+                anchorPos.x + (float)Math.Cos(orbitAngle) * effOrbitR,
+                airY + 0.18f * (float)Math.Sin(now * 2.1),
+                anchorPos.z + (float)Math.Sin(orbitAngle) * effOrbitR);
+            float alpha = 1f - (float)Math.Exp(-14.0 * dt);
+            rootPos = RigMath.Lerp(rootPos, desired, alpha);
+            V3 tangent = new(-(float)Math.Sin(orbitAngle), 0f, (float)Math.Cos(orbitAngle));
+            rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(tangent), alpha);
+            rootPitch = LerpFloat(rootPitch, 12f, alpha);
+            rootRoll = LerpFloat(rootRoll, -16f, alpha); // Bank inward toward target while circling
+        }
+
+        bool landed = joyOnly && rootPos.y <= minFloorY + 0.12f && !hasJoy;
+        float rotorRpm = landed ? 260f : (920f + joyMag * 220f);
+        heliRotorAngle = (heliRotorAngle + rotorRpm * dt) % 360f;
+
+        int k = active.Count;
+        int rotorCount = k >= 10 ? 4 : (k >= 8 ? 3 : (k >= 5 ? 2 : 1));
+        int tailCount = k >= 4 ? 1 : 0;
+        int skidCount = k >= 6 ? 2 : 0;
+        int bodyCount = Math.Max(0, k - rotorCount - tailCount - skidCount);
+
+        Q4 heliRot = RigMath.FromUnityEulerDeg(rootPitch, rootYaw, rootRoll);
+        V3 wideL = new(-1.05f, 0.08f, 0f);
+        V3 wideR = new(1.05f, 0.08f, 0f);
+        float rBlade = rotorCount <= 1 ? 0f : (rotorCount == 2 ? 0.24f : 0.44f);
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            V3 localOff;
+            Q4 bRot;
+            Q4 hRot = RigMath.Identity;
+            V3 lPos = DefaultL;
+            V3 rPos = DefaultR;
+            Q4 lRot = RigMath.Identity;
+            Q4 rRot = RigMath.Identity;
+            int handPos = 0;
+            bool rideL = false, rideR = false;
+
+            if (rank < rotorCount)
+            {
+                // Rank 0 sits dead-center on the main rotor mast; extra blades fan radially around it at dynamic RPM.
+                float spinDeg = (heliRotorAngle + rank * (360f / rotorCount)) % 360f;
+                double rad = spinDeg * Math.PI / 180.0;
+                float bladeOffset = rank == 0 ? 0f : rBlade;
+                localOff = new V3((float)Math.Sin(rad) * bladeOffset, 0.76f + (rank > 0 ? 0.04f * (rank % 2) : 0f), (float)Math.Cos(rad) * bladeOffset);
+                Q4 localBlade = RigMath.Mul(RigMath.FromYawDeg(spinDeg), RigMath.FromUnityEulerDeg(90f, 0f, 0f));
+                bRot = RigMath.Normalize(RigMath.Mul(heliRot, localBlade));
+                float coneY = landed ? -0.04f : (0.14f + 0.04f * (float)Math.Sin(now * 24.0 + rank));
+                float bladePitch = landed ? 4f : 14f;
+                lPos = new V3(wideL.x, coneY, wideL.z);
+                rPos = new V3(wideR.x, coneY, wideR.z);
+                lRot = RigMath.FromUnityEulerDeg(bladePitch, 0f, 0f);
+                rRot = RigMath.FromUnityEulerDeg(-bladePitch, 0f, 0f);
+                hRot = RigMath.FromUnityEulerDeg(18f, 0f, 0f);
+                if (bodyCount == 0 && rank == 0)
+                {
+                    // Solo 1-bot helicopter ride handle hanging directly underneath rotor mast
+                    rPos = new V3(0.25f, -0.45f, 0f);
+                    rRot = RigMath.Identity;
+                    handPos = HandClosedRight;
+                    rideR = true;
+                }
+            }
+            else if (rank < rotorCount + bodyCount)
+            {
+                // Front pilot cockpit + cabin & tail boom
+                int bi = rank - rotorCount;
+                if (bi == 0)
+                {
+                    localOff = new V3(0f, 0.02f, 0.48f);
+                    bRot = RigMath.Normalize(RigMath.Mul(heliRot, RigMath.FromUnityEulerDeg(26f, 0f, 0f)));
+                    lPos = new V3(-0.34f, -0.14f + stickMud * 0.22f + (float)Math.Sin(now * 2.1) * 0.05f, 0.44f);
+                    // Closed rideable cockpit seat handle in the open cabin directly under the rotor mast
+                    rPos = new V3(0.06f, -0.10f, -0.36f);
+                    lRot = RigMath.FromUnityEulerDeg(-35f, 0f, 0f);
+                    rRot = RigMath.Identity;
+                    hRot = RigMath.FromUnityEulerDeg(12f + rootPitch * 0.4f, Math.Clamp(-rootRoll * 1.1f, -38f, 38f), -rootRoll * 0.25f);
+                    handPos = HandClosedRight;
+                    rideR = true;
+                }
+                else
+                {
+                    localOff = new V3(0f, -0.02f, 0.48f - bi * 0.68f);
+                    bRot = RigMath.Normalize(RigMath.Mul(heliRot, RigMath.FromUnityEulerDeg(82f, 0f, 0f)));
+                    float downwashVib = (float)Math.Sin(now * 28.0 + bi) * 0.02f;
+                    lPos = new V3(-0.68f, -0.18f + downwashVib, 0.08f);
+                    if (bi == 1)
+                    {
+                        // Second passenger cabin seat grab handle
+                        rPos = new V3(0.28f, -0.08f, 0.18f);
+                        rRot = RigMath.Identity;
+                        handPos = HandClosedRight;
+                        rideR = true;
+                    }
+                    else
+                    {
+                        rPos = new V3(0.68f, -0.18f - downwashVib, 0.08f);
+                    }
+                    hRot = RigMath.FromUnityEulerDeg(22f, 0f, 0f);
+                }
+            }
+            else if (skidCount > 0 && rank < rotorCount + bodyCount + skidCount)
+            {
+                // Horizontal landing skids underneath cabin touching down cleanly when landed
+                int si = rank - rotorCount - bodyCount;
+                float side = si == 0 ? -1f : 1f;
+                localOff = new V3(side * 0.50f, -0.46f, 0.12f);
+                bRot = RigMath.Normalize(RigMath.Mul(heliRot, RigMath.FromUnityEulerDeg(90f, 0f, 0f)));
+                float skidFlex = landed ? 0.06f : 0f;
+                lPos = new V3(-0.14f - skidFlex, 0f, 0.62f);
+                rPos = new V3(0.14f + skidFlex, 0f, -0.62f);
+                lRot = RigMath.FromUnityEulerDeg(90f, 0f, 0f);
+                rRot = RigMath.FromUnityEulerDeg(90f, 0f, 0f);
+                hRot = RigMath.FromUnityEulerDeg(34f, 0f, 0f);
+            }
+            else
+            {
+                // Sideways spinning vertical tail rotor at back of tail boom
+                float tailDeg = (heliRotorAngle * 1.45f) % 360f;
+                localOff = new V3(0.18f, 0.24f, -0.85f - Math.Max(0, bodyCount - 1) * 0.56f);
+                Q4 localTail = RigMath.FromUnityEulerDeg(tailDeg, 90f, 90f);
+                bRot = RigMath.Normalize(RigMath.Mul(heliRot, localTail));
+                lPos = new V3(-0.98f, 0f, 0f);
+                rPos = new V3(0.98f, 0f, 0f);
+                lRot = RigMath.FromUnityEulerDeg(16f, 0f, 0f);
+                rRot = RigMath.FromUnityEulerDeg(-16f, 0f, 0f);
+                hRot = RigMath.Identity;
+            }
+
+            V3 worldOff = RigMath.Rotate(heliRot, localOff);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + worldOff.x, rootPos.y + worldOff.y, rootPos.z + worldOff.z),
+                BodyRot = bRot,
+                HeadRot = hRot,
+                LHandPos = lPos,
+                LHandRot = lRot,
+                RHandPos = rPos,
+                RHandRot = rRot,
+                Yaw = rootYaw,
+                HandPosition = handPos,
+                RideLeftGrabbable = rideL,
+                RideRightGrabbable = rideR
+            };
+        }
+    }
+
+    // Mode 16: Sky Dragon / Winged Serpent (scaled spine + multi-bot flapping wings + horned head)
+
+    private void UpdateSkyDragon(
+        List<Bot> active, V3 anchorPos, float airY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, float stickX, float stickMud, float turnX, bool hasJoy,
+        float walkSpd, float orbitSpd, float orbitR, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            orbitAngle = 0f;
+            rootPos = new V3(anchorPos.x + orbitR, airY, anchorPos.z);
+            rootYaw = 0f;
+            spineTrail.Clear();
+            for (int i = 0; i < 60; i++)
+                spineTrail.Add(new V3(rootPos.x, airY, rootPos.z - i * 0.16f));
+        }
+
+        phase += dt * 3.8f;
+        float effR = Math.Max(2.5f, orbitR);
+        V3 before = rootPos;
+        if (joyOnly)
+        {
+            if (hasJoy)
+            {
+                float spd = walkSpd * 1.55f;
+                float waveY = 0.28f * (float)Math.Sin(phase) * dt * 2f;
+                rootPos = new V3(
+                    Math.Clamp(rootPos.x + joyUnit.x * joyMag * spd * dt, -900f, 900f),
+                    Math.Clamp(Math.Max(groundY + 0.5f, rootPos.y + stickMud * spd * dt + waveY), -900f, 900f),
+                    Math.Clamp(rootPos.z + joyUnit.z * joyMag * spd * dt, -900f, 900f));
+                if (Math.Abs(turnX) > 0.01f)
+                    rootYaw = (rootYaw + turnX * 135f * dt) % 360f;
+                else if (joyMag > 0.08f)
+                    rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(joyUnit), 1f - (float)Math.Exp(-8.0 * dt));
+            }
+        }
+        else
+        {
+            orbitAngle += orbitSpd * 0.42f * dt;
+            float swoopY = (float)Math.Sin(orbitAngle * 2.0f) * 0.95f;
+            V3 desired = new(
+                anchorPos.x + (float)Math.Cos(orbitAngle) * effR,
+                Math.Max(groundY + 0.6f, airY + swoopY),
+                anchorPos.z + (float)Math.Sin(orbitAngle) * effR);
+            rootPos = RigMath.Lerp(rootPos, desired, 1f - (float)Math.Exp(-14.0 * dt));
+            V3 tang = new(-(float)Math.Sin(orbitAngle), 0f, (float)Math.Cos(orbitAngle));
+            rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(tang), 1f - (float)Math.Exp(-10.0 * dt));
+        }
+        float dMoved = (float)Math.Sqrt((rootPos.x - before.x) * (rootPos.x - before.x) + (rootPos.y - before.y) * (rootPos.y - before.y) + (rootPos.z - before.z) * (rootPos.z - before.z));
+        if (dMoved > 0.003f)
+            PushSpineSample(rootPos);
+
+        int k = active.Count;
+        int wingPairs = k <= 3 ? 0 : (k <= 6 ? 1 : (k <= 10 ? 2 : Math.Min(4, (k - 3) / 3)));
+        int totalWingBots = wingPairs * 2;
+        int spineCount = Math.Max(1, k - totalWingBots);
+
+        const float segSpacing = 0.72f;
+        float flap = (float)Math.Sin(now * 5.6);
+
+        V3 chestPos = rootPos;
+        float chestYaw = rootYaw;
+        float chestPitch = 0f;
+        V3 prevPos = rootPos;
+
+        for (int sIdx = 0; sIdx < spineCount; sIdx++)
+        {
+            V3 segPos;
+            float segYaw;
+            float pitchDelta = 0f;
+            if (sIdx == 0)
+            {
+                segPos = rootPos;
+                segYaw = rootYaw;
+            }
+            else
+            {
+                var (sp, segDir) = SampleSpineAtDistance(sIdx * segSpacing, ForwardFromYaw(rootYaw));
+                segPos = sp;
+                float dx = prevPos.x - segPos.x;
+                float dz = prevPos.z - segPos.z;
+                segYaw = (dx * dx + dz * dz > 0.0004f) ? YawDegFrom(new V3(dx, 0f, dz)) : YawDegFrom(new V3(segDir.x, 0f, segDir.z));
+                pitchDelta = Math.Clamp(-(float)(Math.Asin(Math.Clamp(segDir.y, -0.5f, 0.5f)) * 180.0 / Math.PI), -25f, 25f);
+            }
+            prevPos = segPos;
+
+            float weaveY = (float)Math.Sin(phase * 1.4f - sIdx * 0.75f) * (sIdx == 0 ? 0.08f : 0.22f);
+            float roll = -stickX * 18f + (float)Math.Sin(phase - sIdx * 0.6f) * 12f;
+            V3 placedPos = new(segPos.x, segPos.y + weaveY, segPos.z);
+
+            if (sIdx == 1 || (sIdx == 0 && spineCount == 1))
+            {
+                chestPos = placedPos;
+                chestYaw = segYaw;
+                chestPitch = pitchDelta;
+            }
+
+            V3 lPos, rPos;
+            Q4 lRot = RigMath.Identity, rRot = RigMath.Identity;
+            Q4 hRot = RigMath.Identity;
+            float pBias = pitchDelta;
+
+            if (sIdx == 0)
+            {
+                // Horned Dragon Head raised slightly leading the spine, sweeping into turns & wingbeats
+                pBias = pitchDelta - 14f;
+                hRot = RigMath.FromUnityEulerDeg(-30f + flap * 12f, Math.Clamp(-stickX * 26f + (float)Math.Sin(phase * 0.9f) * 18f, -40f, 40f), -stickX * 10f);
+                float flare = 0.08f * flap;
+                lPos = new V3(-0.34f - flare, 0.32f + flare * 0.5f, -0.35f);
+                rPos = new V3(0.34f + flare, 0.32f + flare * 0.5f, -0.35f);
+                lRot = RigMath.FromUnityEulerDeg(-35f + flap * 14f, 0f, -20f - flap * 12f);
+                rRot = RigMath.FromUnityEulerDeg(-35f + flap * 14f, 0f, 20f + flap * 12f);
+            }
+            else if (wingPairs == 0 && sIdx == 1)
+            {
+                // Small dragon (<= 3 bots): chest bot spreads wide flapping wings
+                lPos = new V3(-1.04f, flap * 0.48f, -0.05f);
+                rPos = new V3(1.04f, flap * 0.48f, -0.05f);
+                lRot = RigMath.FromUnityEulerDeg(0f, 0f, flap * 30f);
+                rRot = RigMath.FromUnityEulerDeg(0f, 0f, -flap * 30f);
+                hRot = RigMath.FromUnityEulerDeg(-18f + (float)Math.Cos(phase * 1.4f - sIdx * 0.75f) * 10f, (float)Math.Sin(phase * 1.4f - sIdx * 0.75f) * 22f, 0f);
+            }
+            else if (sIdx == spineCount - 1)
+            {
+                // Whipping tail tip with wide tail fins
+                float whip = (float)Math.Sin(phase * 2.2f) * 0.16f;
+                hRot = RigMath.FromUnityEulerDeg(-18f + (float)Math.Cos(phase * 1.4f - sIdx * 0.75f) * 10f, (float)Math.Sin(phase * 1.4f - sIdx * 0.75f) * 22f, 0f);
+                lPos = new V3(-0.76f, whip * 0.6f, -0.45f + whip);
+                rPos = new V3(0.76f, -whip * 0.6f, -0.45f - whip);
+                lRot = RigMath.FromUnityEulerDeg(0f, whip * 90f, 0f);
+                rRot = RigMath.FromUnityEulerDeg(0f, -whip * 90f, 0f);
+            }
+            else if (wingPairs > 0 && sIdx == 1)
+            {
+                // Chest with tucked raptor claws flexing with wingbeats
+                hRot = RigMath.FromUnityEulerDeg(-18f + (float)Math.Cos(phase * 1.4f - sIdx * 0.75f) * 10f, (float)Math.Sin(phase * 1.4f - sIdx * 0.75f) * 22f, 0f);
+                float clawFlex = 0.06f * flap;
+                lPos = new V3(-0.44f, -0.34f + clawFlex, 0.22f - clawFlex * 0.5f);
+                rPos = new V3(0.44f, -0.34f + clawFlex, 0.22f - clawFlex * 0.5f);
+                lRot = RigMath.FromUnityEulerDeg(20f - flap * 16f, 0f, -12f);
+                rRot = RigMath.FromUnityEulerDeg(20f - flap * 16f, 0f, 12f);
+            }
+            else
+            {
+                // Sleek tapered body weaving smoothly with the serpentine wave
+                hRot = RigMath.FromUnityEulerDeg(-18f + (float)Math.Cos(phase * 1.4f - sIdx * 0.75f) * 10f, (float)Math.Sin(phase * 1.4f - sIdx * 0.75f) * 22f, 0f);
+                lPos = new V3(-0.26f, -0.10f, -0.45f);
+                rPos = new V3(0.26f, -0.10f, -0.45f);
+            }
+
+            // Closed rideable saddle handle on the dragon's back (FaceDownYawRot maps local -Z upward!)
+            bool isSaddle = (sIdx == 1) || (sIdx == 0 && spineCount == 1);
+            int dHandPos = 0;
+            bool dRideR = false;
+            if (isSaddle)
+            {
+                rPos = new V3(0.0f, 0.10f, -0.52f);
+                rRot = RigMath.Identity;
+                dHandPos = HandClosedRight;
+                dRideR = true;
+            }
+
+            slotPoses[active[sIdx].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = placedPos,
+                BodyRot = FaceDownYawRot(segYaw, pitchBiasDeg: pBias, rollDeg: roll),
+                HeadRot = hRot,
+                LHandPos = lPos,
+                LHandRot = lRot,
+                RHandPos = rPos,
+                RHandRot = rRot,
+                Yaw = segYaw,
+                HandPosition = dHandPos,
+                RideRightGrabbable = dRideR
+            };
+        }
+
+        // Attach symmetrical sweeping multi-bot dragon wings to chest segment
+        V3 chestFwd = ForwardFromYaw(chestYaw);
+        V3 chestRight = new(chestFwd.z, 0f, -chestFwd.x);
+        for (int wi = 0; wi < totalWingBots; wi++)
+        {
+            int rank = spineCount + wi;
+            int span = (wi / 2) + 1;
+            float side = (wi % 2 == 0) ? -1f : 1f;
+            float wFlap = (float)Math.Sin(now * 5.6 - (span - 1) * 0.55);
+            float outX = side * (0.78f * span);
+            float backZ = 0.08f - 0.38f * span;
+            float liftY = wFlap * (0.45f * span) + 0.12f * span;
+            float wingYaw = chestYaw + side * (-14f);
+
+            V3 wPos = new(
+                chestPos.x + chestRight.x * outX + chestFwd.x * backZ,
+                chestPos.y + liftY,
+                chestPos.z + chestRight.z * outX + chestFwd.z * backZ);
+
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = wPos,
+                BodyRot = FaceDownYawRot(wingYaw, pitchBiasDeg: chestPitch, rollDeg: side * (wFlap * 36f)),
+                HeadRot = RigMath.FromUnityEulerDeg(-16f, side * 12f, side * wFlap * 22f),
+                LHandPos = new V3(-1.04f, wFlap * 0.34f, -0.08f),
+                LHandRot = RigMath.FromUnityEulerDeg(wFlap * 18f, 0f, wFlap * 28f),
+                RHandPos = new V3(1.04f, wFlap * 0.34f, -0.08f),
+                RHandRot = RigMath.FromUnityEulerDeg(wFlap * 18f, 0f, -wFlap * 28f),
+                Yaw = wingYaw
+            };
+        }
+    }
+
+    // Mode 17: Giant Mech / Voltron Gorilla (connected humanoid anatomy scaled to bot count)
+
+    private void UpdateGiantMech(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        float kBase = active.Count;
+        float footSurfY = kBase == 1
+            ? SampleSlotSurfaceY(s, active[0].Slot, surfaceY)
+            : (kBase == 2
+                ? SampleSlotSurfaceY(s, active[1].Slot, surfaceY)
+                : 0.5f * (SampleSlotSurfaceY(s, active[1].Slot, surfaceY) + SampleSlotSurfaceY(s, active[2].Slot, surfaceY)));
+        groundY = footSurfY + StandingRigHeight;
+
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.5f, groundY, anchorPos.z + anchorFwd.z * 2.5f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 0.9f, dt, stopDist: 1.5f, slither: false);
+        float amp = moveBlend;
+        float stride = (float)Math.Sin(movePhase * 2.1f) * amp;
+        float stompBob = Math.Abs(stride) * 0.09f;
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        int k = active.Count;
+
+        void PlaceMech(int rank, V3 localOff, Q4 localRot, V3 lPos, V3 rPos, Q4 headRot = default, Q4 lRot = default, Q4 rRot = default, int handPos = 0, bool rideLeft = false, bool rideRight = false)
+        {
+            if (rank < 0 || rank >= k) return;
+            if (headRot.w == 0f && headRot.x == 0f && headRot.y == 0f && headRot.z == 0f)
+                headRot = RigMath.Identity;
+            if (lRot.w == 0f && lRot.x == 0f && lRot.y == 0f && lRot.z == 0f)
+                lRot = RigMath.Identity;
+            if (rRot.w == 0f && rRot.x == 0f && rRot.y == 0f && rRot.z == 0f)
+                rRot = RigMath.Identity;
+            V3 wOff = RigMath.Rotate(facing, localOff);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, rootPos.y + wOff.y, rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, localRot)),
+                HeadRot = headRot,
+                LHandPos = lPos,
+                LHandRot = lRot,
+                RHandPos = rPos,
+                RHandRot = rRot,
+                Yaw = rootYaw,
+                HandPosition = handPos,
+                RideLeftGrabbable = rideLeft,
+                RideRightGrabbable = rideRight
+            };
+        }
+
+        // Straight-down arms for leg & arm monkes so they hang cleanly vertically
+        float mechHeadYaw = (float)Math.Sin(phase * 1.35f) * 22f;
+        float mechHeadPitch = -6f + stompBob * 110f;
+        Q4 mechVisorHead = RigMath.FromUnityEulerDeg(mechHeadPitch, mechHeadYaw, 0f);
+        float antPulse = (float)Math.Sin(phase * 2.4f) * 0.05f;
+        V3 mechAntL = new(-0.34f, 0.22f + antPulse, 0.16f);
+        V3 mechAntR = new(0.34f, 0.22f + antPulse, 0.16f);
+
+        V3 mechFootL = new(-0.22f, -0.72f, 0.04f);
+        V3 mechFootR = new(0.22f, -0.72f, 0.04f);
+        V3 mechUpperLegL = new(-0.22f, -0.70f, 0.04f);
+        V3 mechUpperLegR = new(0.22f, -0.70f, 0.04f);
+        V3 mechLeftArmL = new(-0.22f, -0.72f, 0.06f);
+        V3 mechLeftArmR = new(0.22f, -0.72f, 0.06f);
+        V3 mechRightArmL = new(-0.22f, -0.72f, 0.06f);
+        V3 mechRightArmR = new(0.22f, -0.72f, 0.06f);
+
+        V3 LegL(V3 b, float swing) => new(b.x, b.y + Math.Abs(swing) * 0.06f, b.z + swing * 0.14f);
+        V3 LegR(V3 b, float swing) => new(b.x, b.y + Math.Abs(swing) * 0.06f, b.z + swing * 0.14f);
+        Q4 LegLRot(float swing) => RigMath.FromUnityEulerDeg(8f - swing * 16f, 0f, 0f);
+        Q4 LegRRot(float swing) => RigMath.FromUnityEulerDeg(8f - swing * 16f, 0f, 0f);
+        Q4 LegHead(float swing) => RigMath.FromUnityEulerDeg(14f - swing * 10f, 0f, 0f);
+
+        float armIdle = (float)Math.Sin(phase * 2.2f) * 0.04f;
+        V3 ArmPos(V3 b, float swing) => new(b.x, b.y + Math.Abs(swing) * 0.04f, b.z + swing * 0.18f + armIdle);
+        Q4 ArmLRot(float swing) => RigMath.FromUnityEulerDeg(6f - swing * 16f, 0f, 0f);
+        Q4 ArmRRot(float swing) => RigMath.FromUnityEulerDeg(6f - swing * 16f, 0f, 0f);
+        Q4 ArmHead(float side) => RigMath.FromUnityEulerDeg(-10f, side * 24f, side * 10f);
+
+        if (k == 1)
+        {
+            PlaceMech(0, new V3(0f, stompBob, 0f), RigMath.Identity, new V3(-0.22f, -0.70f, 0.06f), new V3(0.18f, -0.02f, 0.42f), mechVisorHead, handPos: HandClosedRight, rideRight: true);
+            return;
+        }
+        if (k == 2)
+        {
+            PlaceMech(0, new V3(0f, 0.58f + stompBob, 0f), RigMath.Identity, new V3(-0.22f, -0.70f, 0.06f), new V3(0.16f, -0.06f, 0.46f), mechVisorHead, handPos: HandClosedRight, rideRight: true);
+            PlaceMech(1, new V3(0f, stompBob * 0.4f, stride * 0.25f), RigMath.FromUnityEulerDeg(-stride * 12f, 0f, 0f), LegL(mechFootL, stride), LegR(mechFootR, stride), LegHead(stride), LegLRot(stride), LegRRot(stride));
+            return;
+        }
+        if (k == 3)
+        {
+            PlaceMech(0, new V3(0f, 0.58f + stompBob, 0f), RigMath.Identity, new V3(-0.22f, -0.70f, 0.06f), new V3(0.16f, -0.06f, 0.46f), mechVisorHead, handPos: HandClosedRight, rideRight: true);
+            PlaceMech(1, new V3(-0.36f, Math.Max(0f, stride) * 0.16f, stride * 0.32f), RigMath.FromUnityEulerDeg(-stride * 16f, 0f, 0f), LegL(mechFootL, stride), LegR(mechFootR, stride), LegHead(stride), LegLRot(stride), LegRRot(stride));
+            PlaceMech(2, new V3(0.36f, Math.Max(0f, -stride) * 0.16f, -stride * 0.32f), RigMath.FromUnityEulerDeg(stride * 16f, 0f, 0f), LegL(mechFootL, -stride), LegR(mechFootR, -stride), LegHead(-stride), LegLRot(-stride), LegRRot(-stride));
+            return;
+        }
+        if (k == 4)
+        {
+            PlaceMech(0, new V3(0f, 1.14f + stompBob, 0.04f), RigMath.Identity, mechAntL, mechAntR, mechVisorHead);
+            PlaceMech(1, new V3(-0.38f, Math.Max(0f, stride) * 0.16f, stride * 0.34f), RigMath.FromUnityEulerDeg(-stride * 16f, 0f, 0f), LegL(mechFootL, stride), LegR(mechFootR, stride), LegHead(stride), LegLRot(stride), LegRRot(stride));
+            PlaceMech(2, new V3(0.38f, Math.Max(0f, -stride) * 0.16f, -stride * 0.34f), RigMath.FromUnityEulerDeg(stride * 16f, 0f, 0f), LegL(mechFootL, -stride), LegR(mechFootR, -stride), LegHead(-stride), LegLRot(-stride), LegRRot(-stride));
+            PlaceMech(3, new V3(0f, 0.58f + stompBob, 0f), RigMath.Identity, new V3(-0.22f, -0.70f, 0.06f), new V3(0.14f, -0.02f, 0.48f), handPos: HandClosedRight, rideRight: true);
+            return;
+        }
+        if (k == 5)
+        {
+            PlaceMech(0, new V3(0f, 0.60f + stompBob, 0f), RigMath.Identity, new V3(-0.36f, -0.18f, 0.25f), new V3(0.16f, -0.06f, 0.46f), mechVisorHead, handPos: HandClosedRight, rideRight: true);
+            PlaceMech(1, new V3(-0.40f, Math.Max(0f, stride) * 0.16f, stride * 0.34f), RigMath.FromUnityEulerDeg(-stride * 16f, 0f, 0f), LegL(mechFootL, stride), LegR(mechFootR, stride), LegHead(stride), LegLRot(stride), LegRRot(stride));
+            PlaceMech(2, new V3(0.40f, Math.Max(0f, -stride) * 0.16f, -stride * 0.34f), RigMath.FromUnityEulerDeg(stride * 16f, 0f, 0f), LegL(mechFootL, -stride), LegR(mechFootR, -stride), LegHead(-stride), LegLRot(-stride), LegRRot(-stride));
+            PlaceMech(3, new V3(-0.76f, 0.66f + stompBob, -stride * 0.28f), RigMath.FromUnityEulerDeg(-20f + stride * 18f, 0f, 0f), ArmPos(mechLeftArmL, -stride), ArmPos(mechLeftArmR, -stride), ArmHead(-1f), ArmLRot(-stride), ArmRRot(-stride));
+            PlaceMech(4, new V3(0.76f, 0.66f + stompBob, stride * 0.28f), RigMath.FromUnityEulerDeg(-20f - stride * 18f, 0f, 0f), ArmPos(mechRightArmL, stride), ArmPos(mechRightArmR, stride), ArmHead(1f), ArmLRot(stride), ArmRRot(stride));
+            return;
+        }
+
+        // k >= 6: full connected humanoid Mech scaled seamlessly to bot count (symmetric arms at k=6,7,8,9,10+)
+        int legSegs = k >= 14 ? 3 : (k >= 8 ? 2 : 1);
+        int armSegs = k >= 10 ? 2 : 1;
+        int torsoCore = k >= 12 ? 3 : ((k == 7 || k == 9 || k >= 11) ? 2 : 1);
+        float hipW = 0.40f + (legSegs - 1) * 0.08f;
+        const float vStep = 0.58f;
+        float hipY = legSegs * vStep;
+        float chestY = hipY + (torsoCore >= 2 ? vStep : 0f);
+        float headY = chestY + vStep;
+        float shoulderW = torsoCore >= 3 ? 0.96f : 0.76f;
+
+        int next = 0;
+
+        // Mech Head / Antenna Visor (rank 0)
+        PlaceMech(
+            next++,
+            new V3(0f, headY + stompBob, 0.04f),
+            RigMath.Identity,
+            mechAntL,
+            mechAntR,
+            mechVisorHead);
+
+        // Left & Right Leg Chains (grounded at y = 0 when stopped, alternating march when moving)
+        for (int seg = 0; seg < legSegs; seg++)
+        {
+            float frac = (seg + 1f) / legSegs;
+            float lSwing = stride;
+            float rSwing = -stride;
+            V3 legL = seg == 0 ? mechFootL : mechUpperLegL;
+            V3 legR = seg == 0 ? mechFootR : mechUpperLegR;
+            PlaceMech(
+                next++,
+                new V3(-hipW, seg * vStep + Math.Max(0f, lSwing) * 0.18f * (1f - seg * 0.25f), lSwing * 0.38f * frac),
+                RigMath.FromUnityEulerDeg(-lSwing * 16f, 0f, 0f),
+                LegL(legL, lSwing),
+                LegR(legR, lSwing),
+                LegHead(lSwing),
+                LegLRot(lSwing),
+                LegRRot(lSwing));
+            PlaceMech(
+                next++,
+                new V3(hipW, seg * vStep + Math.Max(0f, rSwing) * 0.18f * (1f - seg * 0.25f), rSwing * 0.38f * frac),
+                RigMath.FromUnityEulerDeg(-rSwing * 16f, 0f, 0f),
+                LegL(legL, rSwing),
+                LegR(legR, rSwing),
+                LegHead(rSwing),
+                LegLRot(rSwing),
+                LegRRot(rSwing));
+        }
+
+        // Solid Pelvis & Armored Chest Core bridging legs to head (+ closed rideable cockpit seat handle)
+        if (torsoCore == 1)
+        {
+            PlaceMech(next++, new V3(0f, hipY + stompBob, 0f), RigMath.Identity, new V3(-0.38f, -0.18f, 0.24f), new V3(0.08f, 0.04f, 0.48f), handPos: HandClosedRight, rideRight: true);
+        }
+        else if (torsoCore == 2)
+        {
+            PlaceMech(next++, new V3(0f, hipY + stompBob, 0f), RigMath.Identity, new V3(-0.36f, -0.25f, 0.18f), new V3(0.36f, -0.25f, 0.18f));
+            PlaceMech(next++, new V3(0f, chestY + stompBob, 0.04f), RigMath.Identity, new V3(-0.46f, -0.08f, 0.28f), new V3(0.08f, 0.02f, 0.50f), handPos: HandClosedRight, rideRight: true);
+        }
+        else
+        {
+            PlaceMech(next++, new V3(0f, hipY + stompBob, 0f), RigMath.Identity, new V3(-0.36f, -0.25f, 0.18f), new V3(0.36f, -0.25f, 0.18f));
+            PlaceMech(next++, new V3(-0.34f, chestY + stompBob, 0.05f), RigMath.Identity, new V3(-0.42f, -0.08f, 0.30f), new V3(0.18f, -0.08f, 0.22f));
+            PlaceMech(next++, new V3(0.34f, chestY + stompBob, 0.05f), RigMath.Identity, new V3(-0.24f, 0.02f, 0.50f), new V3(0.42f, -0.08f, 0.30f), handPos: HandClosedLeft, rideLeft: true);
+        }
+
+        // Left & Right Mech Arms / Forearm Cannons (contra-lateral swing)
+        for (int seg = 0; seg < armSegs; seg++)
+        {
+            float armY = chestY + 0.04f - seg * 0.42f + stompBob;
+            float armPitch = seg == 0 ? 12f : -28f;
+            float lSwing = -stride;
+            float rSwing = stride;
+            PlaceMech(
+                next++,
+                new V3(-(shoulderW + seg * 0.34f), armY, lSwing * 0.32f + seg * 0.18f),
+                RigMath.FromUnityEulerDeg(armPitch - lSwing * 20f, 0f, 0f),
+                ArmPos(mechLeftArmL, lSwing),
+                ArmPos(mechLeftArmR, lSwing),
+                ArmHead(-1f),
+                ArmLRot(lSwing),
+                ArmRRot(lSwing));
+            PlaceMech(
+                next++,
+                new V3(shoulderW + seg * 0.34f, armY, rSwing * 0.32f + seg * 0.18f),
+                RigMath.FromUnityEulerDeg(armPitch - rSwing * 20f, 0f, 0f),
+                ArmPos(mechRightArmL, rSwing),
+                ArmPos(mechRightArmR, rSwing),
+                ArmHead(1f),
+                ArmLRot(rSwing),
+                ArmRRot(rSwing));
+        }
+
+        // Extra Bots: Shoulder Pauldrons first, then sleek Back Jetpack Thrusters
+        int extraIdx = 0;
+        while (next < k)
+        {
+            float side = (extraIdx % 2 == 0) ? -1f : 1f;
+            if (extraIdx < 2)
+            {
+                PlaceMech(
+                    next++,
+                    new V3(side * (shoulderW + 0.15f), chestY + 0.38f + stompBob, -0.10f),
+                    RigMath.FromUnityEulerDeg(10f, 0f, 0f),
+                    new V3(-0.22f, -0.68f, 0.04f),
+                    new V3(0.22f, -0.68f, 0.04f));
+            }
+            else
+            {
+                int jetRow = (extraIdx - 2) / 2;
+                float jetFlutter = (float)Math.Sin(now * 24.0 + extraIdx) * 0.08f;
+                PlaceMech(
+                    next++,
+                    new V3(side * (0.34f + jetRow * 0.36f), chestY + 0.10f + stompBob, -0.48f),
+                    RigMath.FromUnityEulerDeg(24f, side * 12f, side * 18f),
+                    new V3(-0.38f, -0.44f + jetFlutter, -0.24f),
+                    new V3(0.38f, -0.44f - jetFlutter, -0.24f),
+                    RigMath.FromUnityEulerDeg(24f, 0f, 0f));
+            }
+            extraIdx++;
+        }
+    }
+
+    // Mode 18: Fighter Jet / Airplane (fast banked overhead flight or 3D joystick flight)
+
+    private void UpdateFighterJet(
+        List<Bot> active, V3 anchorPos, float airY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, float stickX, float stickMud, float turnX, bool hasJoy,
+        float walkSpd, float orbitSpd, float orbitR, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            orbitAngle = 0f;
+            rootPos = new V3(anchorPos.x + orbitR, airY, anchorPos.z);
+            rootYaw = 0f;
+        }
+
+        if (joyOnly)
+        {
+            if (hasJoy)
+            {
+                float spd = walkSpd * 1.85f;
+                rootPos = new V3(
+                    Math.Clamp(rootPos.x + joyUnit.x * joyMag * spd * dt, -900f, 900f),
+                    Math.Clamp(Math.Max(groundY + 0.6f, rootPos.y + stickMud * spd * dt), -900f, 900f),
+                    Math.Clamp(rootPos.z + joyUnit.z * joyMag * spd * dt, -900f, 900f));
+                if (Math.Abs(turnX) > 0.01f)
+                    rootYaw = (rootYaw + turnX * 135f * dt) % 360f;
+                else if (joyMag > 0.08f)
+                    rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(joyUnit), 1f - (float)Math.Exp(-10.0 * dt));
+                rootPitch = LerpFloat(rootPitch, -stickMud * 32f, 1f - (float)Math.Exp(-8.0 * dt));
+                rootRoll = LerpFloat(rootRoll, -40f * stickX, 1f - (float)Math.Exp(-8.0 * dt));
+            }
+            else
+            {
+                float alpha = 1f - (float)Math.Exp(-6.0 * dt);
+                rootPitch = LerpFloat(rootPitch, 0f, alpha);
+                rootRoll = LerpFloat(rootRoll, 0f, alpha);
+            }
+        }
+        else
+        {
+            orbitAngle += orbitSpd * 0.56f * dt;
+            V3 desired = new(
+                anchorPos.x + (float)Math.Cos(orbitAngle) * orbitR,
+                airY + 0.35f * (float)Math.Sin(now * 2.5),
+                anchorPos.z + (float)Math.Sin(orbitAngle) * orbitR);
+            float alpha = 1f - (float)Math.Exp(-16.0 * dt);
+            rootPos = RigMath.Lerp(rootPos, desired, alpha);
+            V3 tangent = new(-(float)Math.Sin(orbitAngle), 0f, (float)Math.Cos(orbitAngle));
+            rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(tangent), alpha);
+            rootPitch = LerpFloat(rootPitch, 0f, alpha);
+            rootRoll = LerpFloat(rootRoll, -38f, alpha);
+        }
+
+        Q4 jetRot = RigMath.FromUnityEulerDeg(rootPitch, rootYaw, rootRoll);
+        int k = active.Count;
+        int fuselageCount = k >= 6 ? Math.Min(3, k / 3) : 1;
+        bool hasTailFin = k >= 4;
+        bool hasRearStabs = k >= 9;
+        int wingStart = fuselageCount;
+        int wingEnd = k - (hasTailFin ? 1 : 0) - (hasRearStabs ? 2 : 0);
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            V3 localOff;
+            Q4 localRot;
+            V3 lPos = new(-0.98f, 0f, -0.10f);
+            V3 rPos = new(0.98f, 0f, -0.10f);
+            Q4 lRot = RigMath.Identity;
+            Q4 rRot = RigMath.Identity;
+            Q4 hRot = RigMath.FromUnityEulerDeg(-45f, 0f, 0f);
+            int jHandPos = 0;
+            bool jRideR = false;
+            if (rank < fuselageCount)
+            {
+                // Nose cone + fuselage spine laid flat front-to-back
+                localOff = new V3(0f, 0f, 0.80f - rank * 0.72f);
+                localRot = RigMath.FromUnityEulerDeg(90f, 0f, 0f);
+                if (rank == 0)
+                {
+                    lPos = new V3(-0.30f - rootRoll * 0.002f, -0.05f + rootPitch * 0.003f, 0.36f);
+                    // Closed rideable cockpit canopy handle (+90° X pitch maps local -Z straight UP)
+                    rPos = new V3(0.0f, -0.18f, -0.46f);
+                    rRot = RigMath.Identity;
+                    jHandPos = HandClosedRight;
+                    jRideR = true;
+                    hRot = RigMath.FromUnityEulerDeg(-38f - rootPitch * 0.35f, Math.Clamp(-rootRoll * 0.75f, -36f, 36f), -rootRoll * 0.2f);
+                }
+                else
+                {
+                    lPos = new V3(-0.42f, -0.08f, 0.06f);
+                    rPos = new V3(0.42f, -0.08f, 0.06f);
+                    hRot = RigMath.FromUnityEulerDeg(-52f, 0f, 0f);
+                }
+            }
+            else if (hasTailFin && rank == k - 1)
+            {
+                // Vertical tail stabilizer with active rudder head
+                localOff = new V3(0f, 0.45f, -0.65f - (fuselageCount - 1) * 0.55f);
+                localRot = RigMath.FromUnityEulerDeg(-10f, 0f, 0f);
+                lPos = new V3(-0.18f, 0.56f, -0.18f);
+                rPos = new V3(0.18f, -0.24f, -0.18f);
+                hRot = RigMath.FromUnityEulerDeg(-20f, Math.Clamp(-rootRoll * 0.65f, -30f, 30f), 0f);
+            }
+            else if (hasRearStabs && rank >= wingEnd && rank < k - 1)
+            {
+                // Twin rear horizontal tailplanes acting as live elevators
+                float side = ((rank - wingEnd) == 0) ? -1f : 1f;
+                localOff = new V3(side * 0.62f, 0.05f, -0.68f - (fuselageCount - 1) * 0.55f);
+                localRot = RigMath.FromUnityEulerDeg(90f, side * 14f, 0f);
+                lRot = RigMath.FromUnityEulerDeg(rootPitch * 0.9f, 0f, 0f);
+                rRot = RigMath.FromUnityEulerDeg(rootPitch * 0.9f, 0f, 0f);
+                hRot = RigMath.FromUnityEulerDeg(-48f, side * 10f, 0f);
+            }
+            else
+            {
+                // Swept delta wings with live differential ailerons
+                int w = rank - wingStart;
+                float side = (w % 2 == 0) ? -1f : 1f;
+                int spanStep = (w / 2) + 1;
+                localOff = new V3(side * (spanStep * 0.78f), 0f, 0.15f - spanStep * 0.44f);
+                localRot = RigMath.FromUnityEulerDeg(90f, side * 18f, 0f);
+                float aileronY = side * rootRoll * 0.004f;
+                lPos = new V3(-0.98f, aileronY, -0.10f);
+                rPos = new V3(0.98f, -aileronY, -0.10f);
+                lRot = RigMath.FromUnityEulerDeg(side * rootRoll * 0.75f, 0f, 0f);
+                rRot = RigMath.FromUnityEulerDeg(-side * rootRoll * 0.75f, 0f, 0f);
+                hRot = RigMath.FromUnityEulerDeg(-50f, side * 12f, 0f);
+            }
+
+            V3 wOff = RigMath.Rotate(jetRot, localOff);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, rootPos.y + wOff.y, rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(jetRot, localRot)),
+                HeadRot = hRot,
+                LHandPos = lPos,
+                LHandRot = lRot,
+                RHandPos = rPos,
+                RHandRot = rRot,
+                Yaw = rootYaw,
+                HandPosition = jHandPos,
+                RideRightGrabbable = jRideR
+            };
+        }
+    }
+
+    // Mode 19: Rolling Giant Wheel / Vertical Ferris Wheel (rolls over ground with joystick)
+
+    private void UpdateRollingWheel(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        int k = active.Count;
+        float wheelR = Math.Clamp((k * 0.68f) / (float)(2.0 * Math.PI), 0.78f, 2.8f);
+        float centerY = groundY + wheelR;
+
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.2f, centerY, anchorPos.z + anchorFwd.z * 2.2f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+            wheelAngle = 0f;
+        }
+
+        V3 before = rootPos;
+        SteerGroundRoot(anchorPos, centerY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 0.4f, slither: false, circleTargetWhenIdle: !joyOnly, now: now);
+        float traveled = (float)Math.Sqrt((rootPos.x - before.x) * (rootPos.x - before.x) + (rootPos.z - before.z) * (rootPos.z - before.z));
+        if (joyOnly)
+        {
+            if (traveled > 0.002f) wheelAngle += traveled / wheelR;
+        }
+        else
+        {
+            wheelAngle += Math.Max(traveled / wheelR, 1.8f * dt);
+        }
+
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        for (int rank = 0; rank < k; rank++)
+        {
+            float rimAng = wheelAngle + (float)(Math.PI * 2.0 * rank / k);
+            V3 localRim = new(0f, (float)Math.Sin(rimAng) * wheelR, (float)Math.Cos(rimAng) * wheelR);
+            float tangPitchDeg = (float)(rimAng * 180.0 / Math.PI) + 90f;
+            V3 wOff = RigMath.Rotate(facing, localRim);
+            float minSlotY = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY) + 0.20f;
+
+            float rimFlex = (float)Math.Sin(rimAng);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, Math.Max(rootPos.y + wOff.y, minSlotY), rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, RigMath.FromUnityEulerDeg(tangPitchDeg, 0f, 0f))),
+                HeadRot = RigMath.FromUnityEulerDeg(-36f + (float)Math.Cos(rimAng) * 14f, 0f, 0f),
+                LHandPos = new V3(-0.94f, 0f, rimFlex * 0.08f),
+                LHandRot = RigMath.FromUnityEulerDeg(0f, 0f, rimFlex * 28f),
+                RHandPos = new V3(0.94f, 0f, -rimFlex * 0.08f),
+                RHandRot = RigMath.FromUnityEulerDeg(0f, 0f, -rimFlex * 28f),
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 20: Articulated Spider / Scorpion Walker (tripod crawling legs + overhead tail)
+
+    private void UpdateSpiderScorpion(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        float thoraxSurfY = SampleSlotSurfaceY(s, active[0].Slot, surfaceY);
+        groundY = thoraxSurfY + 0.26f;
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.3f, groundY, anchorPos.z + anchorFwd.z * 2.3f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 1.2f, slither: false);
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        float amp = moveBlend;
+        int k = active.Count;
+        int tailCount = k >= 7 ? 2 : (k >= 3 ? 1 : 0);
+        bool hasAbdomen = k >= 8;
+        int legStart = 1 + (hasAbdomen ? 1 : 0) + tailCount;
+        double strikeCycle = now % 2.4;
+        float strike = strikeCycle < 0.35 ? (float)Math.Sin((strikeCycle / 0.35) * Math.PI) : 0f;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            V3 localOff;
+            Q4 localRot;
+            Q4 hRot = RigMath.Identity;
+            V3 lPos = DefaultL;
+            V3 rPos = DefaultR;
+            Q4 lRot = RigMath.Identity;
+            Q4 rRot = RigMath.Identity;
+            float placedYOverride = float.NaN;
+
+            if (rank == 0)
+            {
+                // Thorax / menacing scanning head + wide snapping pincers
+                localOff = new V3(0f, 0.12f, 0.25f);
+                localRot = RigMath.FromUnityEulerDeg(85f, 0f, 0f);
+                float snap = (float)Math.Sin(now * 8.0) * 0.22f * (0.25f + 0.75f * amp);
+                lPos = new V3(-0.72f + snap, -0.30f, 0.65f + strike * 0.32f);
+                rPos = new V3(0.72f - snap, -0.30f, 0.65f + strike * 0.32f);
+                lRot = RigMath.FromUnityEulerDeg(-25f, 20f + snap * 80f, 0f);
+                rRot = RigMath.FromUnityEulerDeg(-25f, -(20f + snap * 80f), 0f);
+                hRot = RigMath.FromUnityEulerDeg(-46f + (float)Math.Sin(now * 6.4) * 8f, (float)Math.Sin(now * 3.2) * 24f, 0f);
+            }
+            else if (hasAbdomen && rank == 1)
+            {
+                // Armored rear abdomen connecting thorax to tail
+                localOff = new V3(0f, 0.16f, -0.38f);
+                localRot = RigMath.FromUnityEulerDeg(82f, 0f, 0f);
+                lPos = new V3(-0.36f, -0.22f, 0.10f);
+                rPos = new V3(0.36f, -0.22f, 0.10f);
+                hRot = RigMath.FromUnityEulerDeg(-22f, 0f, 0f);
+            }
+            else if (rank < legStart)
+            {
+                // Scaled arching scorpion tail curling forward over thorax
+                int ti = rank - (1 + (hasAbdomen ? 1 : 0));
+                float tNorm = tailCount > 1 ? ti / (float)(tailCount - 1) : 0.6f;
+                float stingWave = (float)Math.Sin(now * 4.5 + ti * 0.5);
+                float stingBob = stingWave * 10f;
+                localOff = new V3(0f, 0.62f + tNorm * 0.68f, -0.78f + tNorm * 0.58f);
+                localRot = RigMath.FromUnityEulerDeg(-98f - tNorm * 58f + stingBob, 0f, 0f);
+                hRot = RigMath.FromUnityEulerDeg(-35f - tNorm * 25f, 0f, 0f);
+                if (ti == tailCount - 1)
+                {
+                    float thrust = (float)Math.Sin(now * 4.5) * 0.14f + strike * 0.48f;
+                    lPos = new V3(-0.16f, -0.35f - strike * 0.18f, 0.68f + thrust);
+                    rPos = new V3(0.16f, -0.35f - strike * 0.18f, 0.68f + thrust);
+                    lRot = RigMath.FromUnityEulerDeg(-40f - strike * 55f, 0f, 0f);
+                    rRot = RigMath.FromUnityEulerDeg(-40f - strike * 55f, 0f, 0f);
+                }
+                else
+                {
+                    lPos = new V3(-0.24f, -0.45f, 0.35f);
+                    rPos = new V3(0.24f, -0.45f, 0.35f);
+                }
+            }
+            else
+            {
+                // Alternating tripod flanking spider legs (outstretched claws, grounded on per-slot terrain!)
+                int legIdx = rank - legStart;
+                float side = (legIdx % 2 == 0) ? -1f : 1f;
+                int pair = legIdx / 2;
+                float tripodPhase = movePhase * 3.5f + (((legIdx + pair) % 2 == 0) ? 0f : (float)Math.PI);
+                float stepY = Math.Max(0f, (float)Math.Sin(tripodPhase)) * 0.28f * amp;
+                float stepZ = (float)Math.Cos(tripodPhase) * 0.32f * amp;
+
+                float legSurfY = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+                placedYOverride = legSurfY + 0.20f + stepY;
+                localOff = new V3(side * 0.92f, 0.0f, 0.35f - pair * 0.58f + stepZ);
+                localRot = RigMath.FromUnityEulerDeg(86f, side * (62f + pair * 14f), 0f);
+                lPos = new V3(-0.86f, -0.22f + stepY, 0.35f + stepZ * 0.5f);
+                rPos = new V3(0.86f, -0.22f + stepY, 0.35f - stepZ * 0.5f);
+                lRot = RigMath.FromUnityEulerDeg(25f - stepY * 120f, 0f, side * 25f);
+                rRot = RigMath.FromUnityEulerDeg(25f - stepY * 120f, 0f, side * 25f);
+                hRot = RigMath.FromUnityEulerDeg(-24f, side * 28f, 0f);
+            }
+
+            V3 wOff = RigMath.Rotate(facing, localOff);
+            float outY = float.IsNaN(placedYOverride) ? (rootPos.y + wOff.y) : placedYOverride;
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, outY, rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, localRot)),
+                HeadRot = hRot,
+                LHandPos = lPos,
+                LHandRot = lRot,
+                RHandPos = rPos,
+                RHandRot = rRot,
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 21: Caterpillar Tank Treads (rolling vertical tread loop driven by joystick)
+
+    private void UpdateTankTreads(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.2f, groundY, anchorPos.z + anchorFwd.z * 2.2f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+            treadProgress = 0f;
+        }
+
+        V3 before = rootPos;
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 1.0f, slither: false);
+        float traveled = (float)Math.Sqrt((rootPos.x - before.x) * (rootPos.x - before.x) + (rootPos.z - before.z) * (rootPos.z - before.z));
+        if (joyOnly)
+        {
+            if (traveled > 0.002f) treadProgress += traveled;
+        }
+        else
+        {
+            treadProgress += Math.Max(traveled, 1.4f * dt);
+        }
+
+        int k = active.Count;
+        int turretCount = k >= 4 ? (k >= 10 ? 2 : 1) : 0;
+        int treadCount = Math.Max(1, k - turretCount);
+        float rCurve = 0.44f;
+        float straight = Math.Clamp(0.55f + treadCount * 0.22f, 0.85f, 2.8f);
+        float perim = 2f * straight + 2f * (float)(Math.PI * rCurve);
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            if (rank < turretCount)
+            {
+                // Armored tank turret (scanning commander head) & forward recoiling cannon
+                bool isCannon = rank == 1;
+                float recoilWave = Math.Max(0f, (float)Math.Sin(phase * 2.1f));
+                float recoil = recoilWave * recoilWave * 0.18f;
+                V3 tLocal = isCannon ? new V3(0f, rCurve * 2f + 0.56f, 0.82f - recoil * 0.5f) : new V3(0f, rCurve * 2f + 0.52f, 0f);
+                Q4 tRot = isCannon ? RigMath.FromUnityEulerDeg(90f, 0f, 0f) : RigMath.Identity;
+                Q4 tHead = isCannon
+                    ? RigMath.FromUnityEulerDeg(-40f, 0f, 0f)
+                    : RigMath.FromUnityEulerDeg(-6f, (float)Math.Sin(phase * 1.15f) * 38f, 0f);
+                V3 twOff = RigMath.Rotate(facing, tLocal);
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + twOff.x, rootPos.y + twOff.y, rootPos.z + twOff.z),
+                    BodyRot = RigMath.Normalize(RigMath.Mul(facing, tRot)),
+                    HeadRot = tHead,
+                    LHandPos = isCannon ? new V3(-0.16f, -0.12f, 0.78f - recoil) : new V3(-0.68f, -0.14f, 0.42f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = isCannon ? new V3(0.16f, -0.12f, 0.78f - recoil) : new V3(0.14f, 0.28f, -0.18f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw,
+                    HandPosition = !isCannon ? HandClosedRight : 0,
+                    RideRightGrabbable = !isCannon
+                };
+                continue;
+            }
+
+            int trIdx = rank - turretCount;
+            float sDist = (treadProgress + perim * trIdx / treadCount) % perim;
+            if (sDist < 0f) sDist += perim;
+
+            float ly, lz, pitchDeg;
+            float halfS = straight * 0.5f;
+            float halfCurve = (float)(Math.PI * rCurve);
+
+            if (sDist < straight)
+            {
+                // Top run moving forward (+Z)
+                lz = -halfS + sDist;
+                ly = rCurve * 2f;
+                pitchDeg = 90f;
+            }
+            else if (sDist < straight + halfCurve)
+            {
+                // Front roller arc looping down
+                float a = (sDist - straight) / rCurve; // 0.. PI
+                lz = halfS + (float)Math.Sin(a) * rCurve;
+                ly = rCurve + (float)Math.Cos(a) * rCurve;
+                pitchDeg = 90f + (float)(a * 180.0 / Math.PI);
+            }
+            else if (sDist < 2f * straight + halfCurve)
+            {
+                // Bottom ground run returning (-Z)
+                lz = halfS - (sDist - straight - halfCurve);
+                ly = 0f;
+                pitchDeg = 270f;
+            }
+            else
+            {
+                // Rear roller arc climbing back up
+                float a = (sDist - 2f * straight - halfCurve) / rCurve; // 0.. PI
+                lz = -halfS - (float)Math.Sin(a) * rCurve;
+                ly = rCurve - (float)Math.Cos(a) * rCurve;
+                pitchDeg = 270f + (float)(a * 180.0 / Math.PI);
+            }
+
+            V3 wOff = RigMath.Rotate(facing, new V3(0f, ly, lz));
+            float slotFloor = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY) + 0.20f;
+            float outY = ly < 0.05f ? slotFloor : Math.Max(rootPos.y + wOff.y, slotFloor);
+            bool trRideR = turretCount == 0 && rank == 0;
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, outY, rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, RigMath.FromUnityEulerDeg(pitchDeg, 0f, 0f))),
+                HeadRot = RigMath.FromUnityEulerDeg(-30f, 0f, 0f),
+                LHandPos = new V3(-0.84f, 0f, 0.10f),
+                LHandRot = RigMath.FromUnityEulerDeg(90f, 0f, 0f),
+                RHandPos = new V3(0.84f, 0f, 0.10f),
+                RHandRot = RigMath.FromUnityEulerDeg(90f, 0f, 0f),
+                Yaw = rootYaw,
+                HandPosition = trRideR ? HandClosedBoth : 0,
+                RideLeftGrabbable = trRideR,
+                RideRightGrabbable = trRideR
+            };
+        }
+    }
+
+    // Mode 22: Spinning UFO / Flying Saucer (disk above target at adjustable height + beam core)
+
+    private void UpdateSpinningUfo(
+        List<Bot> active, V3 anchorPos, float airY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, float stickMud, float turnX, bool hasJoy,
+        float walkSpd, float orbitSpd, float orbitR, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x, airY, anchorPos.z);
+            rootYaw = 0f;
+        }
+
+        if (joyOnly)
+        {
+            if (hasJoy)
+            {
+                float spd = walkSpd * 1.4f;
+                rootPos = new V3(
+                    Math.Clamp(rootPos.x + joyUnit.x * joyMag * spd * dt, -900f, 900f),
+                    Math.Clamp(Math.Max(groundY + 0.6f, rootPos.y + stickMud * spd * dt), -900f, 900f),
+                    Math.Clamp(rootPos.z + joyUnit.z * joyMag * spd * dt, -900f, 900f));
+                if (Math.Abs(turnX) > 0.01f)
+                    rootYaw = (rootYaw + turnX * 135f * dt) % 360f;
+            }
+        }
+        else
+        {
+            V3 desired = new(anchorPos.x, airY + 0.18f * (float)Math.Sin(now * 2.2), anchorPos.z);
+            rootPos = RigMath.Lerp(rootPos, desired, 1f - (float)Math.Exp(-12.0 * dt));
+        }
+
+        int k = active.Count;
+        bool hasCore = k >= 3;
+        bool hasDome = k >= 5;
+        int outerRimStart = (hasCore ? 1 : 0) + (hasDome ? 1 : 0);
+        int innerRingCount = k >= 11 ? 3 : 0;
+        int rimCount = Math.Max(1, k - outerRimStart - innerRingCount);
+        float rimR = Math.Clamp((rimCount * 0.74f) / (float)(2.0 * Math.PI), 1.05f, Math.Max(3.6f, orbitR));
+        double diskSpin = now * Math.Max(3.5, orbitSpd * 1.15);
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            if (hasCore && rank == 0)
+            {
+                float beamBob = (float)Math.Sin(now * 4.5) * 0.55f;
+                float coreYaw = (float)((now * 220.0) % 360.0);
+                float beamPulse = 0.62f + 0.28f * (float)Math.Sin(now * 5.0);
+                bool coreRideR = !hasDome;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x, rootPos.y - 0.85f + beamBob, rootPos.z),
+                    BodyRot = RigMath.FromUnityEulerDeg(180f, coreYaw, 0f),
+                    HeadRot = RigMath.FromUnityEulerDeg(15f, (float)Math.Sin(now * 4.0) * 32f, 0f),
+                    LHandPos = new V3(-beamPulse, -0.50f, 0f),
+                    LHandRot = RigMath.FromUnityEulerDeg((float)Math.Sin(now * 5.0) * 28f, 0f, -20f),
+                    RHandPos = coreRideR ? new V3(0.24f, -0.18f, 0.22f) : new V3(beamPulse, -0.50f, 0f),
+                    RHandRot = coreRideR ? RigMath.Identity : RigMath.FromUnityEulerDeg(-(float)Math.Sin(now * 5.0) * 28f, 0f, 20f),
+                    Yaw = coreYaw,
+                    HandPosition = coreRideR ? HandClosedRight : 0,
+                    RideRightGrabbable = coreRideR
+                };
+            }
+            else if (hasDome && rank == 1)
+            {
+                // Top glass-dome alien pilot riding above saucer disk scanning & tapping console (+ closed ride seat handle)
+                float domeYaw = (float)((now * 140.0) % 360.0);
+                float tap = (float)Math.Sin(now * 7.0) * 0.08f;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x, rootPos.y + 0.58f, rootPos.z),
+                    BodyRot = RigMath.FromYawDeg(domeYaw),
+                    HeadRot = RigMath.FromUnityEulerDeg(20f + (float)Math.Sin(now * 3.5) * 10f, (float)Math.Sin(now * 2.1) * 32f, 0f),
+                    LHandPos = new V3(-0.34f, -0.18f + tap, 0.30f),
+                    LHandRot = RigMath.FromUnityEulerDeg(-20f, 0f, 0f),
+                    RHandPos = new V3(0.12f, 0.14f, 0.28f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = domeYaw,
+                    HandPosition = HandClosedRight,
+                    RideRightGrabbable = true
+                };
+            }
+            else if (innerRingCount > 0 && rank >= outerRimStart && rank < outerRimStart + innerRingCount)
+            {
+                int inIdx = rank - outerRimStart;
+                double ang = -diskSpin * 1.25 + Math.PI * 2.0 * inIdx / innerRingCount;
+                float yawOut = (float)(ang * 180.0 / Math.PI);
+                float inR = Math.Max(0.68f, rimR * 0.52f);
+                float finY = (float)Math.Sin(now * 6.0 + inIdx) * 0.14f;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + (float)Math.Sin(ang) * inR, rootPos.y + 0.24f, rootPos.z + (float)Math.Cos(ang) * inR),
+                    BodyRot = FaceDownYawRot(yawOut, pitchBiasDeg: 0f, rollDeg: 0f),
+                    HeadRot = RigMath.FromUnityEulerDeg(-25f + finY * 40f, 0f, finY * 32f),
+                    LHandPos = new V3(-0.92f, finY, 0.1f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.92f, -finY, 0.1f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = yawOut
+                };
+            }
+            else
+            {
+                int rimIdx = rank - outerRimStart - innerRingCount;
+                double ang = diskSpin + Math.PI * 2.0 * rimIdx / rimCount;
+                float yawOut = (float)(ang * 180.0 / Math.PI);
+                float tilt = (float)Math.Sin(now * 3.0) * 6f;
+                float finY = (float)Math.Sin(now * 6.0 + rimIdx) * 0.14f;
+                bool ufoRimRideR = !hasCore && !hasDome && rank == 0;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + (float)Math.Sin(ang) * rimR, rootPos.y, rootPos.z + (float)Math.Cos(ang) * rimR),
+                    BodyRot = FaceDownYawRot(yawOut, pitchBiasDeg: tilt, rollDeg: 0f),
+                    HeadRot = RigMath.FromUnityEulerDeg(-25f + tilt, 0f, tilt * 0.8f),
+                    LHandPos = new V3(-0.98f, finY, 0.1f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = ufoRimRideR ? new V3(0.24f, 0.10f, -0.35f) : new V3(0.98f, -finY, 0.1f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = yawOut,
+                    HandPosition = ufoRimRideR ? HandClosedRight : 0,
+                    RideRightGrabbable = ufoRimRideR
+                };
+            }
+        }
+    }
+
+    // Mode 23: Articulated Inchworm (compress-arch-extend cycle, joystick-steerable)
+
+    private void UpdateInchworm(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.2f, groundY, anchorPos.z + anchorFwd.z * 2.2f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+            spineTrail.Clear();
+            V3 back = ForwardFromYaw(rootYaw + 180f);
+            for (int i = 0; i < 60; i++)
+                spineTrail.Add(new V3(rootPos.x + back.x * (i * 0.14f), groundY, rootPos.z + back.z * (i * 0.14f)));
+        }
+
+        // Inchworm surges and arches strictly while moving; rests flat with rank 0 leading when stopped.
+        float cycle = movePhase * 1.9f;
+        float surge = (joyOnly && !hasJoy) ? 1.0f : Math.Max(0.28f, 0.5f + 0.5f * (float)Math.Sin(cycle));
+        V3 before = rootPos;
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * surge * 1.15f, dt, stopDist: 1.0f, slither: false);
+        float moved = (float)Math.Sqrt((rootPos.x - before.x) * (rootPos.x - before.x) + (rootPos.z - before.z) * (rootPos.z - before.z));
+        if (moved > 0.003f)
+            PushSpineSample(rootPos);
+
+        float archAmt = Math.Max(0f, -(float)Math.Sin(movePhase * 1.9f)) * moveBlend;
+        int k = active.Count;
+        float spacing = 0.66f - 0.24f * archAmt;
+        V3 prevPos = rootPos;
+        for (int rank = 0; rank < k; rank++)
+        {
+            float tNorm = k > 1 ? (rank / (float)(k - 1)) : 0f;
+            float archY = (float)Math.Sin(tNorm * Math.PI) * 0.95f * archAmt;
+            float archSlope = (float)Math.Cos(tNorm * Math.PI) * 58f * archAmt;
+
+            V3 segPos;
+            float segYaw;
+            if (rank == 0)
+            {
+                segPos = rootPos;
+                segYaw = rootYaw;
+            }
+            else
+            {
+                var (sp, sDir) = SampleSpineAtDistance(rank * spacing, ForwardFromYaw(rootYaw));
+                segPos = sp;
+                float dx = prevPos.x - segPos.x;
+                float dz = prevPos.z - segPos.z;
+                segYaw = (dx * dx + dz * dz > 0.0004f) ? YawDegFrom(new V3(dx, 0f, dz)) : YawDegFrom(sDir);
+            }
+            prevPos = segPos;
+            float segBaseY = SampleSlotSurfaceY(s, active[rank].Slot, groundY - 0.20f) + 0.20f;
+
+            V3 iLPos, iRPos;
+            Q4 iLRot = RigMath.Identity, iRRot = RigMath.Identity;
+            Q4 iHead;
+            if (rank == 0)
+            {
+                float probe = (float)Math.Sin(cycle) * 0.22f * moveBlend;
+                iLPos = new V3(-0.46f, -0.22f + Math.Max(0f, probe) * 0.4f, 0.34f + probe);
+                iRPos = new V3(0.46f, -0.22f + Math.Max(0f, -probe) * 0.4f, 0.34f - probe);
+                iLRot = RigMath.FromUnityEulerDeg(probe * 90f, 0f, -18f);
+                iRRot = RigMath.FromUnityEulerDeg(-probe * 90f, 0f, 18f);
+                iHead = RigMath.FromUnityEulerDeg(-50f + (float)Math.Sin(cycle) * 14f * moveBlend, (float)Math.Sin(cycle * 0.5f) * 20f * moveBlend, 0f);
+            }
+            else
+            {
+                float gripY = -0.25f + archAmt * 0.14f;
+                iLPos = new V3(-0.64f, gripY, 0.26f - archAmt * 0.12f);
+                iRPos = new V3(0.64f, gripY, 0.26f - archAmt * 0.12f);
+                iLRot = RigMath.FromUnityEulerDeg(archAmt * 28f, 0f, -18f);
+                iRRot = RigMath.FromUnityEulerDeg(archAmt * 28f, 0f, 18f);
+                iHead = RigMath.FromUnityEulerDeg(-archSlope * 0.55f, 0f, 0f);
+            }
+
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(segPos.x, segBaseY + archY, segPos.z),
+                BodyRot = FaceDownYawRot(segYaw, pitchBiasDeg: -archSlope, rollDeg: 0f),
+                HeadRot = iHead,
+                LHandPos = iLPos,
+                LHandRot = iLRot,
+                RHandPos = iRPos,
+                RHandRot = iRRot,
+                Yaw = segYaw
+            };
+        }
+    }
+
+    // Mode 24: Human Pyramid / Cheerleader Tower (multi-row stacked triangle)
+
+    private void UpdateHumanPyramid(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.5f, groundY, anchorPos.z + anchorFwd.z * 2.5f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 2.2f, slither: false);
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        float faceYaw = joyOnly ? rootYaw : YawDegFrom(new V3(anchorPos.x - rootPos.x, 0f, anchorPos.z - rootPos.z));
+
+        int k = active.Count;
+        int rows = 1;
+        while (rows * (rows + 1) / 2 < k) rows++;
+
+        int idx = 0;
+        const float colSpacing = 0.78f;
+        const float rowHeight = 0.82f;
+        for (int row = 0; row < rows && idx < k; row++)
+        {
+            int maxInRow = rows - row;
+            int countInRow = Math.Min(maxInRow, k - idx);
+            bool isTop = (row == rows - 1) || (idx + countInRow >= k && countInRow == 1);
+
+            for (int col = 0; col < countInRow; col++)
+            {
+                float y = row == 0
+                    ? SampleSlotSurfaceY(s, active[idx].Slot, surfaceY) + StandingRigHeight
+                    : rootPos.y + row * rowHeight;
+                float xOff = (col - (countInRow - 1) * 0.5f) * colSpacing;
+                V3 pos = new(rootPos.x + right.x * xOff, y, rootPos.z + right.z * xOff);
+
+                float wave = (float)Math.Sin(phase * 7.0f + idx * 0.5f);
+                V3 lPos = isTop
+                    ? new V3(-0.62f, 0.48f + wave * 0.14f, 0.12f)
+                    : new V3(-0.68f, -0.18f, 0.24f);
+                V3 rPos = isTop
+                    ? new V3(0.62f, 0.48f - wave * 0.14f, 0.12f)
+                    : new V3(0.68f, -0.18f, 0.24f);
+                Q4 headRot = isTop
+                    ? RigMath.FromUnityEulerDeg(-18f, wave * 18f, 0f)
+                    : RigMath.FromUnityEulerDeg(-4f, (float)Math.Sin(phase * 2.5f + idx) * 10f, 0f);
+                float sway = isTop ? wave * 8f : (float)Math.Sin(phase * 2.5f) * 2.5f;
+
+                slotPoses[active[idx].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = pos,
+                    BodyRot = RigMath.FromUnityEulerDeg(0f, faceYaw, sway),
+                    HeadRot = headRot,
+                    LHandPos = lPos,
+                    LHandRot = RigMath.FromUnityEulerDeg(isTop ? -45f : 20f, 0f, isTop ? 25f : -15f),
+                    RHandPos = rPos,
+                    RHandRot = RigMath.FromUnityEulerDeg(isTop ? -45f : 20f, 0f, isTop ? -25f : 15f),
+                    Yaw = faceYaw
+                };
+                idx++;
+            }
+        }
+    }
+
+    // Mode 25: Conveyor Belt / Human Escalator (flat row + rotating arm rollers)
+
+    private void UpdateConveyorBelt(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float groundY, float yOffset,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.2f, groundY, anchorPos.z + anchorFwd.z * 2.2f);
+            rootYaw = YawDegFrom(anchorFwd);
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 2.0f, slither: false);
+        V3 fwd = ForwardFromYaw(rootYaw);
+        int k = active.Count;
+        const float spacing = 0.72f;
+        float beltTravel = (phase * 1.15f) % Math.Max(1, k);
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float cyc = (rank + beltTravel) % Math.Max(1, k);
+            float centered = cyc - (k - 1) * 0.5f;
+            float segFloor = SampleSlotSurfaceY(s, active[rank].Slot, groundY - 0.20f) + 0.20f;
+            V3 pos = new(
+                rootPos.x + fwd.x * (centered * spacing),
+                segFloor,
+                rootPos.z + fwd.z * (centered * spacing));
+
+            float cp = phase * 9.0f - rank * 0.9f;
+            float armY = 0.12f + (float)Math.Sin(cp) * 0.28f;
+            float armZ = 0.25f + (float)Math.Cos(cp) * 0.34f;
+            float armPitch = -(float)Math.Sin(cp) * 70f;
+
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = pos,
+                BodyRot = FaceDownYawRot(rootYaw, pitchBiasDeg: 0f, rollDeg: 0f),
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.34f, armY, armZ),
+                LHandRot = RigMath.FromUnityEulerDeg(armPitch, 0f, 0f),
+                RHandPos = new V3(0.34f, armY, armZ),
+                RHandRot = RigMath.FromUnityEulerDeg(armPitch, 0f, 0f),
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 26: Tornado / Vortex Funnel (conical upward spinning spiral)
+
+    private void UpdateTornadoVortex(
+        List<Bot> active, V3 anchorPos, float groundY, float yOffset,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, float orbitSpd, float orbitR, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x, groundY, anchorPos.z);
+            rootYaw = 0f;
+        }
+
+        if (joyOnly)
+        {
+            SteerGroundRoot(anchorPos, groundY, true, joyUnit, joyMag, hasJoy, walkSpd * 1.15f, dt, stopDist: 0.2f, slither: false);
+        }
+        else
+        {
+            phase += dt * 1.15f;
+            float alpha = 1f - (float)Math.Exp(-3.5 * dt);
+            rootPos = new V3(
+                LerpFloat(rootPos.x, anchorPos.x, alpha),
+                LerpFloat(rootPos.y, groundY, alpha),
+                LerpFloat(rootPos.z, anchorPos.z, alpha));
+        }
+
+        int k = active.Count;
+        float funnelHeight = Math.Max(2.5f, 4.0f + yOffset);
+        float maxRadius = Math.Max(1.8f, orbitR);
+        float speedMul = Math.Max(0.4f, orbitSpd / 6.0f);
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float t = k > 1 ? (float)rank / (k - 1) : 0.45f;
+            float y = rootPos.y + t * funnelHeight;
+            float rad = 0.55f + t * (maxRadius - 0.55f);
+            float ang = phase * (4.5f - t * 1.4f) * speedMul + rank * 1.35f;
+
+            float x = rootPos.x + (float)Math.Cos(ang) * rad;
+            float z = rootPos.z + (float)Math.Sin(ang) * rad;
+            float tangentYaw = (float)(Math.Atan2((float)Math.Cos(ang), -(float)Math.Sin(ang)) * 180.0 / Math.PI);
+            float leanOut = 22f + t * 15f;
+
+            float vWave = (float)Math.Sin(phase * 5.0f + rank) * 0.20f;
+            float wristRoll = (float)Math.Sin(phase * 6.0f + rank) * 28f;
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(x, y, z),
+                BodyRot = RigMath.FromUnityEulerDeg(10f, tangentYaw, leanOut),
+                HeadRot = RigMath.FromUnityEulerDeg(-10f, (float)Math.Sin(phase * 4f + rank) * 20f, 0f),
+                LHandPos = new V3(-0.86f, 0.22f + vWave, 0.14f),
+                LHandRot = RigMath.FromUnityEulerDeg(wristRoll, 0f, 30f),
+                RHandPos = new V3(0.86f, 0.22f - vWave, 0.14f),
+                RHandRot = RigMath.FromUnityEulerDeg(-wristRoll, 0f, -30f),
+                Yaw = tangentYaw
+            };
+        }
+    }
+
+    // Mode 27: Bouncing Bowling Pins / Domino Chain (cascade topple & reset)
+
+    private void UpdateDominoChain(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.0f, groundY, anchorPos.z + anchorFwd.z * 2.0f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+            dominoTime = 0f;
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 1.8f, slither: false);
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        int k = active.Count;
+
+        float distToHead = (float)Math.Sqrt(
+            (anchorPos.x - rootPos.x) * (anchorPos.x - rootPos.x) +
+            (anchorPos.z - rootPos.z) * (anchorPos.z - rootPos.z));
+        dominoTime += dt * (distToHead < 2.2f ? 1.5f : 1.0f);
+        float cycleDuration = Math.Max(4.2f, k * 0.24f + 2.8f);
+        float cycleT = dominoTime % cycleDuration;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            V3 basePos;
+            if (k <= 3)
+            {
+                // Compact bowling-pin triangle
+                float rowOff = rank == 0 ? 0f : 0.72f;
+                float sideOff = rank == 0 ? 0f : (rank == 1 ? -0.45f : 0.45f);
+                basePos = new V3(rootPos.x - fwd.x * rowOff + right.x * sideOff, rootPos.y, rootPos.z - fwd.z * rowOff + right.z * sideOff);
+            }
+            else
+            {
+                // Snaking domino chain
+                float sCurve = (float)Math.Sin(rank * 0.62f) * 0.52f;
+                float along = rank * 0.72f;
+                basePos = new V3(rootPos.x - fwd.x * along + right.x * sCurve, rootPos.y, rootPos.z - fwd.z * along + right.z * sCurve);
+            }
+
+            float triggerAt = 0.4f + rank * 0.18f;
+            float localT = cycleT - triggerAt;
+            float fallFrac = 0f;
+            float hopY = 0f;
+            if (localT >= 0f && localT < 0.35f)
+            {
+                float u = localT / 0.35f;
+                fallFrac = u * u;
+                hopY = (float)Math.Sin(u * Math.PI) * 0.18f;
+            }
+            else if (localT >= 0.35f && localT < 1.75f)
+            {
+                fallFrac = 1f;
+                float settle = localT - 0.35f;
+                hopY = settle < 0.22f ? (float)Math.Sin((settle / 0.22f) * Math.PI) * 0.10f : 0f;
+            }
+            else if (localT >= 1.75f && localT < 2.25f)
+            {
+                float u = (localT - 1.75f) / 0.50f;
+                fallFrac = 1f - u;
+            }
+
+            float fallPitch = fallFrac * 88f;
+            float wobble = fallFrac > 0.05f ? (float)Math.Sin(now * 16.0 + rank) * (1f - fallFrac) * 8f : 0f;
+            float armSplay = 0.28f + fallFrac * 0.50f;
+            float glanceBack = (rank > 0 && localT > -0.35f && localT < 0.05f)
+                ? Math.Clamp(1f - Math.Abs(localT + 0.15f) / 0.20f, 0f, 1f) * ((rank % 2 == 0) ? 35f : -35f)
+                : 0f;
+            float slotSurf = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+            float standY = slotSurf + StandingRigHeight;
+            float fallenY = slotSurf + 0.20f;
+            float y = standY + (fallenY - standY) * fallFrac + hopY;
+
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(basePos.x, y, basePos.z),
+                BodyRot = RigMath.FromUnityEulerDeg(fallPitch, rootYaw, wobble),
+                HeadRot = RigMath.FromUnityEulerDeg(-fallFrac * 25f, glanceBack, 0f),
+                LHandPos = new V3(-armSplay, -0.10f + fallFrac * 0.35f, 0.20f),
+                LHandRot = RigMath.FromUnityEulerDeg(fallFrac * -35f, 0f, fallFrac * -25f),
+                RHandPos = new V3(armSplay, -0.10f + fallFrac * 0.35f, 0.20f),
+                RHandRot = RigMath.FromUnityEulerDeg(fallFrac * -35f, 0f, fallFrac * 25f),
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 28: Synchronized Stadium Mexican Wave
+
+    private void UpdateStadiumWave(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.4f, groundY, anchorPos.z + anchorFwd.z * 2.4f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 2.2f, slither: false);
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        float faceYaw = joyOnly ? rootYaw : YawDegFrom(new V3(anchorPos.x - rootPos.x, 0f, anchorPos.z - rootPos.z));
+
+        int k = active.Count;
+        const float spacing = 0.82f;
+        for (int rank = 0; rank < k; rank++)
+        {
+            float sideOff = (rank - (k - 1) * 0.5f) * spacing;
+            float w = (float)Math.Sin(phase * 4.5f - rank * 0.72f);
+            float yOff = w >= 0f ? (w * w * 0.58f) : (w * 0.22f);
+            float armY = w >= 0f ? (0.10f + w * 0.44f) : (-0.34f + w * 0.06f);
+            float armX = w >= 0f ? 0.34f : 0.24f;
+            float tilt = w >= 0f ? (-w * 14f) : (-w * 20f);
+            float slotBaseY = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY) + StandingRigHeight;
+
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + right.x * sideOff, slotBaseY + yOff, rootPos.z + right.z * sideOff),
+                BodyRot = RigMath.FromUnityEulerDeg(tilt, faceYaw, 0f),
+                HeadRot = RigMath.FromUnityEulerDeg(w >= 0f ? -26f * w : 18f * (-w), 0f, 0f),
+                LHandPos = new V3(-armX, armY, 0.14f),
+                LHandRot = RigMath.FromUnityEulerDeg(w >= 0f ? -65f * w : 15f, 0f, 0f),
+                RHandPos = new V3(armX, armY, 0.14f),
+                RHandRot = RigMath.FromUnityEulerDeg(w >= 0f ? -65f * w : 15f, 0f, 0f),
+                Yaw = faceYaw
+            };
+        }
+    }
+
+    // Mode 29: Boxing / Sparring Bot Mode (tight circle, bob/weave, jabs & uppercuts)
+
+    private void UpdateBoxingSpar(
+        BotState s, List<Bot> active, V3 anchorPos, float surfaceY, float groundY, float orbitSpd, float orbitR, float dt)
+    {
+        phase += dt * Math.Max(0.8f, orbitSpd / 6.0f);
+        int k = active.Count;
+        float rad = Math.Clamp(orbitR * 0.45f, 1.15f, 1.75f);
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float baseAng = (float)(Math.PI * 2.0 * rank / Math.Max(1, k));
+            float ang = baseAng + phase * 0.72f;
+            float p = phase * 5.6f + rank * 1.9f;
+            float bob = Math.Abs((float)Math.Sin(p)) * 0.14f;
+            float weave = (float)Math.Sin(p * 0.5f) * 10f;
+
+            float x = anchorPos.x + (float)Math.Cos(ang) * rad;
+            float z = anchorPos.z + (float)Math.Sin(ang) * rad;
+            float faceYaw = YawDegFrom(new V3(anchorPos.x - x, 0f, anchorPos.z - z));
+
+            int beat = ((int)Math.Floor(p * 0.55f)) % 4;
+            float punchWave = (float)Math.Max(0.0, Math.Sin(p * 1.35f));
+            punchWave *= punchWave;
+
+            V3 lPos = new(-0.24f, 0.08f, 0.34f);
+            V3 rPos = new(0.24f, 0.08f, 0.34f);
+            float torsoTwist = 0f;
+
+            if (beat == 0) // Left jab
+            {
+                lPos = new V3(-0.18f, 0.12f, 0.34f + punchWave * 0.44f);
+                torsoTwist = -punchWave * 18f;
+            }
+            else if (beat == 1) // Right cross
+            {
+                rPos = new V3(0.18f, 0.12f, 0.34f + punchWave * 0.48f);
+                torsoTwist = punchWave * 22f;
+            }
+            else if (beat == 2) // Left uppercut
+            {
+                lPos = new V3(-0.14f, 0.06f + punchWave * 0.36f, 0.34f + punchWave * 0.31f);
+                torsoTwist = -punchWave * 14f;
+            }
+            else // Guard bob
+            {
+                lPos = new V3(-0.22f, 0.10f + bob * 0.4f, 0.36f);
+                rPos = new V3(0.22f, 0.10f + bob * 0.4f, 0.36f);
+            }
+
+            float slotBaseY = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY) + StandingRigHeight;
+            Q4 bLRot = beat == 0 ? RigMath.FromUnityEulerDeg(0f, 0f, -punchWave * 75f) : (beat == 2 ? RigMath.FromUnityEulerDeg(-65f, 0f, -20f) : RigMath.Identity);
+            Q4 bRRot = beat == 1 ? RigMath.FromUnityEulerDeg(0f, 0f, punchWave * 75f) : RigMath.Identity;
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(x, slotBaseY + bob, z),
+                BodyRot = RigMath.FromUnityEulerDeg(8f, faceYaw + torsoTwist, weave),
+                HeadRot = RigMath.FromUnityEulerDeg(-8f, -torsoTwist * 0.6f, -weave * 0.4f),
+                LHandPos = lPos,
+                LHandRot = bLRot,
+                RHandPos = rPos,
+                RHandRot = bRRot,
+                Yaw = faceYaw
+            };
+        }
+    }
+
+    // Mode 48: Pirate Ship / Speedboat (captain, bowsprit, sail mast, & rowing oars)
+
+    private void UpdatePirateShip(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.4f, groundY, anchorPos.z + anchorFwd.z * 2.4f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        float prevYaw = rootYaw;
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 1.8f, slither: false);
+        float yawDelta = Math.Clamp((rootYaw - prevYaw) / Math.Max(0.01f, dt), -120f, 120f);
+        float wavePitch = (float)Math.Sin(phase * 2.2f) * 5f;
+        float waveRoll = (float)Math.Sin(phase * 1.7f) * 4.5f;
+        Q4 shipRot = RigMath.FromUnityEulerDeg(wavePitch, rootYaw, waveRoll);
+        float oarAmp = 0.25f + 0.75f * moveBlend;
+        float oarStroke = (float)Math.Sin(phase * 4.8f) * oarAmp;
+        float oarLift = (float)Math.Cos(phase * 4.8f) * oarAmp;
+        int k = active.Count;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            V3 localOff;
+            Q4 localRot;
+            Q4 hRot;
+            V3 lPos, rPos;
+            Q4 lRot = RigMath.Identity, rRot = RigMath.Identity;
+            int sHandPos = 0;
+            bool sRideR = false;
+
+            if (rank == 0)
+            {
+                // Captain at helm steering the wheel (+ closed rideable deck seat handle on both hands)
+                localOff = new V3(0f, 0.58f, -0.35f);
+                localRot = RigMath.Identity;
+                float steer = Math.Clamp(yawDelta * 0.002f, -0.18f, 0.18f);
+                lPos = new V3(-0.30f, -0.05f + steer, 0.44f);
+                rPos = new V3(0.32f, 0.10f, 0.28f);
+                lRot = RigMath.FromUnityEulerDeg(-25f, 0f, steer * 160f);
+                rRot = RigMath.Identity;
+                hRot = RigMath.FromUnityEulerDeg(-6f, (float)Math.Sin(now * 2.2) * 24f, 0f);
+                sHandPos = HandClosedBoth;
+                sRideR = true;
+            }
+            else if (rank == 1)
+            {
+                // Bowsprit / Figurehead cutting the waves at the prow
+                localOff = new V3(0f, 0.24f, 0.92f);
+                localRot = RigMath.FromUnityEulerDeg(52f, 0f, 0f);
+                lPos = new V3(-0.82f, 0.06f, 0.22f);
+                rPos = new V3(0.82f, 0.06f, 0.22f);
+                hRot = RigMath.FromUnityEulerDeg(-28f, 0f, 0f);
+            }
+            else if (rank == 2)
+            {
+                // Main Mast & Billowing Sail high above deck
+                float billow = 0.14f + (float)Math.Sin(phase * 3.0f) * 0.10f;
+                localOff = new V3(0f, 0.95f, 0.12f);
+                localRot = RigMath.Identity;
+                lPos = new V3(-1.00f, 0.12f, billow);
+                rPos = new V3(1.00f, 0.12f, billow);
+                hRot = RigMath.FromUnityEulerDeg(-10f, (float)Math.Sin(now * 1.8) * 16f, 0f);
+            }
+            else
+            {
+                // Hull planks & synchronized rowing oars flanking left and right (dense 6-8 bot hull)
+                int hullIdx = rank - 3;
+                float side = (hullIdx % 2 == 0) ? -1f : 1f;
+                int row = hullIdx / 2;
+                float zOff = 0.44f - row * 0.52f;
+                float sweepZ = oarStroke * 0.34f;
+                float liftY = oarLift * 0.18f;
+                localOff = new V3(side * 0.64f, 0.04f, zOff);
+                localRot = RigMath.FromUnityEulerDeg(78f, side * 14f, side * 12f);
+                lPos = new V3(-0.92f, liftY, sweepZ);
+                rPos = new V3(0.92f, liftY, sweepZ);
+                lRot = RigMath.FromUnityEulerDeg(oarLift * 35f, oarStroke * 28f, 0f);
+                rRot = RigMath.FromUnityEulerDeg(oarLift * 35f, -oarStroke * 28f, 0f);
+                hRot = RigMath.FromUnityEulerDeg(-22f, side * 24f, 0f);
+            }
+
+            V3 wOff = RigMath.Rotate(shipRot, localOff);
+            float floorMin = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY) + 0.20f;
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, Math.Max(rootPos.y + wOff.y, floorMin), rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(shipRot, localRot)),
+                HeadRot = hRot,
+                LHandPos = lPos,
+                LHandRot = lRot,
+                RHandPos = rPos,
+                RHandRot = rRot,
+                Yaw = rootYaw,
+                HandPosition = sHandPos,
+                RideLeftGrabbable = sRideR,
+                RideRightGrabbable = sRideR
+            };
+        }
+    }
+
+    // Mode 49: Giant Gorilla Train / Subway (locomotive + linked cars + piston arms)
+
+    private void UpdateGorillaTrain(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.4f, groundY, anchorPos.z + anchorFwd.z * 2.4f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+            spineTrail.Clear();
+            V3 back = ForwardFromYaw(rootYaw + 180f);
+            for (int i = 0; i < 60; i++)
+                spineTrail.Add(new V3(rootPos.x + back.x * (i * 0.16f), groundY, rootPos.z + back.z * (i * 0.16f)));
+        }
+
+        V3 before = rootPos;
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 1.4f, slither: false);
+        float moved = (float)Math.Sqrt((rootPos.x - before.x) * (rootPos.x - before.x) + (rootPos.z - before.z) * (rootPos.z - before.z));
+        if (moved > 0.003f)
+            PushSpineSample(rootPos);
+
+        const float carSpacing = 0.82f;
+        float amp = moveBlend;
+        V3 prevPos = rootPos;
+        for (int rank = 0; rank < active.Count; rank++)
+        {
+            V3 segPos;
+            float segYaw;
+            if (rank == 0)
+            {
+                segPos = rootPos;
+                segYaw = rootYaw;
+            }
+            else
+            {
+                var (sp, sDir) = SampleSpineAtDistance(rank * carSpacing, ForwardFromYaw(rootYaw));
+                segPos = sp;
+                float dx = prevPos.x - segPos.x;
+                float dz = prevPos.z - segPos.z;
+                segYaw = (dx * dx + dz * dz > 0.0004f) ? YawDegFrom(new V3(dx, 0f, dz)) : YawDegFrom(sDir);
+            }
+            prevPos = segPos;
+
+            float carY = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY) + StandingRigHeight;
+            float pistonAng = movePhase * 3.0f - rank * 0.45f;
+            float chugY = Math.Abs((float)Math.Sin(pistonAng)) * 0.06f * amp;
+            float rodY = (float)Math.Sin(pistonAng) * 0.20f * amp;
+            float rodZ = (float)Math.Cos(pistonAng) * 0.28f * amp;
+
+            Q4 bRot, hRot;
+            V3 lPos, rPos;
+            Q4 lRot, rRot;
+            if (rank == 0)
+            {
+                bRot = RigMath.FromUnityEulerDeg(10f, segYaw, 0f);
+                hRot = RigMath.FromUnityEulerDeg(-8f + (float)Math.Sin(pistonAng) * 8f * amp, 0f, 0f);
+                lPos = new V3(-0.42f, -0.05f + rodY * 0.5f, 0.72f + rodZ * 0.4f);
+                // Closed rideable locomotive cab handle
+                rPos = new V3(0.28f, 0.16f, -0.22f);
+                lRot = RigMath.FromUnityEulerDeg(-25f, 0f, 0f);
+                rRot = RigMath.Identity;
+            }
+            else
+            {
+                float lookSide = (rank % 2 == 0) ? 28f : -28f;
+                bRot = RigMath.FromUnityEulerDeg(0f, segYaw, (float)Math.Sin(pistonAng) * 4f * amp);
+                hRot = RigMath.FromUnityEulerDeg(-4f, lookSide * (0.4f + 0.6f * amp), 0f);
+                lPos = new V3(-0.72f, -0.18f + rodY, 0.14f + rodZ);
+                // Closed rideable passenger car seat handle
+                rPos = new V3(0.34f, 0.14f, 0.16f);
+                lRot = RigMath.FromUnityEulerDeg(rodZ * 90f, 0f, -15f);
+                rRot = RigMath.Identity;
+            }
+
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(segPos.x, carY + chugY, segPos.z),
+                BodyRot = bRot,
+                HeadRot = hRot,
+                LHandPos = lPos,
+                LHandRot = lRot,
+                RHandPos = rPos,
+                RHandRot = rRot,
+                Yaw = segYaw,
+                HandPosition = HandClosedBoth,
+                RideLeftGrabbable = true,
+                RideRightGrabbable = true
+            };
+        }
+    }
+
+    // Mode 50: Giant Slithering Cobra / Multi-Head Hydra (raised flared hood + coils)
+
+    private void UpdateCobraHydra(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.4f, groundY, anchorPos.z + anchorFwd.z * 2.4f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+            spineTrail.Clear();
+            V3 back = ForwardFromYaw(rootYaw + 180f);
+            for (int i = 0; i < 60; i++)
+                spineTrail.Add(new V3(rootPos.x + back.x * (i * 0.14f), groundY, rootPos.z + back.z * (i * 0.14f)));
+        }
+
+        V3 before = rootPos;
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 1.4f, slither: true);
+        float moved = (float)Math.Sqrt((rootPos.x - before.x) * (rootPos.x - before.x) + (rootPos.z - before.z) * (rootPos.z - before.z));
+        if (moved > 0.003f)
+            PushSpineSample(rootPos);
+
+        int k = active.Count;
+        int headCount = k >= 10 ? 3 : (k >= 8 ? 2 : 1);
+        bool hasNeck = k > headCount;
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        V3 prevPos = rootPos;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float slotSurf = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+            if (rank < headCount)
+            {
+                // Towering Cobra Hood (or fanned 2/3-head Hydra at 8+/10+ bots) with periodic lunge
+                float fanOff = headCount == 1 ? 0f : (rank - (headCount - 1) * 0.5f) * 0.72f;
+                float sway = (float)Math.Sin(now * 2.8 + rank * 1.4);
+                float lungeRaw = Math.Max(0f, (float)Math.Sin(now * 1.6 + rank * 0.9));
+                float lunge = lungeRaw * lungeRaw * lungeRaw * 0.36f;
+                V3 localOff = new(fanOff + sway * 0.12f, 0.92f, 0.25f + lunge);
+                V3 wOff = RigMath.Rotate(facing, localOff);
+                float headYaw = rootYaw + (headCount == 1 ? 0f : (rank - (headCount - 1) * 0.5f) * 24f) + sway * 14f;
+
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + wOff.x, slotSurf + localOff.y, rootPos.z + wOff.z),
+                    BodyRot = RigMath.FromUnityEulerDeg(12f + lunge * 45f, headYaw, sway * 8f),
+                    HeadRot = RigMath.FromUnityEulerDeg(-14f + lunge * 35f, sway * 20f, 0f),
+                    LHandPos = new V3(-0.98f, 0.18f, 0.15f + lunge * 0.5f),
+                    LHandRot = RigMath.FromUnityEulerDeg(-20f, -25f, 15f),
+                    RHandPos = new V3(0.98f, 0.18f, 0.15f + lunge * 0.5f),
+                    RHandRot = RigMath.FromUnityEulerDeg(-20f, 25f, -15f),
+                    Yaw = headYaw
+                };
+            }
+            else if (hasNeck && rank == headCount)
+            {
+                // Arched neck bridging grounded coils to the raised cobra hood
+                V3 wOff = RigMath.Rotate(facing, new V3(0f, 0.52f, 0.05f));
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + wOff.x, slotSurf + wOff.y, rootPos.z + wOff.z),
+                    BodyRot = RigMath.FromUnityEulerDeg(34f, rootYaw, 0f),
+                    HeadRot = RigMath.FromUnityEulerDeg(-18f, 0f, 0f),
+                    LHandPos = new V3(-0.62f, -0.05f, 0.18f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.62f, -0.05f, 0.18f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw
+                };
+            }
+            else
+            {
+                // Grounded slithering coils along spineTrail (+ rapid tail rattle at tip)
+                int coilIdx = rank - headCount - (hasNeck ? 1 : 0) + 1;
+                var (sp, sDir) = SampleSpineAtDistance(coilIdx * 0.68f, ForwardFromYaw(rootYaw));
+                float dx = prevPos.x - sp.x;
+                float dz = prevPos.z - sp.z;
+                float segYaw = (dx * dx + dz * dz > 0.0004f) ? YawDegFrom(new V3(dx, 0f, dz)) : YawDegFrom(sDir);
+                prevPos = sp;
+
+                bool isTailTip = rank == k - 1;
+                float rattle = isTailTip ? (float)Math.Sin(now * 28.0) * 0.24f : (float)Math.Sin(phase * 3.0f - coilIdx * 0.8f) * 0.08f * moveBlend;
+                float armX = isTailTip ? 0.48f : 0.34f;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(sp.x, slotSurf + 0.20f, sp.z),
+                    BodyRot = FaceDownYawRot(segYaw, pitchBiasDeg: 0f, rollDeg: rattle * 30f),
+                    HeadRot = RigMath.FromUnityEulerDeg(-15f, rattle * 45f, 0f),
+                    LHandPos = new V3(-armX, -0.14f, -0.22f + rattle),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(armX, -0.14f, -0.22f - rattle),
+                    RHandRot = RigMath.Identity,
+                    Yaw = segYaw
+                };
+            }
+        }
+    }
+
+    // Mode 51: Monster Truck / Race Car (4 grounded spinning wheels + cab + hood + spoiler)
+
+    private void UpdateMonsterTruck(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.4f, groundY, anchorPos.z + anchorFwd.z * 2.4f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+            wheelAngle = 0f;
+        }
+
+        V3 before = rootPos;
+        float prevYaw = rootYaw;
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 1.15f, dt, stopDist: 1.6f, slither: false);
+        float traveled = (float)Math.Sqrt((rootPos.x - before.x) * (rootPos.x - before.x) + (rootPos.z - before.z) * (rootPos.z - before.z));
+        if (traveled > 0.002f)
+            wheelAngle += traveled / 0.42f;
+        float steerDeg = Math.Clamp((rootYaw - prevYaw) * 8f, -28f, 28f);
+        float wheelPitchDeg = wheelAngle * (float)(180.0 / Math.PI);
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        int k = active.Count;
+
+        V3[] wheelCoords =
+        {
+            new(-0.88f, 0f, 0.72f),  // FL
+            new(0.88f, 0f, 0.72f),   // FR
+            new(-0.88f, 0f, -0.72f), // RL
+            new(0.88f, 0f, -0.72f)   // RR
+        };
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float slotSurf = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+            if (rank < 4)
+            {
+                V3 lc = wheelCoords[rank];
+                V3 wOff = RigMath.Rotate(facing, lc);
+                float frontSteer = rank < 2 ? steerDeg : 0f;
+                Q4 wRot = RigMath.Normalize(RigMath.Mul(facing, RigMath.FromUnityEulerDeg(wheelPitchDeg, frontSteer, 0f)));
+                bool wheelRideR = k < 5 && rank == 0;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + wOff.x, slotSurf + 0.36f, rootPos.z + wOff.z),
+                    BodyRot = wRot,
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.86f, 0f, 0f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.86f, 0f, 0f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw + frontSteer,
+                    HandPosition = wheelRideR ? HandClosedBoth : 0,
+                    RideLeftGrabbable = wheelRideR,
+                    RideRightGrabbable = wheelRideR
+                };
+            }
+            else if (rank == 4)
+            {
+                // Raised driver / cab gripping wheel (+ closed rideable passenger seat handle on both hands)
+                V3 wOff = RigMath.Rotate(facing, new V3(0f, 0.86f, 0f));
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + wOff.x, rootSurfOr(slotSurf, 0.86f), rootPos.z + wOff.z),
+                    BodyRot = facing,
+                    HeadRot = RigMath.FromUnityEulerDeg(-4f, steerDeg * 1.2f, 0f),
+                    LHandPos = new V3(-0.34f, -0.05f, 0.44f),
+                    LHandRot = RigMath.FromUnityEulerDeg(-25f, 0f, steerDeg),
+                    RHandPos = new V3(0.26f, 0.10f, 0.16f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw,
+                    HandPosition = HandClosedBoth,
+                    RideLeftGrabbable = true,
+                    RideRightGrabbable = true
+                };
+            }
+            else if (rank == 5)
+            {
+                // Front hood / bullbar
+                V3 wOff = RigMath.Rotate(facing, new V3(0f, 0.54f, 0.78f));
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + wOff.x, slotSurf + 0.54f, rootPos.z + wOff.z),
+                    BodyRot = FaceDownYawRot(rootYaw, pitchBiasDeg: 0f, rollDeg: 0f),
+                    HeadRot = RigMath.FromUnityEulerDeg(-35f, 0f, 0f),
+                    LHandPos = new V3(-0.88f, -0.06f, 0.16f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.88f, -0.06f, 0.16f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw
+                };
+            }
+            else if (rank == 6)
+            {
+                // Rear spoiler / aero wing
+                V3 wOff = RigMath.Rotate(facing, new V3(0f, 1.08f, -0.86f));
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + wOff.x, slotSurf + 1.08f, rootPos.z + wOff.z),
+                    BodyRot = RigMath.Normalize(RigMath.Mul(facing, RigMath.FromUnityEulerDeg(-14f, 0f, 0f))),
+                    HeadRot = RigMath.FromUnityEulerDeg(-20f, 0f, 0f),
+                    LHandPos = new V3(-1.02f, 0.08f, -0.10f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(1.02f, 0.08f, -0.10f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw
+                };
+            }
+            else
+            {
+                // Extra bots: chassis & twin vibrating exhaust stacks
+                int ex = rank - 7;
+                float side = (ex % 2 == 0) ? -0.45f : 0.45f;
+                int row = ex / 2;
+                float vib = (float)Math.Sin(phase * 18.0f + ex) * 0.04f;
+                V3 wOff = RigMath.Rotate(facing, new V3(side, 0.62f + row * 0.25f, -0.42f - row * 0.36f));
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + wOff.x, slotSurf + 0.62f + row * 0.25f, rootPos.z + wOff.z),
+                    BodyRot = RigMath.Normalize(RigMath.Mul(facing, RigMath.FromUnityEulerDeg(18f, 0f, 0f))),
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.32f, 0.20f + vib, -0.18f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.32f, 0.20f - vib, -0.18f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw
+                };
+            }
+        }
+
+        static float rootSurfOr(float surf, float off) => surf + off;
+    }
+
+    // Mode 52: Ferris Wheel / Carousel (upright carnival riders on rotating vertical wheel)
+
+    private void UpdateFerrisWheel(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, float dt)
+    {
+        int k = active.Count;
+        float wheelR = Math.Clamp(1.35f + k * 0.14f, 1.55f, 2.85f);
+        float centerY = groundY + wheelR;
+
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.8f, centerY, anchorPos.z + anchorFwd.z * 2.8f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+            wheelAngle = 0f;
+        }
+
+        SteerGroundRoot(anchorPos, centerY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 0.75f, dt, stopDist: 2.6f, slither: false);
+        wheelAngle += 0.95f * dt; // Carnival wheel smoothly rotates even when parked!
+
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        for (int rank = 0; rank < k; rank++)
+        {
+            float rimAng = wheelAngle + (float)(Math.PI * 2.0 * rank / Math.Max(1, k));
+            V3 localRim = new(0f, (float)Math.Sin(rimAng) * wheelR, (float)Math.Cos(rimAng) * wheelR);
+            V3 wOff = RigMath.Rotate(facing, localRim);
+            float minSlotY = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY) + StandingRigHeight;
+            float gondolaRoll = (float)Math.Sin(rimAng) * 8f;
+            float wave = (float)Math.Sin(wheelAngle * 3.0f + rank * 1.1f) * 0.22f;
+
+            // Keep riders UPRIGHT in their gondolas (+ closed rideable seat grab handle on each gondola!)
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, Math.Max(rootPos.y + wOff.y, minSlotY), rootPos.z + wOff.z),
+                BodyRot = RigMath.FromUnityEulerDeg(0f, rootYaw, gondolaRoll),
+                HeadRot = RigMath.FromUnityEulerDeg(-6f, (float)Math.Sin(wheelAngle * 1.8f + rank) * 26f, 0f),
+                LHandPos = new V3(-0.74f, 0.14f + wave, 0.18f),
+                LHandRot = RigMath.FromUnityEulerDeg(-25f, 0f, 18f),
+                RHandPos = new V3(0.34f, 0.12f, 0.24f),
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                HandPosition = HandClosedRight,
+                RideRightGrabbable = true
+            };
+        }
+    }
+
+    // Shared Air Steering Helper for Rideable Flying Vehicles (Modes 56, 57, 58, 64)
+
+    private void SteerAirVehicle(
+        V3 anchorPos, float airY, float minFloorY, bool joyOnly, V3 joyUnit, float joyMag,
+        float stickMx, float stickMud, float turnX, bool hasJoy, float walkSpd, float orbitSpd, float orbitR, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            orbitAngle = 0f;
+            rootPos = new V3(anchorPos.x, airY, anchorPos.z);
+            rootYaw = 0f;
+        }
+
+        if (joyOnly)
+        {
+            if (hasJoy)
+            {
+                float spd = walkSpd * 1.45f;
+                rootPos = new V3(
+                    Math.Clamp(rootPos.x + joyUnit.x * joyMag * spd * dt, -900f, 900f),
+                    Math.Clamp(Math.Max(minFloorY, rootPos.y + stickMud * spd * dt), -900f, 900f),
+                    Math.Clamp(rootPos.z + joyUnit.z * joyMag * spd * dt, -900f, 900f));
+                if (joyMag > 0.05f)
+                    rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(joyUnit), 1f - (float)Math.Exp(-7.0 * dt));
+                else if (Math.Abs(turnX) > 0.01f)
+                    rootYaw = (rootYaw + turnX * 130f * dt) % 360f;
+            }
+            rootPitch = LerpFloat(rootPitch, stickMud * 14f, 1f - (float)Math.Exp(-8.0 * dt));
+            rootRoll = LerpFloat(rootRoll, -stickMx * 18f, 1f - (float)Math.Exp(-8.0 * dt));
+        }
+        else
+        {
+            float r = Math.Max(2.2f, orbitR);
+            orbitAngle += dt * Math.Max(0.45f, orbitSpd / Math.Max(1.8f, r));
+            V3 target = new(
+                anchorPos.x + (float)Math.Cos(orbitAngle) * r,
+                airY + (float)Math.Sin(now * 2.2) * 0.25f,
+                anchorPos.z + (float)Math.Sin(orbitAngle) * r);
+            float tx = -(float)Math.Sin(orbitAngle);
+            float tz = (float)Math.Cos(orbitAngle);
+            rootPos = RigMath.Lerp(rootPos, target, 1f - (float)Math.Exp(-9.0 * dt));
+            rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(new V3(tx, 0f, tz)), 1f - (float)Math.Exp(-7.0 * dt));
+            rootPitch = LerpFloat(rootPitch, 0f, 1f - (float)Math.Exp(-7.0 * dt));
+            rootRoll = LerpFloat(rootRoll, -12f, 1f - (float)Math.Exp(-7.0 * dt));
+        }
+        phase += dt * 2.4f;
+    }
+
+    // Mode 56: Rideable Rocket Ship (vertical stacked fuselage + thruster skirt)
+
+    private void UpdateRocketShip(
+        List<Bot> active, V3 anchorPos, float airY, float minFloorY,
+        bool joyOnly, V3 joyUnit, float joyMag, float stickMx, float stickMud, float turnX, bool hasJoy,
+        float walkSpd, float orbitSpd, float orbitR, double now, float dt)
+    {
+        SteerAirVehicle(anchorPos, airY, minFloorY, joyOnly, joyUnit, joyMag, stickMx, stickMud, turnX, hasJoy, walkSpd, orbitSpd, orbitR, now, dt);
+        float fwdTilt = Math.Clamp((hasJoy ? joyMag * 18f : 14f) + Math.Abs(rootPitch) * 0.4f, 0f, 34f);
+        Q4 facing = RigMath.Normalize(RigMath.Mul(RigMath.FromYawDeg(rootYaw), RigMath.FromUnityEulerDeg(fwdTilt + rootPitch * 1.25f, 0f, rootRoll * 1.35f)));
+        int k = active.Count;
+        for (int rank = 0; rank < k; rank++)
+        {
+            bool isNose = rank == 0;
+            bool isFin = k >= 4 && rank >= Math.Max(2, k - 3);
+            V3 localOff;
+            Q4 lRot = RigMath.Identity;
+            V3 lPos = DefaultL;
+            V3 rPos = DefaultR;
+            Q4 hRot = RigMath.Identity;
+            int handPos = 0;
+            bool rideR = false;
+
+            if (isNose)
+            {
+                localOff = new V3(0f, 1.05f, 0f);
+                lPos = new V3(-0.18f, 0.36f, 0.24f);
+                rPos = new V3(0.22f, 0.14f, 0.26f);
+                hRot = RigMath.FromUnityEulerDeg(-18f, 0f, 0f);
+                handPos = HandClosedBoth;
+                rideR = true;
+            }
+            else if (isFin)
+            {
+                int finIdx = rank - Math.Max(2, k - 3);
+                int finTotal = Math.Max(1, k - Math.Max(2, k - 3));
+                double ang = Math.PI * 2.0 * finIdx / finTotal;
+                float rFin = 0.68f;
+                float flicker = (float)Math.Sin(now * 26.0 + finIdx) * 0.14f;
+                localOff = new V3((float)Math.Sin(ang) * rFin, -0.78f + flicker * 0.25f, (float)Math.Cos(ang) * rFin);
+                lRot = RigMath.FromUnityEulerDeg(180f, (float)(ang * 180.0 / Math.PI), 0f);
+                lPos = new V3(-0.42f, -0.35f + flicker, 0.12f);
+                rPos = new V3(0.42f, -0.35f - flicker, 0.12f);
+                hRot = RigMath.FromUnityEulerDeg(24f, 0f, 0f);
+            }
+            else
+            {
+                float stackY = 0.42f - (rank - 1) * 0.56f;
+                localOff = new V3(0f, stackY, 0f);
+                lPos = new V3(-0.56f, -0.18f, 0.16f);
+                rPos = new V3(0.56f, -0.18f, 0.16f);
+            }
+
+            V3 wOff = RigMath.Rotate(facing, localOff);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, Math.Max(minFloorY, rootPos.y + wOff.y), rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, lRot)),
+                HeadRot = hRot,
+                LHandPos = lPos,
+                LHandRot = RigMath.Identity,
+                RHandPos = rPos,
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                HandPosition = handPos,
+                RideLeftGrabbable = rideR,
+                RideRightGrabbable = rideR
+            };
+        }
+    }
+
+    // Mode 57: Rideable Hot Air Balloon (gondola basket + inflated canopy ring)
+
+    private void UpdateHotAirBalloon(
+        List<Bot> active, V3 anchorPos, float airY, float minFloorY,
+        bool joyOnly, V3 joyUnit, float joyMag, float stickMx, float stickMud, float turnX, bool hasJoy,
+        float walkSpd, float orbitSpd, float orbitR, double now, float dt)
+    {
+        SteerAirVehicle(anchorPos, airY, minFloorY, joyOnly, joyUnit, joyMag, stickMx, stickMud, turnX, hasJoy, walkSpd * 0.72f, orbitSpd * 0.6f, orbitR, now, dt);
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        int k = active.Count;
+        int basketCount = k >= 9 ? 2 : 1;
+        int canopyCount = Math.Max(0, k - basketCount);
+        float canopyR = k <= 8 ? 0.72f : Math.Clamp(0.85f + canopyCount * 0.12f, 0.95f, 1.85f);
+        float bob = (float)Math.Sin(now * 2.0) * 0.12f;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            V3 localOff;
+            Q4 lRot = RigMath.Identity;
+            V3 lPos = DefaultL;
+            V3 rPos = DefaultR;
+            int handPos = 0;
+            bool rideR = false;
+
+            if (rank < basketCount)
+            {
+                float bx = basketCount == 2 ? (rank == 0 ? -0.34f : 0.34f) : 0f;
+                localOff = new V3(bx, -0.62f + bob, 0f);
+                lPos = new V3(-0.28f, 0.28f, 0.20f);
+                rPos = rank == 0 ? new V3(0.24f, 0.16f, 0.24f) : new V3(0.32f, 0.42f, 0.18f);
+                if (rank == 0) { handPos = HandClosedBoth; rideR = true; }
+            }
+            else
+            {
+                int ci = rank - basketCount;
+                double ang = now * 0.45 + Math.PI * 2.0 * ci / Math.Max(1, canopyCount);
+                float puff = 0.08f * (float)Math.Sin(now * 3.5 + ci);
+                float domeY = k <= 8 ? ((ci % 2 == 0) ? 1.10f : 1.48f) : 1.35f;
+                localOff = new V3((float)Math.Sin(ang) * (canopyR + puff), domeY + bob, (float)Math.Cos(ang) * (canopyR + puff));
+                lRot = RigMath.FromUnityEulerDeg(24f, (float)(ang * 180.0 / Math.PI), 0f);
+                lPos = new V3(-0.88f, 0.24f, 0.26f);
+                rPos = new V3(0.88f, 0.24f, 0.26f);
+            }
+
+            V3 wOff = RigMath.Rotate(facing, localOff);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, Math.Max(minFloorY, rootPos.y + wOff.y), rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, lRot)),
+                HeadRot = RigMath.Identity,
+                LHandPos = lPos,
+                LHandRot = RigMath.Identity,
+                RHandPos = rPos,
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                HandPosition = handPos,
+                RideLeftGrabbable = rideR,
+                RideRightGrabbable = rideR
+            };
+        }
+    }
+
+    // Mode 58: Rideable Submarine (hull + periscope tower + spinning stern prop)
+
+    private void UpdateSubmarine(
+        List<Bot> active, V3 anchorPos, float airY, float minFloorY,
+        bool joyOnly, V3 joyUnit, float joyMag, float stickMx, float stickMud, float turnX, bool hasJoy,
+        float walkSpd, float orbitSpd, float orbitR, double now, float dt)
+    {
+        SteerAirVehicle(anchorPos, airY, minFloorY, joyOnly, joyUnit, joyMag, stickMx, stickMud, turnX, hasJoy, walkSpd * 0.9f, orbitSpd * 0.85f, orbitR, now, dt);
+        Q4 facing = RigMath.Normalize(RigMath.Mul(RigMath.FromYawDeg(rootYaw), RigMath.FromUnityEulerDeg(rootPitch * 0.4f, 0f, rootRoll * 0.4f)));
+        int k = active.Count;
+        for (int rank = 0; rank < k; rank++)
+        {
+            V3 localOff;
+            Q4 lRot = RigMath.FromUnityEulerDeg(88f, 0f, 0f);
+            V3 lPos = new(-0.56f, -0.10f, 0.14f);
+            V3 rPos = new(0.56f, -0.10f, 0.14f);
+            int handPos = 0;
+            bool rideR = false;
+
+            if (rank == 0)
+            {
+                // Conning tower / periscope captain (+ rideable handle)
+                localOff = new V3(0f, 0.62f, 0.12f);
+                lRot = RigMath.Identity;
+                lPos = new V3(-0.30f, 0.46f, 0.20f);
+                rPos = new V3(0.24f, 0.14f, 0.26f);
+                handPos = HandClosedBoth;
+                rideR = true;
+            }
+            else if (k >= 3 && rank == k - 1)
+            {
+                // Spinning stern propeller
+                localOff = new V3(0f, 0.0f, -0.55f - (k - 2) * 0.56f);
+                lRot = RigMath.FromUnityEulerDeg(0f, 0f, (float)((now * 540.0) % 360.0));
+                lPos = new V3(-0.88f, 0f, 0f);
+                rPos = new V3(0.88f, 0f, 0f);
+            }
+            else
+            {
+                float zOff = 0.68f - (rank - 1) * 0.56f;
+                localOff = new V3(0f, 0f, zOff);
+                if (rank == 1)
+                {
+                    lPos = new V3(-0.92f, 0f, 0.16f);
+                    rPos = new V3(0.92f, 0f, 0.16f);
+                }
+            }
+
+            V3 wOff = RigMath.Rotate(facing, localOff);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, Math.Max(minFloorY, rootPos.y + wOff.y), rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, lRot)),
+                HeadRot = RigMath.Identity,
+                LHandPos = lPos,
+                LHandRot = RigMath.Identity,
+                RHandPos = rPos,
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                HandPosition = handPos,
+                RideLeftGrabbable = rideR,
+                RideRightGrabbable = rideR
+            };
+        }
+    }
+
+    // Mode 59: Rideable Speedboat / Jet Ski (grounded V-hull skimming terrain)
+
+    private void UpdateSpeedboat(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.4f, groundY, anchorPos.z + anchorFwd.z * 2.4f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 1.45f, dt, stopDist: 1.5f, slither: false);
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        int k = active.Count;
+        float bob = (float)Math.Sin(now * 5.2) * 0.04f;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float slotSurf = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+            V3 localOff;
+            Q4 lRot = FaceDownYawRot(0f, pitchBiasDeg: -6f, rollDeg: 0f);
+            V3 lPos = new(-0.54f, -0.10f, 0.25f);
+            V3 rPos = new(0.54f, -0.10f, 0.25f);
+            int handPos = 0;
+            bool rideR = false;
+
+            if (rank == 0)
+            {
+                // Bow / helm rider seat with closed rideable handle
+                localOff = new V3(0f, 0.34f + bob, 0.35f);
+                lRot = RigMath.FromUnityEulerDeg(10f, 0f, 0f);
+                lPos = new V3(-0.32f, -0.10f, 0.34f);
+                rPos = new V3(0.24f, 0.08f, 0.28f);
+                handPos = HandClosedBoth;
+                rideR = true;
+            }
+            else
+            {
+                int sideIdx = rank - 1;
+                float side = (sideIdx % 2 == 0) ? -1f : 1f;
+                int row = sideIdx / 2;
+                float wake = (float)Math.Sin(now * 9.0 + sideIdx) * 0.08f;
+                localOff = new V3(side * (0.42f + row * 0.14f), 0.22f + wake, -0.15f - row * 0.56f);
+                lPos = new V3(-0.78f, -0.06f, 0.12f);
+                rPos = new V3(0.78f, -0.06f, 0.12f);
+            }
+
+            V3 wOff = RigMath.Rotate(facing, localOff);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, Math.Max(rootPos.y + wOff.y, slotSurf + 0.20f), rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, lRot)),
+                HeadRot = RigMath.Identity,
+                LHandPos = lPos,
+                LHandRot = RigMath.Identity,
+                RHandPos = rPos,
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                HandPosition = handPos,
+                RideLeftGrabbable = rideR,
+                RideRightGrabbable = rideR
+            };
+        }
+    }
+
+    // Mode 60: Giant Gorilla Spider / Tarantula (8-leg arachnid + thorax saddle)
+
+    private void UpdateGiantTarantula(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.5f, groundY, anchorPos.z + anchorFwd.z * 2.5f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 1.15f, dt, stopDist: 1.5f, slither: false);
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        float amp = Math.Max(0.25f, moveBlend);
+        int k = active.Count;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float slotSurf = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+            V3 localOff;
+            Q4 lRot;
+            V3 lPos;
+            V3 rPos;
+            int handPos = 0;
+            bool rideR = false;
+            float outY;
+
+            if (rank == 0)
+            {
+                // Thorax body with skyward local -Z closed ride handle!
+                localOff = new V3(0f, 0.42f, 0.08f);
+                lRot = RigMath.FromUnityEulerDeg(88f, 0f, 0f);
+                float fang = (float)Math.Sin(now * 7.5) * 0.14f;
+                lPos = new V3(-0.66f + fang, -0.20f, 0.56f);
+                rPos = new V3(0.20f, 0.06f, -0.28f); // skyward local -Z handle
+                outY = slotSurf + 0.54f;
+                handPos = HandClosedRight;
+                rideR = true;
+            }
+            else if (k >= 6 && k % 2 == 0 && rank == 1)
+            {
+                // Big bulbous rear abdomen (only when leg pairs remain symmetrical!)
+                localOff = new V3(0f, 0.48f, -0.68f);
+                lRot = RigMath.FromUnityEulerDeg(82f, 0f, 0f);
+                lPos = new V3(-0.52f, -0.20f, 0.12f);
+                rPos = new V3(0.52f, -0.20f, 0.12f);
+                outY = slotSurf + 0.60f;
+            }
+            else
+            {
+                bool hasAbd = k >= 6 && k % 2 == 0;
+                int legIdx = rank - (hasAbd ? 2 : 1);
+                float side = (legIdx % 2 == 0) ? -1f : 1f;
+                int pair = legIdx / 2;
+                float gait = movePhase * 4.0f + (((legIdx + pair) % 2 == 0) ? 0f : (float)Math.PI);
+                float stepY = Math.Max(0f, (float)Math.Sin(gait)) * 0.28f * amp;
+                float stepZ = (float)Math.Cos(gait) * 0.30f * amp;
+                localOff = new V3(side * 0.90f, 0f, 0.48f - pair * 0.54f + stepZ);
+                lRot = RigMath.FromUnityEulerDeg(86f, side * (72f + pair * 10f), 0f);
+                lPos = new V3(-0.98f, -0.22f + stepY, 0.32f);
+                rPos = new V3(0.98f, -0.22f + stepY, 0.32f);
+                outY = slotSurf + 0.22f + stepY;
+            }
+
+            V3 wOff = RigMath.Rotate(facing, localOff);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, outY, rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, lRot)),
+                HeadRot = RigMath.FromUnityEulerDeg(-32f, 0f, 0f),
+                LHandPos = lPos,
+                LHandRot = RigMath.Identity,
+                RHandPos = rPos,
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                HandPosition = handPos,
+                RideRightGrabbable = rideR
+            };
+        }
+    }
+
+    // Mode 61: Giant T-Rex Dinosaur (stomping legs + tiny arms + snapping jaw)
+
+    private void UpdateGiantTRex(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.8f, groundY, anchorPos.z + anchorFwd.z * 2.8f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 1.8f, slither: false);
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        int k = active.Count;
+        float stomp = (float)Math.Sin(movePhase * 2.8f) * moveBlend;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float slotSurf = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+            V3 localOff;
+            Q4 lRot = RigMath.Identity;
+            Q4 hRot = RigMath.Identity;
+            V3 lPos = DefaultL;
+            V3 rPos = DefaultR;
+            int handPos = 0;
+            bool rideR = false;
+            float outY;
+
+            if (rank == 0)
+            {
+                // Torso + tiny T-Rex arms + saddle seat handle
+                localOff = new V3(0f, 0.92f + Math.Abs(stomp) * 0.08f, 0.12f);
+                lRot = RigMath.FromUnityEulerDeg(28f, 0f, 0f);
+                lPos = new V3(-0.30f, -0.10f, 0.36f);
+                rPos = new V3(0.24f, 0.14f, 0.28f);
+                outY = slotSurf + 1.05f + Math.Abs(stomp) * 0.08f;
+                handPos = HandClosedRight;
+                rideR = true;
+            }
+            else if (rank == 1)
+            {
+                // Snapping giant head leaning forward
+                float chomp = (float)Math.Sin(now * 5.6) * 0.14f;
+                localOff = new V3(0f, 1.56f, 0.72f);
+                lRot = RigMath.FromUnityEulerDeg(72f, 0f, 0f);
+                hRot = RigMath.FromUnityEulerDeg(-25f + chomp * 80f, 0f, 0f);
+                lPos = new V3(-0.34f, -0.22f + chomp, 0.62f);
+                rPos = new V3(0.34f, -0.22f - chomp, 0.62f);
+                outY = slotSurf + 1.68f;
+            }
+            else if (rank == 2 || rank == 3)
+            {
+                // Heavy stomping straight-down pillar hind legs touching floor
+                float side = rank == 2 ? -0.44f : 0.44f;
+                float lift = Math.Max(0f, rank == 2 ? stomp : -stomp) * 0.34f;
+                localOff = new V3(side, 0f, (rank == 2 ? stomp : -stomp) * 0.28f);
+                hRot = HiddenBackwardsHeadRot;
+                lPos = new V3(-0.20f, -0.68f, 0.04f);
+                rPos = new V3(0.20f, -0.68f, 0.04f);
+                outY = slotSurf + StandingRigHeight + lift;
+            }
+            else
+            {
+                // Articulated wagging counterweight tail
+                int ti = rank - 3;
+                float wag = (float)Math.Sin(now * 3.8 - ti * 0.65) * 0.22f * ti;
+                localOff = new V3(wag, 0.72f - ti * 0.08f, -0.42f - ti * 0.52f);
+                lRot = RigMath.FromUnityEulerDeg(92f, wag * 45f, 0f);
+                lPos = new V3(-0.24f, -0.18f, 0.10f);
+                rPos = new V3(0.24f, -0.18f, 0.10f);
+                outY = Math.Max(slotSurf + 0.22f, slotSurf + 0.85f - ti * 0.08f);
+            }
+
+            V3 wOff = RigMath.Rotate(facing, localOff);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, outY, rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, lRot)),
+                HeadRot = hRot,
+                LHandPos = lPos,
+                LHandRot = RigMath.Identity,
+                RHandPos = rPos,
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                HandPosition = handPos,
+                RideRightGrabbable = rideR
+            };
+        }
+    }
+
+    // Mode 62: Double-Decker Party Bus (lower deck + waving upper deck seats)
+
+    private void UpdatePartyBus(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.8f, groundY, anchorPos.z + anchorFwd.z * 2.8f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 0.95f, dt, stopDist: 2.2f, slither: false);
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        int k = active.Count;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float slotSurf = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+            bool isUpper = rank >= Math.Max(2, (k + 1) / 2);
+            int deckIdx = isUpper ? (rank - Math.Max(2, (k + 1) / 2)) : rank;
+            float side = (deckIdx % 2 == 0) ? -0.58f : 0.58f;
+            int row = deckIdx / 2;
+            float zOff = 0.72f - row * 0.72f;
+            float bounce = (float)Math.Abs(Math.Sin(now * 5.4 + rank * 0.6)) * (isUpper ? 0.14f : 0.05f);
+            float outY = slotSurf + (isUpper ? 1.48f : StandingRigHeight) + bounce;
+            bool isSeat = rank == 0 || (isUpper && deckIdx == 0);
+            float wave = (float)Math.Sin(now * 6.0 + rank) * 0.24f;
+
+            V3 wOff = RigMath.Rotate(facing, new V3(side, 0f, zOff));
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, outY, rootPos.z + wOff.z),
+                BodyRot = facing,
+                HeadRot = RigMath.FromUnityEulerDeg(isUpper ? -12f : 0f, (float)Math.Sin(now * 3.0 + rank) * 22f, 0f),
+                LHandPos = isUpper ? new V3(-0.66f, 0.36f + wave, 0.16f) : new V3(-0.56f, -0.06f, 0.28f),
+                LHandRot = RigMath.Identity,
+                RHandPos = isSeat ? new V3(0.24f, 0.12f, 0.26f) : (isUpper ? new V3(0.66f, 0.36f - wave, 0.16f) : new V3(0.56f, -0.06f, 0.28f)),
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                HandPosition = isSeat ? HandClosedBoth : 0,
+                RideLeftGrabbable = isSeat,
+                RideRightGrabbable = isSeat
+            };
+        }
+    }
+
+    // Mode 63: Giant Spinning Windmill / Tornado (grounded mast + spinning rotor)
+
+    private void UpdateGiantWindmill(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.8f, groundY, anchorPos.z + anchorFwd.z * 2.8f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 0.6f, dt, stopDist: 2.6f, slither: false);
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        int k = active.Count;
+        int mastCount = k >= 6 ? 2 : 1;
+        int bladeCount = Math.Max(0, k - mastCount);
+        float spin = (float)(now * 3.1);
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float slotSurf = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+            if (rank < mastCount)
+            {
+                float outY = slotSurf + StandingRigHeight + rank * 1.15f;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x, outY, rootPos.z),
+                    BodyRot = facing,
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.38f, 0.25f, 0.25f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.38f, 0.25f, 0.25f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw
+                };
+            }
+            else
+            {
+                int bi = rank - mastCount;
+                float arm = bi % 4;
+                int layer = bi / 4;
+                float ang = spin + arm * (float)(Math.PI * 0.5);
+                float rad = 1.05f + layer * 0.85f;
+                float hubY = slotSurf + (mastCount >= 2 ? 2.15f : 1.75f);
+                V3 localBlade = new((float)Math.Cos(ang) * rad, (float)Math.Sin(ang) * rad, 0.45f);
+                V3 wOff = RigMath.Rotate(facing, localBlade);
+                float outY = Math.Max(slotSurf + 0.22f, hubY + wOff.y);
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + wOff.x, outY, rootPos.z + wOff.z),
+                    BodyRot = RigMath.Normalize(RigMath.Mul(facing, RigMath.FromUnityEulerDeg(0f, 0f, (float)(ang * 180.0 / Math.PI) - 90f))),
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.88f, 0f, 0.08f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.88f, 0f, 0.08f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw
+                };
+            }
+        }
+    }
+
+    // Mode 64: Rideable Magic Carpet (undulating flying carpet + local -Z handle)
+
+    private void UpdateMagicCarpet(
+        List<Bot> active, V3 anchorPos, float airY, float minFloorY,
+        bool joyOnly, V3 joyUnit, float joyMag, float stickMx, float stickMud, float turnX, bool hasJoy,
+        float walkSpd, float orbitSpd, float orbitR, double now, float dt)
+    {
+        SteerAirVehicle(anchorPos, airY, minFloorY, joyOnly, joyUnit, joyMag, stickMx, stickMud, turnX, hasJoy, walkSpd * 1.25f, orbitSpd, orbitR, now, dt);
+        Q4 facing = RigMath.Normalize(RigMath.Mul(RigMath.FromYawDeg(rootYaw), RigMath.FromUnityEulerDeg(rootPitch * 0.45f, 0f, rootRoll * 0.55f)));
+        int k = active.Count;
+        int cols = k >= 4 ? 2 : 1;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            int col = cols == 2 ? (rank % 2) : 0;
+            int row = cols == 2 ? (rank / 2) : rank;
+            float xOff = cols == 2 ? (col == 0 ? -0.44f : 0.44f) : 0f;
+            float zOff = 0.45f - row * 0.62f;
+            float wave = (float)Math.Sin(now * 5.2 - row * 0.9) * 0.12f;
+            V3 wOff = RigMath.Rotate(facing, new V3(xOff, wave, zOff));
+            bool isSeat = rank == 0;
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, Math.Max(minFloorY, rootPos.y + wOff.y), rootPos.z + wOff.z),
+                BodyRot = FaceDownYawRot(rootYaw, pitchBiasDeg: rootPitch * 0.45f + (float)Math.Cos(now * 5.2 - row * 0.9) * 10f, rollDeg: rootRoll * 0.55f),
+                HeadRot = RigMath.FromUnityEulerDeg(-35f, 0f, 0f),
+                LHandPos = new V3(-0.78f, -0.05f, 0.18f),
+                LHandRot = RigMath.Identity,
+                RHandPos = isSeat ? new V3(0.22f, 0.06f, -0.28f) : new V3(0.78f, -0.05f, 0.18f),
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                HandPosition = isSeat ? HandClosedBoth : 0,
+                RideLeftGrabbable = isSeat,
+                RideRightGrabbable = isSeat
+            };
+        }
+    }
+
+    // Mode 65: Giant Boxing Robot / Godzilla (chest cockpit handle + jabbing fists)
+
+    private void UpdateBoxingGodzilla(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float groundY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.8f, groundY, anchorPos.z + anchorFwd.z * 2.8f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, groundY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, dt, stopDist: 1.8f, slither: false);
+        Q4 facing = RigMath.FromYawDeg(rootYaw);
+        int k = active.Count;
+        float jabL = Math.Max(0f, (float)Math.Sin(now * 5.8)) * 0.72f;
+        float jabR = Math.Max(0f, (float)Math.Sin(now * 5.8 + Math.PI)) * 0.72f;
+        float stomp = (float)Math.Sin(movePhase * 2.6f) * moveBlend;
+
+        for (int rank = 0; rank < k; rank++)
+        {
+            float slotSurf = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+            V3 localOff;
+            Q4 lRot = RigMath.Identity;
+            V3 lPos = DefaultL;
+            V3 rPos = DefaultR;
+            int handPos = 0;
+            bool rideR = false;
+            float outY;
+
+            if (rank == 0)
+            {
+                // Chest cockpit with closed rideable handle
+                localOff = new V3(0f, 0.85f, 0.08f);
+                lPos = new V3(-0.36f, 0.06f, 0.30f);
+                rPos = new V3(0.22f, 0.14f, 0.28f);
+                outY = slotSurf + 1.05f;
+                handPos = HandClosedRight;
+                rideR = true;
+            }
+            else if (rank == 1)
+            {
+                // Left boxing arm punching forward
+                localOff = new V3(-0.78f, 0.92f, 0.25f + jabL);
+                lRot = RigMath.FromUnityEulerDeg(78f, 0f, 0f);
+                lPos = new V3(-0.30f, 0f, 0.56f + jabL * 0.4f);
+                rPos = new V3(0.30f, 0f, 0.56f + jabL * 0.4f);
+                outY = slotSurf + 1.12f;
+            }
+            else if (rank == 2)
+            {
+                // Right boxing arm punching forward
+                localOff = new V3(0.78f, 0.92f, 0.25f + jabR);
+                lRot = RigMath.FromUnityEulerDeg(78f, 0f, 0f);
+                lPos = new V3(-0.30f, 0f, 0.56f + jabR * 0.4f);
+                rPos = new V3(0.30f, 0f, 0.56f + jabR * 0.4f);
+                outY = slotSurf + 1.12f;
+            }
+            else if (rank == 3 || rank == 4)
+            {
+                // Heavy stomping straight-down legs planted on ground
+                float side = rank == 3 ? -0.46f : 0.46f;
+                float lift = Math.Max(0f, rank == 3 ? stomp : -stomp) * 0.28f;
+                localOff = new V3(side, 0f, (rank == 3 ? stomp : -stomp) * 0.24f);
+                lPos = new V3(-0.20f, -0.68f, 0.04f);
+                rPos = new V3(0.20f, -0.68f, 0.04f);
+                outY = slotSurf + StandingRigHeight + lift;
+            }
+            else if (rank == 5)
+            {
+                // Armored head crest scanning
+                localOff = new V3(0f, 1.48f, 0.12f);
+                lPos = new V3(-0.38f, 0.24f, 0.20f);
+                rPos = new V3(0.38f, 0.24f, 0.20f);
+                outY = slotSurf + 1.58f;
+            }
+            else
+            {
+                // Tail spines behind kaiju
+                int ti = rank - 5;
+                localOff = new V3((float)Math.Sin(now * 3.0 - ti * 0.7) * 0.20f * ti, 0.32f, -0.45f - ti * 0.52f);
+                lRot = RigMath.FromUnityEulerDeg(88f, 0f, 0f);
+                lPos = new V3(-0.42f, -0.10f, 0.12f);
+                rPos = new V3(0.42f, -0.10f, 0.12f);
+                outY = slotSurf + 0.38f;
+            }
+
+            V3 wOff = RigMath.Rotate(facing, localOff);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + wOff.x, outY, rootPos.z + wOff.z),
+                BodyRot = RigMath.Normalize(RigMath.Mul(facing, lRot)),
+                HeadRot = RigMath.FromUnityEulerDeg(-10f, (float)Math.Sin(now * 2.2) * 18f, 0f),
+                LHandPos = lPos,
+                LHandRot = RigMath.Identity,
+                RHandPos = rPos,
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                HandPosition = handPos,
+                RideRightGrabbable = rideR
+            };
+        }
+    }
+
+    // Shared Navigation, Spine Sampling & Quaternion Helpers
+
+    private float SteerGroundRoot(
+        V3 anchorPos, float groundY, bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy,
+        float speed, float dt, float stopDist, bool slither,
+        bool circleTargetWhenIdle = false, double now = 0.0, float turnX = 0f)
+    {
+        phase += dt * (joyOnly ? (hasJoy ? (0.85f + joyMag) : 0.75f) : 1.55f);
+        V3 before = rootPos;
+        float yawBefore = rootYaw;
+        float targetYaw = rootYaw;
+        float moveSpeed = 0f;
+
+        if (joyOnly)
+        {
+            if (hasJoy)
+            {
+                targetYaw = YawDegFrom(joyUnit);
+                moveSpeed = speed * joyMag;
+            }
+            else if (Math.Abs(turnX) > 0.12f)
+            {
+                rootYaw = (rootYaw + Math.Clamp(turnX, -1f, 1f) * 140f * dt) % 360f;
+                targetYaw = rootYaw;
+            }
+            // When joystick is centered in Joystick-Only mode, hold position & facing in place!
+        }
+        else if (circleTargetWhenIdle)
+        {
+            double ang = now * 0.85;
+            float rad = 2.4f;
+            V3 want = new(anchorPos.x + (float)Math.Cos(ang) * rad, groundY, anchorPos.z + (float)Math.Sin(ang) * rad);
+            V3 d = new(want.x - rootPos.x, 0f, want.z - rootPos.z);
+            float dist = (float)Math.Sqrt(d.x * d.x + d.z * d.z);
+            if (dist > 0.05f)
+            {
+                targetYaw = YawDegFrom(new V3(d.x / dist, 0f, d.z / dist));
+                moveSpeed = Math.Min(speed, dist / dt);
+            }
+        }
+        else
+        {
+            float dx = anchorPos.x - rootPos.x;
+            float dz = anchorPos.z - rootPos.z;
+            float dist = (float)Math.Sqrt(dx * dx + dz * dz);
+            if (dist > stopDist)
+            {
+                targetYaw = YawDegFrom(new V3(dx / dist, 0f, dz / dist));
+                moveSpeed = Math.Min(speed, (dist - stopDist * 0.7f) / dt);
+            }
+        }
+
+        if (slither && moveSpeed > 0.2f)
+            targetYaw += (float)Math.Sin(movePhase * 2.6f) * 24f;
+
+        float turnAlpha = 1f - (float)Math.Exp(-9.0 * dt);
+        rootYaw = LerpAngleDeg(rootYaw, targetYaw, turnAlpha);
+
+        V3 moveDir = (joyOnly && hasJoy) ? joyUnit : ForwardFromYaw(rootYaw);
+        float ny = LerpFloat(rootPos.y, groundY, 1f - (float)Math.Exp(-14.0 * dt));
+        rootPos = new V3(
+            Math.Clamp(rootPos.x + moveDir.x * moveSpeed * dt, -900f, 900f),
+            ny,
+            Math.Clamp(rootPos.z + moveDir.z * moveSpeed * dt, -900f, 900f));
+
+        float yawDelta = Math.Abs(((rootYaw - yawBefore + 540f) % 360f) - 180f);
+        float yawSpeedDeg = dt > 1e-4f ? (yawDelta / dt) : 0f;
+        float movedDist = (float)Math.Sqrt((rootPos.x - before.x) * (rootPos.x - before.x) + (rootPos.z - before.z) * (rootPos.z - before.z));
+        float actualSpeed = dt > 1e-4f ? (movedDist / dt) : 0f;
+        if (actualSpeed > 0.08f)
+            movePhase += movedDist * 2.2f;
+        else if (yawSpeedDeg > 22f)
+            movePhase += yawDelta * 0.014f;
+        float targetBlend = actualSpeed > 0.08f
+            ? Math.Clamp(actualSpeed / 1.8f, 0.2f, 1f)
+            : (yawSpeedDeg > 22f ? Math.Clamp(yawSpeedDeg / 140f, 0.25f, 0.55f) : 0f);
+        double bRate = targetBlend > moveBlend ? 12.0 : 9.0;
+        moveBlend += (targetBlend - moveBlend) * (1f - (float)Math.Exp(-bRate * dt));
+        if (moveBlend < 0.005f && targetBlend == 0f) moveBlend = 0f;
+        return actualSpeed;
+    }
+
+    private void PushSpineSample(V3 head)
+    {
+        if (spineTrail.Count == 0)
+        {
+            spineTrail.Add(head);
+            return;
+        }
+        V3 prev = spineTrail[0];
+        float dx = head.x - prev.x, dy = head.y - prev.y, dz = head.z - prev.z;
+        if (dx * dx + dy * dy + dz * dz >= 0.0064f) // >= 0.08m
+        {
+            spineTrail.Insert(0, head);
+            if (spineTrail.Count > SpineCap)
+                spineTrail.RemoveRange(SpineCap, spineTrail.Count - SpineCap);
+        }
+        else
+        {
+            spineTrail[0] = head;
+        }
+    }
+
+    private (V3 Pos, V3 Dir) SampleSpineAtDistance(float targetDist, V3 fallbackDir)
+    {
+        if (spineTrail.Count == 0) return (rootPos, fallbackDir);
+        if (targetDist <= 0.001f || spineTrail.Count == 1)
+        {
+            V3 d = spineTrail.Count > 1
+                ? NormVec(new V3(spineTrail[0].x - spineTrail[1].x, spineTrail[0].y - spineTrail[1].y, spineTrail[0].z - spineTrail[1].z), fallbackDir)
+                : fallbackDir;
+            return (spineTrail[0], d);
+        }
+
+        float accum = 0f;
+        for (int i = 0; i < spineTrail.Count - 1; i++)
+        {
+            V3 a = spineTrail[i];
+            V3 b = spineTrail[i + 1];
+            V3 seg = new(b.x - a.x, b.y - a.y, b.z - a.z);
+            float segLen = (float)Math.Sqrt(seg.x * seg.x + seg.y * seg.y + seg.z * seg.z);
+            if (segLen < 1e-5f) continue;
+
+            if (accum + segLen >= targetDist)
+            {
+                float t = (targetDist - accum) / segLen;
+                V3 pos = new(a.x + seg.x * t, a.y + seg.y * t, a.z + seg.z * t);
+                V3 fwd = new(-seg.x / segLen, -seg.y / segLen, -seg.z / segLen);
+                return (pos, fwd);
+            }
+            accum += segLen;
+        }
+
+        V3 tailA = spineTrail[spineTrail.Count - 2];
+        V3 tailB = spineTrail[spineTrail.Count - 1];
+        V3 tailDir = NormVec(new V3(tailA.x - tailB.x, tailA.y - tailB.y, tailA.z - tailB.z), fallbackDir);
+        float extra = targetDist - accum;
+        return (new V3(tailB.x - tailDir.x * extra, tailB.y - tailDir.y * extra, tailB.z - tailDir.z * extra), tailDir);
+    }
+
+    private static float SampleSlotSurfaceY(BotState s, int slot, float fallbackSurfaceY)
+    {
+        if (s != null && s.slotSurfaceY != null && slot >= 0 && slot < s.slotSurfaceY.Length)
+        {
+            float sy = s.slotSurfaceY[slot];
+            if (float.IsFinite(sy) && sy > -90000f && sy < 90000f)
+                return sy;
+        }
+        if (s != null && s.slotFloorY != null && slot >= 0 && slot < s.slotFloorY.Length)
+        {
+            float fy = s.slotFloorY[slot];
+            if (float.IsFinite(fy) && fy > -90000f && fy < 90000f)
+                return fy - StandingRigHeight;
+        }
+        return fallbackSurfaceY;
+    }
+
+    private static float ResolveSurfaceY(BotState s, List<Bot> active, V3 fallbackAnchor)
+    {
+        if (s != null && s.slotSurfaceY != null)
+        {
+            float sum = 0f;
+            int cnt = 0;
+            for (int i = 0; i < active.Count; i++)
+            {
+                int slot = active[i].Slot;
+                if (slot >= 0 && slot < s.slotSurfaceY.Length)
+                {
+                    float sy = s.slotSurfaceY[slot];
+                    if (float.IsFinite(sy) && sy > -90000f && sy < 90000f)
+                    {
+                        sum += sy;
+                        cnt++;
+                    }
+                }
+            }
+            if (cnt > 0) return sum / cnt;
+        }
+        if (s != null && s.slotFloorY != null)
+        {
+            float sum = 0f;
+            int cnt = 0;
+            for (int i = 0; i < active.Count; i++)
+            {
+                int slot = active[i].Slot;
+                if (slot >= 0 && slot < s.slotFloorY.Length)
+                {
+                    float fy = s.slotFloorY[slot];
+                    if (float.IsFinite(fy) && fy > -90000f && fy < 90000f)
+                    {
+                        sum += fy - StandingRigHeight;
+                        cnt++;
+                    }
+                }
+            }
+            if (cnt > 0) return sum / cnt;
+        }
+        float raw = s != null && !s.autoFloorY ? s.floorY : fallbackAnchor.y;
+        return raw - StandingRigHeight;
+    }
+
+    private static Q4 FaceDownYawRot(float yawDeg, float pitchBiasDeg = 0f, float rollDeg = 0f)
+        => RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(pitchBiasDeg, yawDeg, rollDeg), RigMath.FromUnityEulerDeg(88f, 0f, 0f)));
+
+    private static V3 NormFlat(V3 v)
+    {
+        float m = (float)Math.Sqrt(v.x * v.x + v.z * v.z);
+        return m > 1e-4f ? new V3(v.x / m, 0f, v.z / m) : new V3(0f, 0f, 1f);
+    }
+
+    private static V3 NormVec(V3 v, V3 fallback)
+    {
+        float m = (float)Math.Sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        return m > 1e-4f ? new V3(v.x / m, v.y / m, v.z / m) : fallback;
+    }
+
+    private static V3 ForwardFromYaw(float yawDeg)
+    {
+        double rad = yawDeg * Math.PI / 180.0;
+        return new V3((float)Math.Sin(rad), 0f, (float)Math.Cos(rad));
+    }
+
+    private static float YawDegFrom(V3 v) => (float)(Math.Atan2(v.x, v.z) * 180.0 / Math.PI);
+
+    private static float LerpFloat(float a, float b, float t) => a + (b - a) * t;
+
+    private static float DeltaAngleDeg(float current, float target)
+    {
+        float d = target - current;
+        while (d > 180f) d -= 360f;
+        while (d < -180f) d += 360f;
+        return d;
+    }
+
+    private static float LerpAngleDeg(float current, float target, float t)
+    {
+        return current + DeltaAngleDeg(current, target) * t;
+    }
+
+    // Mode 71: Rideable Mech Suit (First-Person Exoskeleton Cockpit) (#1)
+
+    private void UpdateRideableMechSuit(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float standFloorY, double now, float dt)
+    {
+        V3 fwd = NormFlat(anchorFwd);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        float yaw = YawDegFrom(fwd);
+        float bob = (float)Math.Sin(now * 2.6) * 0.04f;
+        bool hasHands = s != null && s.vrHandsValid;
+
+        for (int rank = 0; rank < active.Count; rank++)
+        {
+            var b = active[rank];
+            float yFloor = standFloorY;
+            if (s != null && s.slotFloorY != null && b.Slot >= 0 && b.Slot < s.slotFloorY.Length)
+            {
+                float fy = s.slotFloorY[b.Slot];
+                if (float.IsFinite(fy) && fy > -90000f && fy < 90000f) yFloor = fy;
+            }
+
+            V3 pos;
+            Q4 bodyRot = RigMath.FromUnityEulerDeg(0f, yaw, 0f);
+            Q4 headRot = RigMath.Identity;
+            V3 lHand = new(-0.34f, -0.10f, 0.42f);
+            V3 rHand = new(0.34f, -0.10f, 0.42f);
+            int handPos = HandClosedBoth;
+
+            if (rank == 0 || rank == 1)
+            {
+                // Left (0) & Right (1) giant exoskeleton arms flanking the player
+                float side = rank == 0 ? -1f : 1f;
+                float armSwing = (float)Math.Sin(now * 3.0 + rank * Math.PI) * 0.14f;
+                if (hasHands)
+                {
+                    V3 hv = rank == 0 ? s.vrLHandPos : s.vrRHandPos;
+                    pos = new(
+                        anchorPos.x + right.x * (side * 0.68f) + fwd.x * 0.22f + (hv.x - anchorPos.x) * 0.45f,
+                        anchorPos.y + 0.12f + (hv.y - anchorPos.y) * 0.45f + bob,
+                        anchorPos.z + right.z * (side * 0.68f) + fwd.z * 0.22f + (hv.z - anchorPos.z) * 0.45f);
+                }
+                else
+                {
+                    pos = new(
+                        anchorPos.x + right.x * (side * 0.68f) + fwd.x * (0.24f + armSwing),
+                        anchorPos.y + 0.14f + bob,
+                        anchorPos.z + right.z * (side * 0.68f) + fwd.z * (0.24f + armSwing));
+                }
+                lHand = new(-0.22f, -0.70f, 0.06f);
+                rHand = new(0.22f, -0.70f, 0.06f);
+                bodyRot = RigMath.FromUnityEulerDeg(4f, yaw, 0f);
+            }
+            else if (rank == 2 || rank == 3)
+            {
+                // Grounded exoskeleton legs stepping cleanly at floor height
+                float side = rank == 2 ? -1f : 1f;
+                float stride = (float)Math.Sin(now * 4.2 + rank * Math.PI) * 0.18f;
+                pos = new(
+                    anchorPos.x + right.x * (side * 0.44f) + fwd.x * (0.06f + stride),
+                    yFloor,
+                    anchorPos.z + right.z * (side * 0.44f) + fwd.z * (0.06f + stride));
+                lHand = new(-0.22f, -0.72f, 0.04f);
+                rHand = new(0.22f, -0.72f, 0.04f);
+            }
+            else
+            {
+                // Chest armor / shoulder cannons behind player
+                int extra = rank - 4;
+                float sideOff = ((extra % 2 == 0) ? -1f : 1f) * (0.36f + (extra / 2) * 0.26f);
+                float pulse = (float)Math.Sin(now * 5.0 + extra) * 0.08f;
+                pos = new(
+                    anchorPos.x - fwd.x * 0.42f + right.x * sideOff,
+                    anchorPos.y + 0.55f + (extra / 2) * 0.34f + bob,
+                    anchorPos.z - fwd.z * 0.42f + right.z * sideOff);
+                lHand = new(-0.18f, 0.16f, 0.62f + pulse);
+                rHand = new(0.18f, 0.16f, 0.62f - pulse);
+            }
+
+            slotPoses[b.Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = pos,
+                BodyRot = bodyRot,
+                HeadRot = headRot,
+                LHandPos = lHand,
+                LHandRot = RigMath.Identity,
+                RHandPos = rHand,
+                RHandRot = RigMath.Identity,
+                Yaw = yaw,
+                HandPosition = handPos
+            };
+        }
+    }
+
+    // Mode 72: Articulated Suspension Bridge / Sky Stairs (#2)
+
+    private void UpdateSkyBridgeStairs(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float flatFloorY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoyMove, float mud, float walkSpd, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x, flatFloorY, anchorPos.z);
+            rootYaw = YawDegFrom(anchorFwd);
+        }
+
+        if (joyOnly && hasJoyMove)
+            rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(joyUnit), Math.Clamp(dt * 4f, 0f, 1f));
+        else if (!joyOnly)
+        {
+            rootPos = new V3(anchorPos.x, flatFloorY, anchorPos.z);
+            rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(anchorFwd), Math.Clamp(dt * 6f, 0f, 1f));
+        }
+
+        if (joyOnly && hasJoyMove)
+        {
+            float spd = walkSpd * joyMag;
+            rootPos = new V3(rootPos.x + joyUnit.x * spd * dt, rootPos.y + mud * spd * 0.6f * dt, rootPos.z + joyUnit.z * spd * dt);
+        }
+
+        V3 fwd = ForwardFromYaw(rootYaw);
+        float slope = s != null ? Math.Clamp(s.bridgeSlope, 0f, 0.75f) : 0.28f;
+        bool isFlatBridge = slope <= 0.02f;
+        int n = active.Count;
+
+        for (int rank = 0; rank < n; rank++)
+        {
+            float dist = 1.05f + rank * 0.78f;
+            float rise = isFlatBridge
+                ? -0.05f * (float)Math.Sin(Math.PI * (n > 1 ? rank / (float)(n - 1) : 0f)) // subtle suspension sag, anchored at ends
+                : rank * slope;
+            float baseBridgeY = joyOnly ? rootPos.y : flatFloorY;
+            float y = Math.Max(flatFloorY, baseBridgeY + rise);
+            if (isFlatBridge && !joyOnly && (rank == 0 || rank == n - 1)) y = flatFloorY;
+
+            V3 pos = new(rootPos.x + fwd.x * dist, y, rootPos.z + fwd.z * dist);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = pos,
+                BodyRot = FaceDownYawRot(rootYaw, isFlatBridge ? 0f : -Math.Min(18f, slope * 28f), 0f),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.48f, -0.04f, 0.16f),
+                LHandRot = RigMath.Identity,
+                RHandPos = new V3(0.48f, -0.04f, 0.16f),
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 73: Rideable UFO Tractor Beam (#3)
+
+    private void UpdateUfoTractorBeam(
+        List<Bot> active, V3 anchorPos, float airY, float standFloorY,
+        bool joyOnly, V3 joyUnit, float joyMag, float stickMx, float mud, float turnX, bool hasJoy,
+        float walkSpd, float orbitSpd, float orbitR, double now, float dt)
+    {
+        float saucerY = airY + 1.85f;
+        SteerAirVehicle(anchorPos, saucerY, standFloorY + 1.5f, joyOnly, joyUnit, joyMag, stickMx, mud, turnX, hasJoy, walkSpd, orbitSpd, orbitR * 0.4f, now, dt);
+
+        float beamCycle = (float)(0.5 - 0.5 * Math.Cos(now * 1.15)); // 0=ground, 1=saucer belly
+        float liftY = LerpFloat(standFloorY, Math.Max(standFloorY + 0.5f, rootPos.y - 1.25f), beamCycle);
+        float ringR = Math.Max(1.5f, orbitR * 0.68f);
+        int ringCount = Math.Max(1, active.Count - 1);
+        orbitAngle += dt * (1.2f + orbitSpd * 0.32f);
+
+        for (int rank = 0; rank < active.Count; rank++)
+        {
+            if (rank == 0)
+            {
+                // Abduction lift bot directly under the saucer with rideable closed right hand
+                float pulse = (float)Math.Sin(now * 6.5) * 0.18f;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x, liftY, rootPos.z),
+                    BodyRot = RigMath.FromUnityEulerDeg(0f, (float)(now * 90.0), 0f),
+                    HeadRot = RigMath.FromUnityEulerDeg(-25f, 0f, 0f),
+                    LHandPos = new V3(-0.36f - pulse, 0.25f, 0.22f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.0f, 0.08f, 0.42f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = (float)(now * 90.0),
+                    HandPosition = HandClosedRight,
+                    RideRightGrabbable = true
+                };
+            }
+            else
+            {
+                float a = orbitAngle + (rank - 1) * (2f * (float)Math.PI / ringCount);
+                float ox = (float)Math.Cos(a) * ringR;
+                float oz = (float)Math.Sin(a) * ringR;
+                float faceOut = (float)(Math.Atan2(ox, oz) * 180.0 / Math.PI);
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + ox, rootPos.y + (float)Math.Sin(now * 2.5 + rank) * 0.06f, rootPos.z + oz),
+                    BodyRot = FaceDownYawRot(faceOut, 0f, 0f),
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.55f, 0f, 0.18f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.55f, 0f, 0.18f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = faceOut
+                };
+            }
+        }
+    }
+
+    // Mode 74: Catapult / Trebuchet Launcher (#4)
+
+    private void UpdateCatapultTrebuchet(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float standFloorY,
+        bool joyOnly, V3 joyUnit, float joyMag, float mud, bool hasJoyMove, float walkSpd, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.2f, standFloorY, anchorPos.z + anchorFwd.z * 2.2f);
+            rootYaw = YawDegFrom(anchorFwd);
+            lastCatapultSeq = s != null ? s.catapultSeq : 0;
+        }
+
+        if (joyOnly && hasJoyMove)
+            SteerGroundRoot(anchorPos, standFloorY, true, joyUnit, joyMag, true, walkSpd, dt, stopDist: 0f, slither: false);
+        else
+        {
+            rootPos = new V3(rootPos.x, standFloorY, rootPos.z);
+            rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(anchorFwd), Math.Clamp(dt * 3f, 0f, 1f));
+        }
+
+        if ((s != null && s.catapultSeq != lastCatapultSeq) || (mud > 0.45f && catapultLaunchTimer <= 0f))
+        {
+            if (s != null) lastCatapultSeq = s.catapultSeq;
+            catapultLaunchTimer = 1.35f;
+        }
+
+        float armAngleDeg = -55f; // cocked back rest angle
+        bool inReleaseApex = false;
+        if (catapultLaunchTimer > 0f)
+        {
+            catapultLaunchTimer = Math.Max(0f, catapultLaunchTimer - dt);
+            float t = 1f - (catapultLaunchTimer / 1.35f);
+            inReleaseApex = t >= 0.24f && t < 0.55f;
+            if (t < 0.28f)
+            {
+                float u = t / 0.28f;
+                float ease = 1f - (1f - u) * (1f - u) * (1f - u);
+                armAngleDeg = LerpFloat(-55f, 68f, ease);
+            }
+            else if (t < 0.48f)
+            {
+                armAngleDeg = 68f;
+            }
+            else
+            {
+                float u = (t - 0.48f) / 0.52f;
+                armAngleDeg = LerpFloat(68f, -55f, u * u);
+            }
+        }
+
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        int n = active.Count;
+        int armRank = n - 1;
+        double armRad = armAngleDeg * Math.PI / 180.0;
+        const float armLen = 1.65f;
+
+        for (int rank = 0; rank < n; rank++)
+        {
+            if (rank == armRank)
+            {
+                float yPivot = standFloorY + 0.55f;
+                float ax = fwd.x * (float)Math.Sin(armRad) * armLen;
+                float ay = (float)Math.Cos(armRad) * armLen;
+                float az = fwd.z * (float)Math.Sin(armRad) * armLen;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + ax, Math.Max(standFloorY, yPivot + ay * 0.65f), rootPos.z + az),
+                    BodyRot = RigMath.FromUnityEulerDeg(armAngleDeg, rootYaw, 0f),
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.22f, 0.24f, 0.35f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.0f, 0.32f, 0.45f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw,
+                    HandPosition = inReleaseApex ? 0 : HandClosedRight,
+                    RideRightGrabbable = !inReleaseApex
+                };
+            }
+            else
+            {
+                // Grounded A-frame base pillars flanking fulcrum
+                float side = (rank % 2 == 0) ? -1f : 1f;
+                float row = (rank / 2) * 0.68f;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + right.x * (side * 0.62f) - fwd.x * row, standFloorY, rootPos.z + right.z * (side * 0.62f) - fwd.z * row),
+                    BodyRot = RigMath.FromUnityEulerDeg(12f, rootYaw, 0f),
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.28f, -0.34f, 0.28f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.28f, -0.34f, 0.28f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw
+                };
+            }
+        }
+    }
+
+    // Mode 75: Giant Working Analog Clock (#5)
+
+    private void UpdateGiantAnalogClock(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float standFloorY,
+        float orbitSpd, float orbitR, float turnX, double now)
+    {
+        V3 fwd = NormFlat(anchorFwd);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        float faceYaw = YawDegFrom(new V3(-fwd.x, 0f, -fwd.z));
+        int n = active.Count;
+        float radius = Math.Clamp(1.35f + n * 0.14f, 1.4f, 2.65f);
+        V3 center = new(anchorPos.x + fwd.x * Math.Max(2.5f, orbitR), standFloorY + radius, anchorPos.z + fwd.z * Math.Max(2.5f, orbitR));
+
+        bool hasHands = n >= 3;
+        int dialCount = hasHands ? (n - 2) : n;
+        bool turbo = orbitSpd >= 9f || Math.Abs(turnX) > 0.25f;
+        DateTime dtNow = DateTime.Now;
+        float hourDeg = turbo ? (float)((now * 45.0) % 360.0) : ((dtNow.Hour % 12) + dtNow.Minute / 60f) * 30f;
+        float minDeg = turbo ? (float)((now * 320.0) % 360.0) : (dtNow.Minute + dtNow.Second / 60f) * 6f;
+
+        for (int rank = 0; rank < n; rank++)
+        {
+            if (hasHands && rank == n - 2)
+            {
+                double hr = hourDeg * Math.PI / 180.0;
+                float hx = (float)Math.Sin(hr) * (radius * 0.45f);
+                float hy = (float)Math.Cos(hr) * (radius * 0.45f);
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(center.x + right.x * hx, Math.Max(standFloorY, center.y + hy), center.z + right.z * hx),
+                    BodyRot = RigMath.FromUnityEulerDeg(0f, faceYaw, -hourDeg),
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.08f, 0.36f, 0.12f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.08f, 0.36f, 0.12f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = faceYaw
+                };
+            }
+            else if (hasHands && rank == n - 1)
+            {
+                double mr = minDeg * Math.PI / 180.0;
+                float mx = (float)Math.Sin(mr) * (radius * 0.68f);
+                float my = (float)Math.Cos(mr) * (radius * 0.68f);
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(center.x + right.x * mx, Math.Max(standFloorY, center.y + my), center.z + right.z * mx),
+                    BodyRot = RigMath.FromUnityEulerDeg(0f, faceYaw, -minDeg),
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.06f, 0.56f, 0.14f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.06f, 0.56f, 0.14f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = faceYaw
+                };
+            }
+            else
+            {
+                float a = rank * (2f * (float)Math.PI / Math.Max(1, dialCount));
+                float dx = (float)Math.Sin(a) * radius;
+                float dy = (float)Math.Cos(a) * radius;
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(center.x + right.x * dx, Math.Max(standFloorY, center.y + dy), center.z + right.z * dx),
+                    BodyRot = RigMath.FromUnityEulerDeg(0f, faceYaw, 0f),
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.34f, 0.1f, 0.15f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.34f, 0.1f, 0.15f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = faceYaw
+                };
+            }
+        }
+    }
+
+    // Mode 76: Custom Formation Choreographer (#6)
+
+    private void UpdateCustomFormation(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, float standFloorY)
+    {
+        V3 fwd = NormFlat(anchorFwd);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        float yaw = YawDegFrom(fwd);
+        V3[] offs = s?.customFormationOffsets;
+        bool hasCustom = offs != null && offs.Length > 0;
+        int n = active.Count;
+
+        for (int rank = 0; rank < n; rank++)
+        {
+            var b = active[rank];
+            V3 local;
+            if (hasCustom)
+            {
+                local = offs[rank % offs.Length];
+            }
+            else
+            {
+                // Clean default semi-circle in front of player until points are tapped with Choreographer gun
+                float frac = n > 1 ? (rank / (float)(n - 1)) - 0.5f : 0f;
+                float ang = frac * 1.9f;
+                local = new V3((float)Math.Sin(ang) * 2.2f, 0f, (float)Math.Cos(ang) * 2.2f + 0.6f);
+            }
+
+            float yFloor = standFloorY;
+            if (s != null && s.slotFloorY != null && b.Slot >= 0 && b.Slot < s.slotFloorY.Length)
+            {
+                float fy = s.slotFloorY[b.Slot];
+                if (float.IsFinite(fy) && fy > -90000f && fy < 90000f) yFloor = fy;
+            }
+
+            float wx = anchorPos.x + right.x * local.x + fwd.x * local.z;
+            float wz = anchorPos.z + right.z * local.x + fwd.z * local.z;
+            float wy = local.y < 0.35f ? yFloor : (anchorPos.y + local.y);
+
+            slotPoses[b.Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(wx, wy, wz),
+                BodyRot = RigMath.FromUnityEulerDeg(0f, yaw, 0f),
+                HeadRot = RigMath.Identity,
+                LHandPos = DefaultL,
+                LHandRot = RigMath.Identity,
+                RHandPos = DefaultR,
+                RHandRot = RigMath.Identity,
+                Yaw = yaw
+            };
+        }
+    }
+
+    private static void ComputeBipedalGaitParams(
+        int gait, double now,
+        out float speedMult, out float phaseMult, out float strideZ, out float liftY,
+        out float bobY, out float crouchDrop, out float jumpY, out float leanDeg, out bool isSitting)
+    {
+        isSitting = false;
+        jumpY = 0f;
+        switch (gait)
+        {
+            case 1: // Jog
+                speedMult = 1.30f; phaseMult = 3.8f; strideZ = 0.44f; liftY = 0.30f; bobY = 0.075f; crouchDrop = 0.03f; leanDeg = 12f;
+                break;
+            case 2: // Sprint
+                speedMult = 1.75f; phaseMult = 4.9f; strideZ = 0.50f; liftY = 0.35f; bobY = 0.095f; crouchDrop = 0.06f; leanDeg = 18f;
+                break;
+            case 3: // Stomp
+                speedMult = 0.78f; phaseMult = 2.4f; strideZ = 0.34f; liftY = 0.40f; bobY = 0.090f; crouchDrop = 0.02f; leanDeg = 4f;
+                break;
+            case 4: // Crouch
+                speedMult = 0.55f; phaseMult = 2.2f; strideZ = 0.26f; liftY = 0.16f; bobY = 0.030f; crouchDrop = 0.26f; leanDeg = 16f;
+                break;
+            case 5: // Sit
+                speedMult = 0.00f; phaseMult = 0.0f; strideZ = 0.00f; liftY = 0.00f; bobY = 0.000f; crouchDrop = 0.40f; leanDeg = -6f; isSitting = true;
+                break;
+            case 6: // Jump Hop
+                speedMult = 1.18f; phaseMult = 3.4f; strideZ = 0.38f; liftY = 0.26f; bobY = 0.060f; crouchDrop = 0.00f; leanDeg = 10f;
+                jumpY = Math.Abs((float)Math.Sin(now * 3.4)) * 0.55f;
+                break;
+            default: // Walk
+                speedMult = 0.95f; phaseMult = 2.9f; strideZ = 0.38f; liftY = 0.24f; bobY = 0.055f; crouchDrop = 0.00f; leanDeg = 6f;
+                break;
+        }
+    }
+
+    private static Q4 ComputeBipedalFootRot(Q4 legBodyRot, V3 fwd, V3 right, bool isLeftHandBone, float toePitchDeg, bool pointAlongShin = false)
+    {
+        const float d2r = (float)(Math.PI / 180.0);
+        Q4 normBody = RigMath.Normalize(legBodyRot);
+        V3 handFwd;
+        V3 handUp;
+        if (pointAlongShin)
+        {
+            V3 legDown = RigMath.Rotate(normBody, new V3(0f, 1f, 0f));
+            V3 legRight = RigMath.Rotate(normBody, new V3(1f, 0f, 0f));
+            handFwd = RigMath.Rotate(RigMath.FromAxisAngle(legRight, toePitchDeg * d2r), legDown);
+            handUp = isLeftHandBone ? legRight : new V3(-legRight.x, -legRight.y, -legRight.z);
+        }
+        else
+        {
+            handFwd = RigMath.Rotate(RigMath.FromAxisAngle(right, toePitchDeg * d2r), fwd);
+            handUp = isLeftHandBone ? right : new V3(-right.x, -right.y, -right.z);
+        }
+        Q4 ctrlWorld = RigMath.LookRotation(handFwd, handUp);
+        Q4 rigWorld = RigMath.Mul(ctrlWorld, isLeftHandBone ? BotWalkSimulator.LeftHandTrackingOffset : BotWalkSimulator.RightHandTrackingOffset);
+        return RigMath.Normalize(RigMath.Mul(RigMath.Conjugate(normBody), rigWorld));
+    }
+
+    private static Q4 ComputeBipedalArmHandRot(Q4 bodyRot, V3 fwd, V3 right, bool isLeftHandBone, float swingFwdDeg)
+    {
+        const float d2r = (float)(Math.PI / 180.0);
+        Q4 swingQ = RigMath.FromAxisAngle(right, -swingFwdDeg * d2r);
+        V3 handFwd = RigMath.Rotate(swingQ, new V3(0f, -1f, 0f)); // fingers point straight down at rest, swing forward/back
+        V3 handUp = RigMath.Rotate(swingQ, fwd);                 // thumbs point forward, palms face inward toward thighs
+        Q4 ctrlWorld = RigMath.LookRotation(handFwd, handUp);
+        Q4 rigWorld = RigMath.Mul(ctrlWorld, isLeftHandBone ? BotWalkSimulator.LeftHandTrackingOffset : BotWalkSimulator.RightHandTrackingOffset);
+        return RigMath.Normalize(RigMath.Mul(RigMath.Conjugate(RigMath.Normalize(bodyRot)), rigWorld));
+    }
+
+    // Mode 78: Bipedal Monke (2-Bot Linked Upright Upper + Upside-Down Leg Bot)
+    // Mode 79: AI Bipedal Monke (Autonomous Roam + Voice Listening + Talking Gestures)
+
+    private void UpdateBipedalMonke(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, bool aiMode, float turnX = 0f)
+    {
+        ComputeBipedalGaitParams(s.bipedalGait, now,
+            out float gSpeed, out float gPhase, out float gStrideZ, out float gLiftY,
+            out float gBobY, out float gCrouch, out float gJumpY, out float gLean, out bool gSit);
+
+        float rigSc = EffectiveRigScale(s);
+        float topGap = Math.Clamp(s.legTorsoGap > 0.05f ? s.legTorsoGap : 0.34f, 0.24f, 0.52f) * rigSc;
+        float kneeBend = Math.Clamp(s.legKneeBend, 0.00f, 0.16f);
+        float legH = (0.84f - kneeBend * 0.6f) * rigSc;
+        float soloH = StandingRigHeight * rigSc;
+        float legSurfY = active.Count >= 2
+            ? SampleSlotSurfaceY(s, active[1].Slot, surfaceY)
+            : SampleSlotSurfaceY(s, active[0].Slot, surfaceY);
+        float baseLegTorsoY = legSurfY + legH - gCrouch * rigSc + gJumpY * rigSc;
+
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.2f, baseLegTorsoY, anchorPos.z + anchorFwd.z * 2.2f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+            aiBipedalHasGoal = false;
+            aiBipedalNextPickAt = -100.0;
+        }
+
+        bool aiSpeaking = aiMode && (AiBotBrain.IsSpeaking || MicPipeline.AnySlotTtsPlaying);
+        phase += dt * 1.6f;
+
+        if (aiMode)
+        {
+            if (aiSpeaking || gSit)
+            {
+                moveBlend = Math.Max(0f, moveBlend - dt * 5.0f);
+                rootPos = new V3(rootPos.x, baseLegTorsoY, rootPos.z);
+
+                if (aiSpeaking)
+                {
+                    V3 speakTarget = anchorPos;
+                    if (AiBotBrain.LastSpeakerActor > 0 &&
+                        LobbyTracker.TryResolveTarget(AiBotBrain.LastSpeakerActor, null, false, now, 0f, out RigPose spPose, out _))
+                    {
+                        speakTarget = spPose.BodyPos;
+                    }
+                    V3 toSpeaker = new(speakTarget.x - rootPos.x, 0f, speakTarget.z - rootPos.z);
+                    if (toSpeaker.x * toSpeaker.x + toSpeaker.z * toSpeaker.z > 0.04f)
+                        rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(toSpeaker), 1f - (float)Math.Exp(-8.0 * dt));
+
+                    float maxLvl = Math.Clamp(MicPipeline.CurrentLevel, 0.14f, 1.35f);
+                    aiBipedalTalkPhase += dt * (4.0f + maxLvl * 2.2f);
+                }
+            }
+            else
+            {
+                bool usedUnityNav = false;
+                V3 navUnit = default;
+                float navThrottle = 0f;
+                int leadSlot = active[0].Slot;
+                if (s.slotNavDir != null && leadSlot >= 0 && leadSlot < s.slotNavDir.Length)
+                {
+                    V3 nav = s.slotNavDir[leadSlot];
+                    float lenSq = nav.x * nav.x + nav.z * nav.z;
+                    if (!float.IsNaN(nav.x) && !float.IsNaN(nav.z) && lenSq > 0.0025f && nav.y > 0.02f)
+                    {
+                        float inv = 1f / (float)Math.Sqrt(lenSq);
+                        navUnit = new V3(nav.x * inv, 0f, nav.z * inv);
+                        navThrottle = Math.Clamp(nav.y, 0f, 1f);
+                        usedUnityNav = true;
+                    }
+                }
+
+                if (usedUnityNav)
+                {
+                    SteerGroundRoot(anchorPos, baseLegTorsoY, joyOnly: true, navUnit, navThrottle, hasJoy: true, walkSpd * 0.82f * Math.Max(0.4f, gSpeed), dt, stopDist: 0f, slither: false);
+                }
+                else
+                {
+                    float gx = aiBipedalGoal.x - rootPos.x;
+                    float gz = aiBipedalGoal.z - rootPos.z;
+                    float gDistSq = gx * gx + gz * gz;
+                    if (!aiBipedalHasGoal || now >= aiBipedalNextPickAt || gDistSq < 0.75f * 0.75f)
+                    {
+                        aiBipedalSeed++;
+                        aiBipedalHasGoal = true;
+                        aiBipedalNextPickAt = now + 3.5 + (aiBipedalSeed % 4) * 0.8;
+                        if (aiBipedalSeed % 3 == 0)
+                        {
+                            // Periodically approach player anchor
+                            aiBipedalGoal = new V3(anchorPos.x, baseLegTorsoY, anchorPos.z);
+                        }
+                        else
+                        {
+                            double ang = aiBipedalSeed * 2.3999632; // golden-angle spread around player
+                            float r = 2.0f + (aiBipedalSeed % 5) * 0.70f;
+                            aiBipedalGoal = new V3(
+                                anchorPos.x + (float)Math.Cos(ang) * r,
+                                baseLegTorsoY,
+                                anchorPos.z + (float)Math.Sin(ang) * r);
+                        }
+                    }
+                    SteerGroundRoot(aiBipedalGoal, baseLegTorsoY, joyOnly: false, joyUnit, joyMag: 0f, hasJoy: false, walkSpd * 0.82f * Math.Max(0.4f, gSpeed), dt, stopDist: 0.70f, slither: false);
+                }
+            }
+        }
+        else if (gSit)
+        {
+            moveBlend = Math.Max(0f, moveBlend - dt * 5.0f);
+            rootPos = new V3(rootPos.x, baseLegTorsoY, rootPos.z);
+        }
+        else
+        {
+            SteerGroundRoot(anchorPos, baseLegTorsoY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * gSpeed, dt, stopDist: 1.55f, slither: false, turnX: turnX);
+            if (!joyOnly && moveBlend < 0.08f)
+            {
+                V3 toTarget = new(anchorPos.x - rootPos.x, 0f, anchorPos.z - rootPos.z);
+                if (toTarget.x * toTarget.x + toTarget.z * toTarget.z > 0.04f)
+                    rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(toTarget), 1f - (float)Math.Exp(-6.0 * dt));
+            }
+        }
+
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+        Q4 legHeadRot = (float.IsFinite(s.legHeadRotX) && float.IsFinite(s.legHeadRotY) && float.IsFinite(s.legHeadRotZ))
+            ? RigMath.FromUnityEulerDeg(s.legHeadRotX, s.legHeadRotY, s.legHeadRotZ)
+            : HiddenInsideBodyHeadRot;
+        int k = active.Count;
+        int pairCount = k / 2;
+
+        for (int p = 0; p < pairCount; p++)
+        {
+            int topRank = p * 2;
+            int legRank = p * 2 + 1;
+            float latOff = pairCount > 1 ? (p - (pairCount - 1) * 0.5f) * 1.15f : 0f;
+            float pairSurfY = SampleSlotSurfaceY(s, active[legRank].Slot, surfaceY);
+
+            float wPhase = movePhase * gPhase + p * 0.75f;
+            float cycle01 = wPhase / (float)(Math.PI * 2.0);
+            float amp = (aiSpeaking || gSit) ? 0f : moveBlend;
+            float sinW = (float)Math.Sin(wPhase);
+            float cosW = (float)Math.Cos(wPhase);
+
+            float walkBob = (Math.Abs(cosW) * gBobY - Math.Abs(sinW) * 0.03f) * amp;
+            float breathe = (float)Math.Sin(phase * 1.8f + p) * 0.010f * (1f - amp * 0.6f);
+            float torsoTwist = sinW * (gLean > 14f ? 6.5f : 3.5f) * amp;
+            float walkLean = gSit ? -4f : (gCrouch > 0.1f ? 6f : (gLean * 0.5f * amp));
+
+            float wx = rootPos.x + right.x * latOff;
+            float wz = rootPos.z + right.z * latOff;
+
+            // Welded upper + lower rig matching the Legged Puppet / Mode 120 leg system
+            float legGap = gSit ? Math.Max(0.24f * rigSc, topGap - 0.02f * rigSc) : topGap;
+            float baseLegY = gSit
+                ? Math.Max(pairSurfY + 0.10f * rigSc, pairSurfY + 0.10f * rigSc + gJumpY * rigSc)
+                : (pairSurfY + legH - gCrouch * rigSc + gJumpY * rigSc + walkBob * rigSc);
+
+            Q4 topBodyRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(walkLean, rootYaw + torsoTwist, cosW * 1.8f * amp));
+            V3 topPos = new(wx, baseLegY + legGap + breathe * rigSc, wz);
+            V3 hipOff = RigMath.Rotate(topBodyRot, new V3(0f, -legGap, 0f));
+            V3 legPos = new(topPos.x + hipOff.x, topPos.y + hipOff.y, topPos.z + hipOff.z);
+            Q4 legBodyRot = RigMath.Normalize(RigMath.Mul(topBodyRot, flipZ));
+
+            // New leg poses (Sit straight out on ground, Crouch classic walk, Walk/Sprint classic walk, Idle narrow extended stance)
+            V3 legBotRPos, legBotLPos;
+            Q4 legBotRRot, legBotLRot;
+            if (gSit)
+            {
+                float sitFootY = Math.Clamp((legPos.y - (pairSurfY + 0.04f * rigSc)) / rigSc + 0.04f, 0.08f, 0.16f);
+                legBotRPos = new V3(0.12f, sitFootY, 0.80f);
+                legBotLPos = new V3(-0.12f, sitFootY, 0.80f);
+                legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, -45f);
+                legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, -45f);
+            }
+            else if (gCrouch > 0.1f)
+            {
+                float baseY = Math.Clamp((legPos.y - (pairSurfY + 0.04f * rigSc)) / rigSc, 0.44f, 0.54f);
+                if (amp > 0.04f)
+                {
+                    EvaluateClassicWalkLeg(cycle01, 0f, 1f, Math.Clamp(amp, 0.20f, 1.20f), 0.14f, 0.12f, 0.06f, baseY, 0.34f, true, out float lx, out float ly, out float lz, out float lp);
+                    EvaluateClassicWalkLeg(cycle01 + 0.5f, 0f, 1f, Math.Clamp(amp, 0.20f, 1.20f), 0.14f, 0.12f, 0.06f, baseY, 0.34f, false, out float rx, out float ry, out float rz, out float rp);
+                    legBotRPos = new V3(lx + 0.01f, ly, lz + 0.06f);
+                    legBotLPos = new V3(rx - 0.01f, ry, rz + 0.06f);
+                    legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, lp * 0.6f);
+                    legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, rp * 0.6f);
+                }
+                else
+                {
+                    legBotRPos = new V3(0.145f, baseY, 0.08f);
+                    legBotLPos = new V3(-0.145f, baseY, 0.08f);
+                    legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, -4f);
+                    legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, -4f);
+                }
+            }
+            else if (amp > 0.04f)
+            {
+                float standY = Math.Clamp((legPos.y - (pairSurfY + 0.04f * rigSc)) / rigSc - kneeBend, 0.76f, 0.84f);
+                float wkNorm = Math.Clamp(amp * Math.Max(0.45f, gSpeed), 0.15f, 1.35f);
+                EvaluateClassicWalkLeg(cycle01, 0f, 1f, wkNorm, gStrideZ, Math.Min(0.28f, gStrideZ), gLiftY, standY, 0.52f, true, out float lx, out float ly, out float lz, out float lp);
+                EvaluateClassicWalkLeg(cycle01 + 0.5f, 0f, 1f, wkNorm, gStrideZ, Math.Min(0.28f, gStrideZ), gLiftY, standY, 0.52f, false, out float rx, out float ry, out float rz, out float rp);
+                legBotRPos = new V3(lx, ly, lz);
+                legBotLPos = new V3(rx, ry, rz);
+                legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, lp);
+                legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, rp);
+            }
+            else
+            {
+                float standY = Math.Clamp((legPos.y - (pairSurfY + 0.04f * rigSc)) / rigSc - kneeBend, 0.76f, 0.84f);
+                legBotRPos = new V3(0.115f, standY, 0.02f);
+                legBotLPos = new V3(-0.115f, standY, 0.02f);
+                legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, 0f);
+                legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, 0f);
+            }
+
+            slotPoses[active[legRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = legPos,
+                BodyRot = legBodyRot,
+                HeadRot = legHeadRot,
+                LHandPos = legBotLPos,
+                LHandRot = legBotLRot,
+                RHandPos = legBotRPos,
+                RHandRot = legBotRRot,
+                HandPosition = 0,
+                Yaw = rootYaw,
+                IsLowerLimbRole = true
+            };
+
+            // Upper bot arms & palms matching the new Legged Puppet / WalkSim rig
+            V3 topLPos, topRPos;
+            Q4 topLRot, topRRot, topHeadRot;
+
+            if (aiSpeaking)
+            {
+                float talkLvl = Math.Clamp(Math.Max(MicPipeline.CurrentLevel, MicPipeline.GetSlotLevel(active[topRank].Slot)), 0.14f, 1.35f);
+                int shapeId = AiBotBrain.GetEffectiveSpeakingShape(active[topRank].Slot, s.aiHandShapeMode);
+                BotPosePhysics.ComputeSpeakingHandShape(shapeId, aiBipedalTalkPhase, talkLvl, out topLPos, out topLRot, out topRPos, out topRRot);
+                topHeadRot = RigMath.FromAxisAngleX((float)Math.Sin(aiBipedalTalkPhase * 1.4f) * (0.09f + 0.12f * talkLvl));
+            }
+            else if (gSit)
+            {
+                topLPos = new V3(-0.22f, -0.44f + breathe, 0.18f);
+                topRPos = new V3(0.22f, -0.44f + breathe, 0.18f);
+                V3 sitF = new(fwd.x * 0.72f, -0.69f, fwd.z * 0.72f);
+                topLRot = ComputeFusedUpperHandRot(topBodyRot, fwd, right, isLeft: true, sitF, new V3(0f, -1f, 0f));
+                topRRot = ComputeFusedUpperHandRot(topBodyRot, fwd, right, isLeft: false, sitF, new V3(0f, -1f, 0f));
+                topHeadRot = RigMath.FromUnityEulerDeg(-2f, (float)Math.Sin(phase * 0.9f + p) * 18f, 0f);
+            }
+            else if (gCrouch > 0.1f)
+            {
+                float waddle = amp > 0.04f ? sinW * 0.08f * amp : 0f;
+                topLPos = new V3(-0.24f, -0.34f + breathe, 0.16f + waddle);
+                topRPos = new V3(0.24f, -0.34f + breathe, 0.16f - waddle);
+                V3 crF = new(fwd.x * 0.85f, -0.52f, fwd.z * 0.85f);
+                topLRot = ComputeFusedUpperHandRot(topBodyRot, fwd, right, isLeft: true, crF, right);
+                topRRot = ComputeFusedUpperHandRot(topBodyRot, fwd, right, isLeft: false, crF, new V3(-right.x, 0f, -right.z));
+                topHeadRot = RigMath.FromUnityEulerDeg(-2f + breathe * 90f, (float)Math.Sin(phase * 0.9f + p) * 10f, 0f);
+            }
+            else
+            {
+                float sw = -cosW * (gSpeed > 1.25f ? 0.105f : 0.075f) * amp;
+                float fwdF = gSpeed > 1.25f ? 0.50f : 0.45f;
+                float downF = gSpeed > 1.25f ? -0.72f : -0.82f;
+                topLPos = new V3(-0.21f, -0.54f + Math.Max(0f, sw) * 0.4f + breathe, 0.05f + sw);
+                topRPos = new V3(0.21f, -0.54f + Math.Max(0f, -sw) * 0.4f + breathe, 0.05f - sw);
+                V3 lF = new(fwd.x * (fwdF + sw * 4f), downF, fwd.z * (fwdF + sw * 4f));
+                V3 rF = new(fwd.x * (fwdF - sw * 4f), downF, fwd.z * (fwdF - sw * 4f));
+                topLRot = ComputeFusedUpperHandRot(topBodyRot, fwd, right, isLeft: true, lF, right);
+                topRRot = ComputeFusedUpperHandRot(topBodyRot, fwd, right, isLeft: false, rF, new V3(-right.x, 0f, -right.z));
+                topHeadRot = RigMath.FromUnityEulerDeg(-2f + breathe * 90f, (float)Math.Sin(phase * 0.9f + p) * 10f, 0f);
+            }
+
+            slotPoses[active[topRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = topPos,
+                BodyRot = topBodyRot,
+                HeadRot = topHeadRot,
+                LHandPos = topLPos,
+                LHandRot = topLRot,
+                RHandPos = topRPos,
+                RHandRot = topRRot,
+                Yaw = rootYaw
+            };
+        }
+
+        // Odd leftover solo bot walks cleanly beside the last bipedal pair
+        if (k % 2 == 1)
+        {
+            int soloRank = k - 1;
+            float soloLat = pairCount > 0 ? (pairCount * 0.5f + 0.45f) * 1.15f : 0f;
+            float soloSurfY = SampleSlotSurfaceY(s, active[soloRank].Slot, surfaceY);
+            float wPhase = movePhase * gPhase + pairCount * 0.75f;
+            float amp = (aiSpeaking || gSit) ? 0f : moveBlend;
+            float sinW = (float)Math.Sin(wPhase);
+            V3 sLPos, sRPos;
+            Q4 sLRot, sRRot, sHeadRot;
+            if (aiSpeaking)
+            {
+                float talkLvl = Math.Clamp(Math.Max(MicPipeline.CurrentLevel, MicPipeline.GetSlotLevel(active[soloRank].Slot)), 0.14f, 1.35f);
+                int shapeId = AiBotBrain.GetEffectiveSpeakingShape(active[soloRank].Slot, s.aiHandShapeMode);
+                BotPosePhysics.ComputeSpeakingHandShape(shapeId, aiBipedalTalkPhase, talkLvl, out sLPos, out sLRot, out sRPos, out sRRot);
+                sHeadRot = RigMath.FromAxisAngleX((float)Math.Sin(aiBipedalTalkPhase * 1.4f) * (0.09f + 0.12f * talkLvl));
+            }
+            else
+            {
+                sLPos = new V3(-0.30f, -0.34f + Math.Max(0f, -sinW) * 0.10f * amp, 0.22f - sinW * 0.22f * amp);
+                sLRot = RigMath.FromUnityEulerDeg(8f + sinW * 16f * amp, 0f, 0f);
+                sRPos = new V3(0.30f, -0.34f + Math.Max(0f, sinW) * 0.10f * amp, 0.22f + sinW * 0.22f * amp);
+                sRRot = RigMath.FromUnityEulerDeg(8f - sinW * 16f * amp, 0f, 0f);
+                sHeadRot = RigMath.Identity;
+            }
+            slotPoses[active[soloRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + right.x * soloLat, soloSurfY + soloH - gCrouch * 0.5f * rigSc + gJumpY * rigSc, rootPos.z + right.z * soloLat),
+                BodyRot = RigMath.FromYawDeg(rootYaw),
+                HeadRot = sHeadRot,
+                LHandPos = sLPos,
+                LHandRot = sLRot,
+                RHandPos = sRPos,
+                RHandRot = sRRot,
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 80: 3-Bot Giant Slenderman / Tall Stalker
+
+    private void UpdateGiantSlenderman(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, float turnX = 0f)
+    {
+        ComputeBipedalGaitParams(s.bipedalGait, now,
+            out float gSpeed, out float gPhase, out float gStrideZ, out float gLiftY,
+            out float gBobY, out float gCrouch, out float gJumpY, out float gLean, out bool gSit);
+
+        float rigSc = EffectiveRigScale(s);
+        float surfY = active.Count >= 3 ? SampleSlotSurfaceY(s, active[2].Slot, surfaceY) : SampleSlotSurfaceY(s, active[0].Slot, surfaceY);
+        float baseLegY = surfY + 0.78f * rigSc - gCrouch * rigSc + gJumpY * rigSc;
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.8f, baseLegY, anchorPos.z + anchorFwd.z * 2.8f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        phase += dt * 1.3f;
+        if (gSit)
+        {
+            moveBlend = Math.Max(0f, moveBlend - dt * 5.0f);
+            rootPos = new V3(rootPos.x, baseLegY, rootPos.z);
+        }
+        else
+        {
+            SteerGroundRoot(anchorPos, baseLegY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 0.78f * Math.Max(0.45f, gSpeed), dt, stopDist: 2.0f, slither: false, turnX: turnX);
+            if (!joyOnly && moveBlend < 0.08f)
+            {
+                V3 toTarget = new(anchorPos.x - rootPos.x, 0f, anchorPos.z - rootPos.z);
+                if (toTarget.x * toTarget.x + toTarget.z * toTarget.z > 0.04f)
+                    rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(toTarget), 1f - (float)Math.Exp(-5.0 * dt));
+            }
+        }
+
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+        int k = active.Count;
+        int trioCount = k / 3;
+        if (trioCount == 0)
+        {
+            UpdateBipedalMonke(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, now, dt, aiMode: false, turnX: turnX);
+            return;
+        }
+
+        for (int t = 0; t < trioCount; t++)
+        {
+            int topRank = t * 3;
+            int midRank = t * 3 + 1;
+            int legRank = t * 3 + 2;
+            float latOff = trioCount > 1 ? (t - (trioCount - 1) * 0.5f) * 1.35f : 0f;
+            float wx = rootPos.x + right.x * latOff;
+            float wz = rootPos.z + right.z * latOff;
+            float trioSurfY = SampleSlotSurfaceY(s, active[legRank].Slot, surfaceY);
+
+            float wPhase = movePhase * (gPhase * 0.8f) + t * 0.9f;
+            float amp = gSit ? 0f : moveBlend;
+            float sinW = (float)Math.Sin(wPhase);
+            float cosW = (float)Math.Cos(wPhase);
+            float sway = (float)Math.Sin(phase * 1.4f + t) * 4.5f;
+            float bob = Math.Abs(sinW) * gBobY * 0.85f * amp;
+
+            float legY = trioSurfY + (0.78f - gCrouch + gJumpY + bob) * rigSc;
+            float stanceFootY = Math.Clamp((legY - (trioSurfY + 0.04f * rigSc)) / rigSc, 0.30f, 0.76f);
+            Q4 legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(gLean * 0.3f * amp, rootYaw - sinW * 5f * amp, -cosW * 2.0f * amp), flipZ));
+
+            // Stilt legs (upside-down Z-180, head hidden upside-down & backwards)
+            slotPoses[active[legRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(wx, legY, wz),
+                BodyRot = legBodyRot,
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.16f, Math.Max(0.26f, stanceFootY - Math.Max(0f, -cosW) * gLiftY * amp), (gSit ? 0.54f : 0.04f) - sinW * gStrideZ * amp),
+                LHandRot = ComputeBipedalFootRot(legBodyRot, fwd, right, isLeftHandBone: true, gSit ? -35f : (sinW * 18f * amp)),
+                RHandPos = new V3(0.16f, Math.Max(0.26f, stanceFootY - Math.Max(0f, cosW) * gLiftY * amp), (gSit ? 0.54f : 0.04f) + sinW * gStrideZ * amp),
+                RHandRot = ComputeBipedalFootRot(legBodyRot, fwd, right, isLeftHandBone: false, gSit ? -35f : (-sinW * 18f * amp)),
+                HandPosition = 0,
+                Yaw = rootYaw,
+                IsLowerLimbRole = true
+            };
+
+            // Elongated narrow mid-torso (head hidden backwards, arms tucked straight down into legs)
+            float midY = legY + 0.46f * rigSc;
+            Q4 midBodyRot = RigMath.FromUnityEulerDeg(gLean * 0.5f * amp, rootYaw + sinW * 3.5f * amp, sway * 0.4f);
+            slotPoses[active[midRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(wx, midY, wz),
+                BodyRot = midBodyRot,
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.14f, -0.58f, 0.02f),
+                LHandRot = ComputeBipedalArmHandRot(midBodyRot, fwd, right, isLeftHandBone: true, 0f),
+                RHandPos = new V3(0.14f, -0.58f, 0.02f),
+                RHandRot = ComputeBipedalArmHandRot(midBodyRot, fwd, right, isLeftHandBone: false, 0f),
+                Yaw = rootYaw,
+                IsLowerLimbRole = true
+            };
+
+            // Tall eerie head/chest with long swaying hanging arms
+            float topY = midY + 0.46f * rigSc;
+            float creepyTilt = (float)Math.Sin(phase * 1.1f + t) * 14f;
+            Q4 topBodyRot = RigMath.FromUnityEulerDeg(gLean * 0.7f * amp, rootYaw + sinW * 6f * amp, sway);
+            slotPoses[active[topRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(wx, topY, wz),
+                BodyRot = topBodyRot,
+                HeadRot = RigMath.FromUnityEulerDeg(8f, (float)Math.Sin(phase * 0.9f) * 18f, creepyTilt),
+                LHandPos = new V3(-0.32f, -0.62f + Math.Max(0f, -sinW) * 0.14f * amp, 0.06f - sinW * 0.34f * amp),
+                LHandRot = ComputeBipedalArmHandRot(topBodyRot, fwd, right, isLeftHandBone: true, -sinW * 28f * amp),
+                RHandPos = new V3(0.32f, -0.62f + Math.Max(0f, sinW) * 0.14f * amp, 0.06f + sinW * 0.34f * amp),
+                RHandRot = ComputeBipedalArmHandRot(topBodyRot, fwd, right, isLeftHandBone: false, sinW * 28f * amp),
+                Yaw = rootYaw
+            };
+        }
+
+        // Leftover bots beyond full trios integrate cleanly:
+        // rem == 1 extends lead Slenderman into a taller 4-bot torso stack;
+        // rem == 2 forms a linked 2-bot Bipedal Shadow Minion alongside.
+        int remS = k - trioCount * 3;
+        if (remS == 1 && trioCount > 0)
+        {
+            int extraRank = trioCount * 3;
+            int leadTopSlot = active[0].Slot;
+            int leadMidSlot = active[1].Slot;
+            if (slotPoses.TryGetValue(leadMidSlot, out var leadMid) && slotPoses.TryGetValue(leadTopSlot, out var leadTop))
+            {
+                float extY = leadMid.Pos.y + 0.36f;
+                float sway = (float)Math.Sin(phase * 1.4f) * 4.5f;
+                Q4 extRot = RigMath.FromUnityEulerDeg(gLean * 0.5f * (gSit ? 0f : moveBlend), rootYaw, sway * 0.3f);
+                slotPoses[active[extraRank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(leadMid.Pos.x, extY, leadMid.Pos.z),
+                    BodyRot = extRot,
+                    HeadRot = HiddenBackwardsHeadRot,
+                    LHandPos = new V3(-0.14f, -0.58f, 0.02f),
+                    LHandRot = ComputeBipedalArmHandRot(extRot, fwd, right, isLeftHandBone: true, 0f),
+                    RHandPos = new V3(0.14f, -0.58f, 0.02f),
+                    RHandRot = ComputeBipedalArmHandRot(extRot, fwd, right, isLeftHandBone: false, 0f),
+                    Yaw = rootYaw,
+                    IsLowerLimbRole = true
+                };
+                leadTop.Pos = new V3(leadTop.Pos.x, extY + 0.46f, leadTop.Pos.z);
+                slotPoses[leadTopSlot] = leadTop;
+            }
+        }
+        else if (remS == 2)
+        {
+            int mTopRank = trioCount * 3;
+            int mLegRank = trioCount * 3 + 1;
+            float lat = ((trioCount - 1) * 0.5f + 1.05f) * 1.35f;
+            float mx = rootPos.x + right.x * lat;
+            float mz = rootPos.z + right.z * lat;
+            float mSurfY = SampleSlotSurfaceY(s, active[mLegRank].Slot, surfaceY);
+            float wPhase = movePhase * (gPhase * 0.85f) + 0.6f;
+            float amp = gSit ? 0f : moveBlend;
+            float sinW = (float)Math.Sin(wPhase);
+            float cosW = (float)Math.Cos(wPhase);
+            float bob = Math.Abs(sinW) * gBobY * 0.8f * amp;
+            float mLegY = mSurfY + 0.78f - gCrouch + gJumpY + bob;
+            float mFootY = Math.Clamp(mLegY - (mSurfY + 0.04f), 0.30f, 0.76f);
+            Q4 mLegRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(gLean * 0.3f * amp, rootYaw - sinW * 5f * amp, -cosW * 2f * amp), flipZ));
+            Q4 mTopRot = RigMath.FromUnityEulerDeg(gLean * 0.6f * amp, rootYaw + sinW * 6f * amp, 0f);
+            slotPoses[active[mLegRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(mx, mLegY, mz),
+                BodyRot = mLegRot,
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.16f, Math.Max(0.26f, mFootY - Math.Max(0f, -cosW) * gLiftY * amp), 0.04f - sinW * gStrideZ * amp),
+                LHandRot = ComputeBipedalFootRot(mLegRot, fwd, right, isLeftHandBone: true, sinW * 18f * amp),
+                RHandPos = new V3(0.16f, Math.Max(0.26f, mFootY - Math.Max(0f, cosW) * gLiftY * amp), 0.04f + sinW * gStrideZ * amp),
+                RHandRot = ComputeBipedalFootRot(mLegRot, fwd, right, isLeftHandBone: false, -sinW * 18f * amp),
+                Yaw = rootYaw,
+                IsLowerLimbRole = true
+            };
+            slotPoses[active[mTopRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(mx, mLegY + 0.41f, mz),
+                BodyRot = mTopRot,
+                HeadRot = RigMath.FromUnityEulerDeg(6f, (float)Math.Sin(phase * 0.9f) * 14f, 0f),
+                LHandPos = new V3(-0.28f, -0.58f + Math.Max(0f, -sinW) * 0.12f * amp, 0.04f - sinW * 0.28f * amp),
+                LHandRot = ComputeBipedalArmHandRot(mTopRot, fwd, right, isLeftHandBone: true, -sinW * 24f * amp),
+                RHandPos = new V3(0.28f, -0.58f + Math.Max(0f, sinW) * 0.12f * amp, 0.04f + sinW * 0.28f * amp),
+                RHandRot = ComputeBipedalArmHandRot(mTopRot, fwd, right, isLeftHandBone: false, sinW * 24f * amp),
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 81: 4-Bot Centaur (2-bot horse body + 4 walking legs + upright rider torso)
+
+    private void UpdateCentaur(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, float turnX = 0f)
+    {
+        ComputeBipedalGaitParams(s.bipedalGait, now,
+            out float gSpeed, out float gPhase, out float gStrideZ, out float gLiftY,
+            out float gBobY, out float gCrouch, out float gJumpY, out float gLean, out bool gSit);
+
+        float rigSc = EffectiveRigScale(s);
+        float surfY = SampleSlotSurfaceY(s, active[0].Slot, surfaceY);
+        float baseLegY = surfY + 0.78f * rigSc - gCrouch * 0.8f * rigSc + gJumpY * rigSc;
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.6f, baseLegY, anchorPos.z + anchorFwd.z * 2.6f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        phase += dt * 1.8f;
+        if (gSit)
+        {
+            moveBlend = Math.Max(0f, moveBlend - dt * 5.0f);
+            rootPos = new V3(rootPos.x, baseLegY, rootPos.z);
+        }
+        else
+        {
+            SteerGroundRoot(anchorPos, baseLegY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 1.08f * Math.Max(0.45f, gSpeed), dt, stopDist: 1.9f, slither: false, turnX: turnX);
+            if (!joyOnly && moveBlend < 0.08f)
+            {
+                V3 toTarget = new(anchorPos.x - rootPos.x, 0f, anchorPos.z - rootPos.z);
+                if (toTarget.x * toTarget.x + toTarget.z * toTarget.z > 0.04f)
+                    rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(toTarget), 1f - (float)Math.Exp(-6.0 * dt));
+            }
+        }
+
+        if (active.Count < 4)
+        {
+            UpdateBipedalMonke(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, now, dt, aiMode: false, turnX: turnX);
+            return;
+        }
+
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+        int quadCount = active.Count / 4;
+
+        for (int q = 0; q < quadCount; q++)
+        {
+            int frontRank = q * 4;
+            int rearRank = q * 4 + 1;
+            int backRank = q * 4 + 2;
+            int riderRank = q * 4 + 3;
+            float latOff = quadCount > 1 ? (q - (quadCount - 1) * 0.5f) * 1.45f : 0f;
+            float qSurfY = SampleSlotSurfaceY(s, active[frontRank].Slot, surfaceY);
+
+            float tPhase = movePhase * gPhase * 1.15f + q * 0.7f;
+            float amp = gSit ? 0f : moveBlend;
+            float sinA = (float)Math.Sin(tPhase);
+            float cosA = (float)Math.Cos(tPhase);
+            float gallopBob = (Math.Abs(cosA) * gBobY - Math.Abs(sinA) * 0.04f) * amp;
+            float legBaseY = qSurfY + (0.78f - gCrouch * 0.8f + gJumpY + gallopBob) * rigSc;
+            float footY = Math.Clamp((legBaseY - (qSurfY + 0.04f * rigSc)) / rigSc, 0.30f, 0.76f);
+
+            float cx = rootPos.x + right.x * latOff * rigSc;
+            float cz = rootPos.z + right.z * latOff * rigSc;
+            float fx = cx + fwd.x * 0.44f * rigSc, fz = cz + fwd.z * 0.44f * rigSc;
+            float rx = cx - fwd.x * 0.44f * rigSc, rz = cz - fwd.z * 0.44f * rigSc;
+
+            // Front legs (diagonal trot phase, head hidden upside-down & backwards)
+            Q4 frontBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(gLean * 0.35f * amp, rootYaw, 0f), flipZ));
+            slotPoses[active[frontRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(fx, legBaseY, fz),
+                BodyRot = frontBodyRot,
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.16f, Math.Max(0.26f, footY - Math.Max(0f, -cosA) * gLiftY * amp), 0.04f - sinA * gStrideZ * amp),
+                LHandRot = ComputeBipedalFootRot(frontBodyRot, fwd, right, isLeftHandBone: true, sinA * 18f * amp),
+                RHandPos = new V3(0.16f, Math.Max(0.26f, footY - Math.Max(0f, cosA) * gLiftY * amp), 0.04f + sinA * gStrideZ * amp),
+                RHandRot = ComputeBipedalFootRot(frontBodyRot, fwd, right, isLeftHandBone: false, -sinA * 18f * amp),
+                HandPosition = 0,
+                Yaw = rootYaw,
+                IsLowerLimbRole = true
+            };
+
+            // Rear legs (opposite diagonal trot phase, head hidden upside-down & backwards)
+            Q4 rearBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(-gLean * 0.2f * amp, rootYaw, 0f), flipZ));
+            slotPoses[active[rearRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rx, legBaseY - gallopBob * 0.2f, rz),
+                BodyRot = rearBodyRot,
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.16f, Math.Max(0.26f, footY - Math.Max(0f, cosA) * gLiftY * amp), 0.04f + sinA * gStrideZ * amp),
+                LHandRot = ComputeBipedalFootRot(rearBodyRot, fwd, right, isLeftHandBone: true, -sinA * 18f * amp),
+                RHandPos = new V3(0.16f, Math.Max(0.26f, footY - Math.Max(0f, -cosA) * gLiftY * amp), 0.04f - sinA * gStrideZ * amp),
+                RHandRot = ComputeBipedalFootRot(rearBodyRot, fwd, right, isLeftHandBone: false, sinA * 18f * amp),
+                HandPosition = 0,
+                Yaw = rootYaw,
+                IsLowerLimbRole = true
+            };
+
+            // Horizontal horse barrel/spine pushed forward with head hidden inside chest
+            slotPoses[active[backRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(cx + fwd.x * 0.06f * rigSc, legBaseY + 0.14f * rigSc, cz + fwd.z * 0.06f * rigSc),
+                BodyRot = FaceDownYawRot(rootYaw, pitchBiasDeg: sinA * 4f * amp),
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.18f, -0.22f, 0.22f),
+                LHandRot = RigMath.Identity,
+                RHandPos = new V3(0.18f, -0.22f, 0.22f),
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw,
+                IsLowerLimbRole = true
+            };
+
+            // Upright humanoid upper torso mounted tightly over front shoulders
+            Q4 riderRot = RigMath.FromUnityEulerDeg(gLean * 0.6f * amp, rootYaw + sinA * 6f * amp, 0f);
+            slotPoses[active[riderRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(cx + fwd.x * 0.44f * rigSc, legBaseY + 0.41f * rigSc, cz + fwd.z * 0.44f * rigSc),
+                BodyRot = riderRot,
+                HeadRot = RigMath.FromUnityEulerDeg(-4f, (float)Math.Sin(phase * 1.1f + q) * 16f, 0f),
+                LHandPos = new V3(-0.26f, -0.58f + Math.Max(0f, -sinA) * 0.10f * amp, 0.04f - sinA * 0.24f * amp),
+                LHandRot = ComputeBipedalArmHandRot(riderRot, fwd, right, isLeftHandBone: true, -sinA * 24f * amp),
+                RHandPos = new V3(0.26f, -0.58f + Math.Max(0f, sinA) * 0.10f * amp, 0.04f + sinA * 0.24f * amp),
+                RHandRot = ComputeBipedalArmHandRot(riderRot, fwd, right, isLeftHandBone: false, sinA * 24f * amp),
+                Yaw = rootYaw
+            };
+        }
+
+        // Leftover bots beyond full quads: pair into 2-bot Bipedal Foot Soldiers marching alongside the centaur
+        int extraStart = quadCount * 4;
+        int pairIdx = 0;
+        while (extraStart + 1 < active.Count)
+        {
+            int fTopRank = extraStart;
+            int fLegRank = extraStart + 1;
+            float lat = ((quadCount - 1) * 0.5f + 1.05f + pairIdx * 0.85f) * 1.45f;
+            float fx = rootPos.x + right.x * lat;
+            float fz = rootPos.z + right.z * lat;
+            float fSurfY = SampleSlotSurfaceY(s, active[fLegRank].Slot, surfaceY);
+            float wPhase = movePhase * gPhase + pairIdx * 0.7f;
+            float amp = gSit ? 0f : moveBlend;
+            float sinW = (float)Math.Sin(wPhase);
+            float cosW = (float)Math.Cos(wPhase);
+            float fLegY = fSurfY + 0.78f - gCrouch * 0.8f + gJumpY + Math.Abs(sinW) * gBobY * 0.75f * amp;
+            float fFootY = Math.Clamp(fLegY - (fSurfY + 0.04f), 0.30f, 0.76f);
+            Q4 fLegRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(gLean * 0.3f * amp, rootYaw - sinW * 5f * amp, 0f), flipZ));
+            Q4 fTopRot = RigMath.FromUnityEulerDeg(gLean * 0.5f * amp, rootYaw + sinW * 5f * amp, 0f);
+            slotPoses[active[fLegRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(fx, fLegY, fz),
+                BodyRot = fLegRot,
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.16f, Math.Max(0.26f, fFootY - Math.Max(0f, -cosW) * gLiftY * amp), 0.04f - sinW * gStrideZ * amp),
+                LHandRot = ComputeBipedalFootRot(fLegRot, fwd, right, isLeftHandBone: true, sinW * 18f * amp),
+                RHandPos = new V3(0.16f, Math.Max(0.26f, fFootY - Math.Max(0f, cosW) * gLiftY * amp), 0.04f + sinW * gStrideZ * amp),
+                RHandRot = ComputeBipedalFootRot(fLegRot, fwd, right, isLeftHandBone: false, -sinW * 18f * amp),
+                Yaw = rootYaw,
+                IsLowerLimbRole = true
+            };
+            slotPoses[active[fTopRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(fx, fLegY + 0.41f, fz),
+                BodyRot = fTopRot,
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.26f, -0.58f + Math.Max(0f, -sinW) * 0.10f * amp, 0.04f - sinW * 0.24f * amp),
+                LHandRot = ComputeBipedalArmHandRot(fTopRot, fwd, right, isLeftHandBone: true, -sinW * 24f * amp),
+                RHandPos = new V3(0.26f, -0.58f + Math.Max(0f, sinW) * 0.10f * amp, 0.04f + sinW * 0.24f * amp),
+                RHandRot = ComputeBipedalArmHandRot(fTopRot, fwd, right, isLeftHandBone: false, sinW * 24f * amp),
+                Yaw = rootYaw
+            };
+            extraStart += 2;
+            pairIdx++;
+        }
+        for (int extra = extraStart; extra < active.Count; extra++)
+        {
+            int idx = extra - quadCount * 4;
+            float lat = ((quadCount - 1) * 0.5f + 1.05f + pairIdx * 0.85f) * 1.45f;
+            float eSurfY = SampleSlotSurfaceY(s, active[extra].Slot, surfaceY);
+            float wPhase = movePhase * gPhase + idx * 0.6f;
+            float amp = gSit ? 0f : moveBlend;
+            float sinW = (float)Math.Sin(wPhase);
+            slotPoses[active[extra].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + right.x * lat, eSurfY + StandingRigHeight - gCrouch * 0.5f + gJumpY, rootPos.z + right.z * lat),
+                BodyRot = RigMath.FromYawDeg(rootYaw),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.30f, -0.34f + Math.Max(0f, -sinW) * 0.10f * amp, 0.22f - sinW * 0.22f * amp),
+                LHandRot = RigMath.FromUnityEulerDeg(8f + sinW * 16f * amp, 0f, 0f),
+                RHandPos = new V3(0.30f, -0.34f + Math.Max(0f, sinW) * 0.10f * amp, 0.22f + sinW * 0.22f * amp),
+                RHandRot = RigMath.FromUnityEulerDeg(8f - sinW * 16f * amp, 0f, 0f),
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 82: 2-Bot Bipedal Emote Dancer (grounded legs + Fortnite emoting upper bot)
+
+    private void UpdateBipedalEmoteDancer(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, float turnX = 0f)
+    {
+        UpdateBipedalMonke(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, now, dt, aiMode: false, turnX: turnX);
+        // Add subtle rhythm bounce on lower-limb leg bots while keeping IsLowerLimbRole = true so emotes only drive top bots
+        float beat = (float)Math.Sin(now * 6.2) * 0.03f;
+        for (int p = 0; p < active.Count / 2; p++)
+        {
+            int topSlot = active[p * 2].Slot;
+            int legSlot = active[p * 2 + 1].Slot;
+            if (slotPoses.TryGetValue(legSlot, out var lp))
+            {
+                lp.IsLowerLimbRole = true;
+                lp.Pos = new V3(lp.Pos.x, lp.Pos.y + Math.Abs(beat) * 0.5f, lp.Pos.z);
+                lp.LHandPos = new V3(lp.LHandPos.x, Math.Max(0.45f, lp.LHandPos.y - Math.Abs(beat) * 0.5f), lp.LHandPos.z);
+                lp.RHandPos = new V3(lp.RHandPos.x, Math.Max(0.45f, lp.RHandPos.y - Math.Abs(beat) * 0.5f), lp.RHandPos.z);
+                slotPoses[legSlot] = lp;
+            }
+            if (slotPoses.TryGetValue(topSlot, out var tp))
+            {
+                tp.IsLowerLimbRole = false;
+                if (s.emote < 0 && !s.orbitAutoDance)
+                {
+                    // Lively procedural groove if no Fortnite emote is actively selected
+                    float gWave = (float)Math.Sin(now * 6.2 + p * 0.6);
+                    tp.LHandPos = new V3(-0.38f, -0.04f + gWave * 0.26f, 0.28f);
+                    tp.RHandPos = new V3(0.38f, -0.04f - gWave * 0.26f, 0.28f);
+                    tp.BodyRot = RigMath.FromUnityEulerDeg(4f, tp.Yaw + gWave * 16f, gWave * 8f);
+                }
+                slotPoses[topSlot] = tp;
+            }
+        }
+        if (active.Count % 2 == 1 && s.emote < 0 && !s.orbitAutoDance)
+        {
+            int soloSlot = active[active.Count - 1].Slot;
+            if (slotPoses.TryGetValue(soloSlot, out var sp))
+            {
+                float gWave = (float)Math.Sin(now * 6.2 + (active.Count / 2) * 0.6);
+                sp.LHandPos = new V3(-0.38f, -0.04f + gWave * 0.26f, 0.28f);
+                sp.RHandPos = new V3(0.38f, -0.04f - gWave * 0.26f, 0.28f);
+                sp.BodyRot = RigMath.FromUnityEulerDeg(4f, sp.Yaw + gWave * 16f, gWave * 8f);
+                slotPoses[soloSlot] = sp;
+            }
+        }
+    }
+
+    // Mode 83: 2-Bot Bipedal Bodyguard / Mirror Clone (copies target head & hands)
+
+    private void UpdateBipedalMirrorClone(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, float turnX = 0f)
+    {
+        UpdateBipedalMonke(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, now, dt, aiMode: false, turnX: turnX);
+
+        bool hasMirror = false;
+        Q4 mHead = RigMath.Identity, mLRot = RigMath.Identity, mRRot = RigMath.Identity;
+        V3 mLPos = DefaultL, mRPos = DefaultR;
+
+        if (s.poseValid && (s.targetActor <= 0 || s.targetActor == s.localActorNr))
+        {
+            hasMirror = true;
+            mHead = s.headRot;
+            mLPos = s.lHandPos; mLRot = s.lHandRot;
+            mRPos = s.rHandPos; mRRot = s.rHandRot;
+        }
+        else if (LobbyTracker.TryResolveTarget(s.targetActor, s.targetName, s.targetAuto, now, 0f, out var tPose, out _))
+        {
+            hasMirror = true;
+            mHead = tPose.HeadRot;
+            mLPos = tPose.LHandPos; mLRot = tPose.LHandRot;
+            mRPos = tPose.RHandPos; mRRot = tPose.RHandRot;
+        }
+
+        if (!hasMirror) return;
+        for (int p = 0; p < active.Count / 2; p++)
+        {
+            int topSlot = active[p * 2].Slot;
+            if (slotPoses.TryGetValue(topSlot, out var tp))
+            {
+                tp.HeadRot = mHead;
+                tp.LHandPos = mLPos;
+                tp.LHandRot = mLRot;
+                tp.RHandPos = mRPos;
+                tp.RHandRot = mRRot;
+                slotPoses[topSlot] = tp;
+            }
+        }
+        if (active.Count % 2 == 1)
+        {
+            int soloSlot = active[active.Count - 1].Slot;
+            if (slotPoses.TryGetValue(soloSlot, out var sp))
+            {
+                sp.HeadRot = mHead;
+                sp.LHandPos = mLPos;
+                sp.LHandRot = mLRot;
+                sp.RHandPos = mRPos;
+                sp.RHandRot = mRRot;
+                slotPoses[soloSlot] = sp;
+            }
+        }
+    }
+
+    // Mode 84: 2-Bot Linked Tag Evader (runs & jukes away from pursuers on 2 legs)
+
+    private void UpdateBipedalTagEvader(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        float walkSpd, double now, float dt)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.2f, surfaceY + 0.78f, anchorPos.z + anchorFwd.z * 2.2f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        V3 pursuer = anchorPos;
+        float bestDistSq = float.MaxValue;
+        var others = LobbyTracker.GetAllNonBotLatestPoses(now, 5.0);
+        for (int i = 0; i < others.Count; i++)
+        {
+            var o = others[i].Pose.BodyPos;
+            float dx = o.x - rootPos.x, dz = o.z - rootPos.z;
+            float d2 = dx * dx + dz * dz;
+            if (d2 < bestDistSq) { bestDistSq = d2; pursuer = o; }
+        }
+
+        float awayX = rootPos.x - pursuer.x;
+        float awayZ = rootPos.z - pursuer.z;
+        float len = (float)Math.Sqrt(awayX * awayX + awayZ * awayZ);
+        if (len < 0.05f) { awayX = anchorFwd.x; awayZ = anchorFwd.z; len = 1f; }
+        awayX /= len; awayZ /= len;
+
+        // Lateral juke weave so evasion looks playful and lively
+        float juke = (float)Math.Sin(now * 2.1) * 0.55f;
+        float dirX = awayX - awayZ * juke;
+        float dirZ = awayZ + awayX * juke;
+        V3 evadeGoal = new(rootPos.x + dirX * 4.5f, surfaceY + 0.86f, rootPos.z + dirZ * 4.5f);
+
+        int savedGait = s.bipedalGait;
+        var runState = s.ShallowCopy();
+        runState.bipedalGait = savedGait == 0 ? 2 : savedGait; // default to Sprint when evading!
+        UpdateBipedalMonke(runState, active, evadeGoal, anchorFwd, surfaceY, joyOnly: false, default, 0f, false, Math.Max(walkSpd, 6.2f), now, dt, aiMode: false);
+    }
+
+    // Mode 85: Scaled Bipedal Monke (Assembles ALL bots into ONE count-scaled giant)
+
+    private void UpdateScaledBipedalMonke(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, float turnX = 0f)
+    {
+        int k = active.Count;
+        if (k <= 2)
+        {
+            UpdateBipedalMonke(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, now, dt, aiMode: false, turnX: turnX);
+            return;
+        }
+
+        ComputeBipedalGaitParams(s.bipedalGait, now,
+            out float gSpeed, out float gPhase, out float gStrideZ, out float gLiftY,
+            out float gBobY, out float gCrouch, out float gJumpY, out float gLean, out bool gSit);
+
+        float scale = Math.Clamp((float)Math.Sqrt(k / 2.0), 1.0f, 3.2f);
+        float scaledStrideZ = gStrideZ * Math.Clamp(0.85f + 0.35f * scale, 1.0f, 2.2f);
+        float scaledLiftY = gLiftY * Math.Clamp(0.85f + 0.25f * scale, 1.0f, 1.8f);
+        float scaledBobY = gBobY * Math.Clamp(0.85f + 0.25f * scale, 1.0f, 1.8f);
+        float scaledCrouch = Math.Min(0.42f, gCrouch * Math.Clamp(scale * 0.75f, 1.0f, 1.6f));
+        float scaledJumpY = gJumpY * Math.Clamp(0.85f + 0.35f * scale, 1.0f, 2.0f);
+        float hipWidth = 0.22f * scale;
+        float shoulderWidth = 0.42f * scale;
+        float stopDist = 1.55f + 0.45f * (scale - 1f);
+
+        float rigSc = EffectiveRigScale(s);
+        float refSurfY = SampleSlotSurfaceY(s, active[k - 1].Slot, surfaceY);
+        float baseLegTorsoY = Math.Max(refSurfY + 0.40f * rigSc, refSurfY + (0.78f - scaledCrouch + scaledJumpY) * rigSc);
+
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.2f, baseLegTorsoY, anchorPos.z + anchorFwd.z * 2.2f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        phase += dt * 1.45f;
+        if (gSit)
+        {
+            moveBlend = Math.Max(0f, moveBlend - dt * 5.0f);
+            rootPos = new V3(rootPos.x, baseLegTorsoY, rootPos.z);
+        }
+        else
+        {
+            SteerGroundRoot(anchorPos, baseLegTorsoY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * gSpeed, dt, stopDist: 1.55f, slither: false, turnX: turnX);
+            if (!joyOnly && moveBlend < 0.08f)
+            {
+                V3 toTarget = new(anchorPos.x - rootPos.x, 0f, anchorPos.z - rootPos.z);
+                if (toTarget.x * toTarget.x + toTarget.z * toTarget.z > 0.04f)
+                    rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(toTarget), 1f - (float)Math.Exp(-5.5 * dt));
+            }
+        }
+
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+
+        float wPhase = movePhase * gPhase;
+        float amp = gSit ? 0f : moveBlend;
+        float sinW = (float)Math.Sin(wPhase);
+        float cosW = (float)Math.Cos(wPhase);
+        float walkBob = (Math.Abs(cosW) * gBobY - Math.Abs(sinW) * 0.045f) * amp;
+        float hipSway = cosW * 0.045f * amp;
+        float breathe = (float)Math.Sin(phase * 1.6f) * 0.014f * (1f - amp * 0.55f);
+        float torsoTwist = sinW * (gLean > 14f ? 10.5f : 7.0f) * amp;
+        float walkLean = gSit ? gLean : (gCrouch > 0.1f ? gLean : gLean * amp);
+
+        float wx = rootPos.x + right.x * hipSway;
+        float wz = rootPos.z + right.z * hipSway;
+        float legBaseY = baseLegTorsoY + walkBob * rigSc;
+        float stanceFootY = Math.Clamp((legBaseY - (refSurfY + 0.04f * rigSc)) / rigSc, 0.30f, 0.76f);
+        float lLiftRaw = Math.Max(0f, cosW);
+        float lLiftFrac = lLiftRaw > 0f ? (float)Math.Pow(lLiftRaw, 0.75) : 0f;
+        float rLiftRaw = Math.Max(0f, -cosW);
+        float rLiftFrac = rLiftRaw > 0f ? (float)Math.Pow(rLiftRaw, 0.75) : 0f;
+        float lLift = lLiftFrac * gLiftY * amp;
+        float rLift = rLiftFrac * gLiftY * amp;
+        float baseFootZ = gSit ? 0.54f : (gCrouch > 0.1f ? 0.18f : 0.04f);
+        float lStrideZ = baseFootZ + sinW * gStrideZ * amp;
+        float rStrideZ = baseFootZ - sinW * gStrideZ * amp;
+
+        // Same silhouette as Bipedal Monke, stacking ALL extra bots (k - 2) tightly in the middle torso column!
+        // Bottom upside-down leg bot (rank = k - 1, hidden backwards head)
+        Q4 legRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(walkLean * 0.45f, rootYaw - torsoTwist * 0.5f, -cosW * 2.5f * amp), flipZ));
+        slotPoses[active[k - 1].Slot] = new BotFormationPose
+        {
+            Valid = true,
+            Pos = new V3(wx, legBaseY, wz),
+            BodyRot = legRot,
+            HeadRot = HiddenBackwardsHeadRot,
+            LHandPos = new V3(-0.16f, Math.Max(0.26f, stanceFootY - rLift), rStrideZ),
+            LHandRot = ComputeBipedalFootRot(legRot, fwd, right, isLeftHandBone: true, gSit ? -35f : (sinW * 20f * rLiftFrac * amp)),
+            RHandPos = new V3(0.16f, Math.Max(0.26f, stanceFootY - lLift), lStrideZ),
+            RHandRot = ComputeBipedalFootRot(legRot, fwd, right, isLeftHandBone: false, gSit ? -35f : (-sinW * 20f * lLiftFrac * amp)),
+            HandPosition = 0,
+            Yaw = rootYaw,
+            IsLowerLimbRole = true
+        };
+
+        // Stacked middle torso bots (ranks 1.. k - 2, hidden backwards heads & tucked arms)
+        float segStep = 0.38f * rigSc;
+        int midCount = k - 2;
+        for (int mIdx = 0; mIdx < midCount; mIdx++)
+        {
+            int rank = k - 2 - mIdx; // rank 1 is highest mid-torso, rank k-2 is right above leg bot
+            float tFrac = (mIdx + 1f) / (midCount + 1f);
+            float leanFwd = (float)Math.Sin(walkLean * 0.45f * Math.PI / 180.0) * ((mIdx + 1) * segStep);
+            Q4 midRot = RigMath.FromUnityEulerDeg(walkLean * (0.5f + 0.45f * tFrac), rootYaw + torsoTwist * tFrac, cosW * 2.4f * amp);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(wx + fwd.x * leanFwd, legBaseY + (mIdx + 1) * segStep + breathe * tFrac * rigSc, wz + fwd.z * leanFwd),
+                BodyRot = midRot,
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.16f, -0.42f, 0.02f),
+                LHandRot = ComputeBipedalArmHandRot(midRot, fwd, right, isLeftHandBone: true, 0f),
+                RHandPos = new V3(0.16f, -0.42f, 0.02f),
+                RHandRot = ComputeBipedalArmHandRot(midRot, fwd, right, isLeftHandBone: false, 0f),
+                Yaw = rootYaw,
+                IsLowerLimbRole = true
+            };
+        }
+
+        // Top head & counter-swinging long arms bot (rank = 0)
+        float topY = legBaseY + (k - 1) * segStep + 0.03f * rigSc + breathe * rigSc;
+        float topLeanFwd = (float)Math.Sin(walkLean * 0.45f * Math.PI / 180.0) * ((k - 1) * segStep);
+        float armSwingZ = gStrideZ * 0.95f;
+        float lSwing = -sinW * amp;
+        float rSwing = sinW * amp;
+        Q4 topRot = RigMath.FromUnityEulerDeg(walkLean, rootYaw + torsoTwist, cosW * 3.0f * amp);
+        slotPoses[active[0].Slot] = new BotFormationPose
+        {
+            Valid = true,
+            Pos = new V3(wx + fwd.x * topLeanFwd, topY, wz + fwd.z * topLeanFwd),
+            BodyRot = topRot,
+            HeadRot = RigMath.FromUnityEulerDeg(-2f + breathe * 90f, (float)Math.Sin(phase * 0.9f) * 10f, 0f),
+            LHandPos = gSit ? new V3(-0.28f, -0.34f + breathe, 0.24f) : new V3(-0.26f - Math.Abs(lSwing) * 0.03f, -0.58f + Math.Abs(lSwing) * 0.10f + Math.Max(0f, lSwing) * 0.06f + breathe, 0.04f + lSwing * armSwingZ),
+            LHandRot = gSit ? ComputeBipedalArmHandRot(topRot, fwd, right, isLeftHandBone: true, 28f) : ComputeBipedalArmHandRot(topRot, fwd, right, isLeftHandBone: true, lSwing * 32f),
+            RHandPos = gSit ? new V3(0.28f, -0.34f + breathe, 0.24f) : new V3(0.26f + Math.Abs(rSwing) * 0.03f, -0.58f + Math.Abs(rSwing) * 0.10f + Math.Max(0f, rSwing) * 0.06f + breathe, 0.04f + rSwing * armSwingZ),
+            RHandRot = gSit ? ComputeBipedalArmHandRot(topRot, fwd, right, isLeftHandBone: false, 28f) : ComputeBipedalArmHandRot(topRot, fwd, right, isLeftHandBone: false, rSwing * 32f),
+            Yaw = rootYaw
+        };
+    }
+
+    // Mode 86: Rideable King Kong (Count-scaled giant bipedal + shoulder ride seat)
+
+    private void UpdateRideableKingKong(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, float turnX = 0f)
+    {
+        UpdateScaledBipedalMonke(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, now, dt, turnX: turnX);
+        if (active.Count == 0) return;
+
+        int seatSlot = active[0].Slot;
+        float bestY = float.MinValue;
+        for (int i = 0; i < active.Count; i++)
+        {
+            if (slotPoses.TryGetValue(active[i].Slot, out var p) && p.Valid && p.Pos.y > bestY)
+            {
+                bestY = p.Pos.y;
+                seatSlot = active[i].Slot;
+            }
+        }
+        if (slotPoses.TryGetValue(seatSlot, out var seatPose))
+        {
+            seatPose.RHandPos = new V3(0.42f, 0.14f, 0.12f);
+            seatPose.RHandRot = RigMath.Identity;
+            seatPose.HandPosition = HandClosedRight;
+            seatPose.RideRightGrabbable = true;
+            slotPoses[seatSlot] = seatPose;
+        }
+    }
+
+    // Mode 87: Flying Wing / Jet Pack (Attaches directly behind player; BarkFly)
+
+    private void UpdateFlyingWingJetpack(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, double now)
+    {
+        int k = active.Count;
+        if (k == 0) return;
+        V3 fwd = NormFlat(anchorFwd);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        float yaw = YawDegFrom(fwd);
+        float flapDeg = (float)Math.Sin(now * 8.5) * 28f;
+
+        if (k == 1)
+        {
+            float flap = (float)Math.Sin(now * 8.5) * 0.18f;
+            slotPoses[active[0].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(anchorPos.x - fwd.x * 0.42f, anchorPos.y + 0.08f, anchorPos.z - fwd.z * 0.42f),
+                BodyRot = RigMath.FromUnityEulerDeg(10f, yaw, 0f),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.68f, 0.12f + flap, -0.18f),
+                LHandRot = RigMath.FromUnityEulerDeg(0f, 0f, 35f + flapDeg),
+                RHandPos = new V3(0.68f, 0.12f + flap, -0.18f),
+                RHandRot = RigMath.FromUnityEulerDeg(0f, 0f, -35f - flapDeg),
+                Yaw = yaw
+            };
+            return;
+        }
+
+        int idx = 0;
+        if (k >= 5)
+        {
+            slotPoses[active[idx++].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(anchorPos.x - fwd.x * 0.40f, anchorPos.y + 0.04f, anchorPos.z - fwd.z * 0.40f),
+                BodyRot = RigMath.FromUnityEulerDeg(14f, yaw, 0f),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.22f, -0.45f, -0.10f),
+                LHandRot = RigMath.FromUnityEulerDeg(-15f, 0f, 0f),
+                RHandPos = new V3(0.22f, -0.45f, -0.10f),
+                RHandRot = RigMath.FromUnityEulerDeg(-15f, 0f, 0f),
+                Yaw = yaw
+            };
+        }
+
+        int wingTotal = k - idx;
+        for (int w = 0; w < wingTotal; w++)
+        {
+            bool isLeft = (w % 2) == 0;
+            int tier = w / 2;
+            float sideSign = isLeft ? -1f : 1f;
+            float wingSpan = 0.52f + tier * 0.48f;
+            float sweepBack = -0.35f - tier * 0.18f;
+            float flapWave = (float)Math.Sin(now * 8.5 - tier * 0.45);
+            float flapY = flapWave * (0.28f + tier * 0.12f);
+            float bankRoll = sideSign * (-flapWave * 28f - 10f);
+
+            slotPoses[active[idx++].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(
+                    anchorPos.x + right.x * (sideSign * wingSpan) + fwd.x * sweepBack,
+                    anchorPos.y + 0.16f + tier * 0.06f + flapY,
+                    anchorPos.z + right.z * (sideSign * wingSpan) + fwd.z * sweepBack),
+                BodyRot = FaceDownYawRot(yaw, pitchBiasDeg: 18f, rollDeg: bankRoll),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.32f, 0f, -0.22f),
+                LHandRot = RigMath.Identity,
+                RHandPos = new V3(0.32f, 0f, -0.22f),
+                RHandRot = RigMath.Identity,
+                Yaw = yaw
+            };
+        }
+    }
+
+    // Mode 88: Count-Scaled Giant Spider / Hydra (Follow + Joystick)
+
+    private void UpdateScaledSpiderHydra(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, float turnX = 0f)
+    {
+        int k = active.Count;
+        if (k == 0) return;
+
+        float scale = Math.Clamp((float)Math.Sqrt(k / 3.0), 1.0f, 2.6f);
+        float baseY = surfaceY + 0.62f;
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * (2.4f + 0.4f * (scale - 1f)), baseY, anchorPos.z + anchorFwd.z * (2.4f + 0.4f * (scale - 1f)));
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        phase += dt * 2.2f;
+        SteerGroundRoot(anchorPos, baseY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 0.92f, dt, stopDist: 1.85f + 0.4f * (scale - 1f), slither: false, turnX: turnX);
+        if (!joyOnly && moveBlend < 0.08f)
+        {
+            V3 toTarget = new(anchorPos.x - rootPos.x, 0f, anchorPos.z - rootPos.z);
+            if (toTarget.x * toTarget.x + toTarget.z * toTarget.z > 0.04f)
+                rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(toTarget), 1f - (float)Math.Exp(-5.5 * dt));
+        }
+
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        float amp = Math.Max(0.18f, moveBlend);
+
+        int headCount, bodyCount, legCount;
+        if (k <= 3)
+        {
+            bodyCount = 1;
+            headCount = k - 1;
+            legCount = 0;
+        }
+        else
+        {
+            headCount = Math.Clamp(k / 3, 1, 5);
+            bodyCount = k >= 10 ? 2 : 1;
+            legCount = k - headCount - bodyCount;
+        }
+
+        int rank = 0;
+        // Central thorax/abdomen
+        for (int b = 0; b < bodyCount; b++)
+        {
+            float bOff = -b * 0.72f;
+            float bob = (float)Math.Sin(phase * 2.0f + b) * 0.05f * amp;
+            slotPoses[active[rank++].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + fwd.x * bOff, rootPos.y + bob, rootPos.z + fwd.z * bOff),
+                BodyRot = FaceDownYawRot(rootYaw, pitchBiasDeg: 0f, rollDeg: (float)Math.Sin(phase + b) * 4f * amp),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.34f, -0.25f, 0.25f),
+                LHandRot = RigMath.Identity,
+                RHandPos = new V3(0.34f, -0.25f, 0.25f),
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw
+            };
+        }
+
+        // Elevated sinuous hydra heads
+        for (int h = 0; h < headCount; h++)
+        {
+            float spread = headCount > 1 ? (h - (headCount - 1) * 0.5f) * 0.62f : 0f;
+            float swayX = (float)Math.Sin(phase * 1.9f + h * 1.4f) * 0.22f;
+            float strikeZ = (float)Math.Cos(phase * 2.3f + h * 1.7f) * 0.20f;
+            float headLift = 0.58f + (headCount - Math.Abs(h - (headCount - 1) * 0.5f)) * 0.14f + (float)Math.Sin(phase * 1.6f + h) * 0.12f;
+            float hYaw = rootYaw + (h - (headCount - 1) * 0.5f) * 14f + swayX * 35f;
+
+            slotPoses[active[rank++].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(
+                    rootPos.x + right.x * (spread + swayX) + fwd.x * (0.78f + strikeZ),
+                    rootPos.y + headLift,
+                    rootPos.z + right.z * (spread + swayX) + fwd.z * (0.78f + strikeZ)),
+                BodyRot = RigMath.FromUnityEulerDeg(22f, hYaw, swayX * 18f),
+                HeadRot = RigMath.FromUnityEulerDeg(-18f, swayX * 40f, 0f),
+                LHandPos = new V3(-0.22f, -0.18f, 0.40f),
+                LHandRot = RigMath.FromUnityEulerDeg(-25f, 0f, 0f),
+                RHandPos = new V3(0.22f, -0.18f, 0.40f),
+                RHandRot = RigMath.FromUnityEulerDeg(-25f, 0f, 0f),
+                Yaw = hYaw
+            };
+        }
+
+        // Articulated crawling spider legs in alternating tripod wave gait
+        for (int l = 0; l < legCount; l++)
+        {
+            bool isLeft = (l % 2) == 0;
+            int pairIdx = l / 2;
+            int totalPairs = Math.Max(1, (legCount + 1) / 2);
+            float sideSign = isLeft ? -1f : 1f;
+            float rowZ = (totalPairs > 1 ? (0.55f - pairIdx * (1.5f / (totalPairs - 1))) : 0f);
+            float legSpan = 0.85f + (pairIdx % 2) * 0.25f + 0.12f * (scale - 1f);
+            float gaitPhase = movePhase * 2.8f + pairIdx * 1.1f + (isLeft ? 0f : (float)Math.PI);
+            float stepLift = Math.Max(0f, (float)Math.Sin(gaitPhase)) * 0.26f * amp;
+            float stepFwd = (float)Math.Cos(gaitPhase) * 0.24f * amp;
+            float legSurfY = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+
+            slotPoses[active[rank++].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(
+                    rootPos.x + right.x * (sideSign * legSpan) + fwd.x * (rowZ + stepFwd),
+                    legSurfY + 0.34f + stepLift,
+                    rootPos.z + right.z * (sideSign * legSpan) + fwd.z * (rowZ + stepFwd)),
+                BodyRot = RigMath.FromUnityEulerDeg(0f, rootYaw + sideSign * 75f, sideSign * -22f),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.28f, -0.32f, 0.25f),
+                LHandRot = RigMath.Identity,
+                RHandPos = new V3(0.28f, -0.32f, 0.25f),
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 89: Rideable Monke Throne / Royal Chariot (Hovering seat + escorts)
+
+    private void UpdateMonkeThroneChariot(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float standFloorY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, float turnX = 0f)
+    {
+        int k = active.Count;
+        if (k == 0) return;
+
+        float hoverY = standFloorY + 0.70f + (float)Math.Sin(now * 2.2) * 0.08f;
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.2f, hoverY, anchorPos.z + anchorFwd.z * 2.2f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        SteerGroundRoot(anchorPos, hoverY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * 0.95f, dt, stopDist: 1.65f, slither: false, turnX: turnX);
+        if (!joyOnly && moveBlend < 0.08f)
+        {
+            V3 toTarget = new(anchorPos.x - rootPos.x, 0f, anchorPos.z - rootPos.z);
+            if (toTarget.x * toTarget.x + toTarget.z * toTarget.z > 0.04f)
+                rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(toTarget), 1f - (float)Math.Exp(-6.0 * dt));
+        }
+
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        int coreCount = Math.Min(k, 3);
+
+        // Rank 0: Seat Base with closed rideable right hand
+        slotPoses[active[0].Slot] = new BotFormationPose
+        {
+            Valid = true,
+            Pos = new V3(rootPos.x, rootPos.y, rootPos.z),
+            BodyRot = FaceDownYawRot(rootYaw, pitchBiasDeg: 0f, rollDeg: 0f),
+            HeadRot = RigMath.Identity,
+            LHandPos = new V3(-0.34f, 0.14f, 0.20f),
+            LHandRot = RigMath.Identity,
+            RHandPos = new V3(0.0f, 0.22f, 0.36f),
+            RHandRot = RigMath.Identity,
+            Yaw = rootYaw,
+            HandPosition = HandClosedRight,
+            RideRightGrabbable = true
+        };
+
+        // Rank 1: Ornate Backrest
+        if (coreCount >= 2)
+        {
+            slotPoses[active[1].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x - fwd.x * 0.48f, rootPos.y + 0.56f, rootPos.z - fwd.z * 0.48f),
+                BodyRot = RigMath.FromYawDeg(rootYaw),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.42f, 0.18f, 0.30f),
+                LHandRot = RigMath.FromUnityEulerDeg(-15f, 0f, -25f),
+                RHandPos = new V3(0.42f, 0.18f, 0.30f),
+                RHandRot = RigMath.FromUnityEulerDeg(-15f, 0f, 25f),
+                Yaw = rootYaw
+            };
+        }
+
+        // Rank 2: Lower Chariot Carrier / Armrest Support
+        if (coreCount >= 3)
+        {
+            slotPoses[active[2].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x + fwd.x * 0.42f, rootPos.y - 0.16f, rootPos.z + fwd.z * 0.42f),
+                BodyRot = RigMath.FromUnityEulerDeg(-12f, rootYaw, 0f),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.46f, 0.24f, -0.32f),
+                LHandRot = RigMath.Identity,
+                RHandPos = new V3(0.46f, 0.24f, -0.32f),
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw
+            };
+        }
+
+        // Remaining bots: Royal Escort Guards flanking left/right/ahead with salute poses
+        int escortCount = k - coreCount;
+        for (int e = 0; e < escortCount; e++)
+        {
+            int rank = coreCount + e;
+            float side = (e % 2 == 0) ? -1f : 1f;
+            int row = e / 2;
+            float fwdOff = row == 0 ? 1.15f : (0.55f - row * 0.95f);
+            float latOff = side * (1.28f + (row % 2) * 0.38f);
+            float bob = (float)Math.Sin(now * 3.0 + e * 0.9) * 0.08f;
+
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(
+                    rootPos.x + fwd.x * fwdOff + right.x * latOff,
+                    rootPos.y + 0.08f + bob,
+                    rootPos.z + fwd.z * fwdOff + right.z * latOff),
+                BodyRot = RigMath.FromYawDeg(rootYaw),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.28f, -0.22f, 0.20f),
+                LHandRot = RigMath.Identity,
+                RHandPos = new V3(0.24f, 0.34f, 0.26f),
+                RHandRot = RigMath.FromUnityEulerDeg(-45f, -20f, 0f),
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 90: Bot Trampoline / Launch Pad (Flat circle locked hands + bounce flex)
+
+    private void UpdateBotTrampolinePad(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, double now)
+    {
+        int k = active.Count;
+        if (k == 0) return;
+
+        float padY = surfaceY + 0.14f;
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.2f, padY, anchorPos.z + anchorFwd.z * 2.2f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        float radius = k <= 1 ? 0f : Math.Clamp(0.55f + k * 0.09f, 0.65f, 1.45f);
+        float flex = (float)Math.Sin(now * 5.2) * 0.055f;
+
+        for (int i = 0; i < k; i++)
+        {
+            float ang = (float)(Math.PI * 2.0 * i / Math.Max(1, k));
+            float px = rootPos.x + (float)Math.Cos(ang) * radius;
+            float pz = rootPos.z + (float)Math.Sin(ang) * radius;
+            float faceInYaw = k <= 1 ? rootYaw : YawDegFrom(new V3(rootPos.x - px, 0f, rootPos.z - pz));
+
+            slotPoses[active[i].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(px, padY + flex, pz),
+                BodyRot = FaceDownYawRot(faceInYaw, pitchBiasDeg: 0f, rollDeg: 0f),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.24f, 0.10f, 0.56f),
+                LHandRot = RigMath.FromUnityEulerDeg(-10f, 15f, 0f),
+                RHandPos = new V3(0.24f, 0.10f, 0.56f),
+                RHandRot = RigMath.FromUnityEulerDeg(-10f, -15f, 0f),
+                Yaw = faceInYaw
+            };
+        }
+    }
+
+    // Mode 91: Bipedal Fight Club (Two 2-bot bipedal monkes box + cheering crowd)
+
+    private void UpdateBipedalFightClub(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, double now, float dt)
+    {
+        int k = active.Count;
+        if (k == 0) return;
+
+        float rigSc = EffectiveRigScale(s);
+        float legY = surfaceY + 0.78f * rigSc;
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.6f, legY, anchorPos.z + anchorFwd.z * 2.6f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        phase += dt * 3.8f;
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+
+        float bout = (float)Math.Sin(phase * 0.9f);
+        float aPunch = Math.Max(0f, (float)Math.Sin(phase * 2.4f));
+        float bPunch = Math.Max(0f, (float)Math.Sin(phase * 2.4f + Math.PI));
+
+        void PlaceFighterBoxer(int topSlot, int legSlot, bool isA, float sideSign, float punch, float enemyPunch)
+        {
+            float yaw = YawDegFrom(new V3(-right.x * sideSign, 0f, -right.z * sideSign));
+            V3 fFwd = ForwardFromYaw(yaw);
+            V3 fRight = new(fFwd.z, 0f, -fFwd.x);
+            float bounce = Math.Abs((float)Math.Sin(phase * 1.8f + (isA ? 0f : 1.5f))) * 0.08f;
+            float sway = (isA ? bout : -bout) * 0.14f;
+            float fx = rootPos.x + right.x * (sideSign * 0.72f) + fFwd.x * (punch * 0.14f - enemyPunch * 0.10f) + fwd.x * sway;
+            float fz = rootPos.z + right.z * (sideSign * 0.72f) + fFwd.z * (punch * 0.14f - enemyPunch * 0.10f) + fwd.z * sway;
+            float footW = (float)Math.Sin(phase * 2.0f + (isA ? 0f : 2.1f));
+
+            if (legSlot >= 0)
+            {
+                Q4 legRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(enemyPunch * -8f, yaw, 0f), flipZ));
+                slotPoses[legSlot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(fx, legY + bounce, fz),
+                    BodyRot = legRot,
+                    HeadRot = HiddenBackwardsHeadRot,
+                    LHandPos = new V3(-0.16f, 0.74f, 0.04f - footW * 0.18f),
+                    LHandRot = ComputeBipedalFootRot(legRot, fFwd, fRight, isLeftHandBone: true, footW * 12f),
+                    RHandPos = new V3(0.16f, 0.74f, 0.04f + footW * 0.18f),
+                    RHandRot = ComputeBipedalFootRot(legRot, fFwd, fRight, isLeftHandBone: false, -footW * 12f),
+                    HandPosition = 0,
+                    Yaw = yaw,
+                    IsLowerLimbRole = true
+                };
+            }
+
+            float topY = legSlot >= 0 ? (legY + 0.41f * rigSc + bounce * rigSc) : (surfaceY + StandingRigHeight * rigSc + bounce * rigSc);
+            float twist = (punch - enemyPunch * 0.5f) * 26f * (isA ? 1f : -1f);
+            bool jabLeft = Math.Sin(phase * 1.2f + (isA ? 0f : 1.0f)) >= 0.0;
+            V3 lHand = jabLeft
+                ? new V3(-0.16f, 0.08f, 0.34f + punch * 0.48f)
+                : new V3(-0.22f, 0.14f, 0.32f);
+            V3 rHand = !jabLeft
+                ? new V3(0.16f, 0.08f, 0.34f + punch * 0.48f)
+                : new V3(0.22f, 0.14f, 0.32f);
+
+            slotPoses[topSlot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(fx, topY, fz),
+                BodyRot = RigMath.FromUnityEulerDeg(punch * 16f - enemyPunch * 12f, yaw + twist, sway * 18f),
+                HeadRot = RigMath.FromUnityEulerDeg(enemyPunch * -15f, -twist * 0.5f, sway * 35f),
+                LHandPos = lHand,
+                LHandRot = RigMath.FromUnityEulerDeg(-15f, 0f, 0f),
+                RHandPos = rHand,
+                RHandRot = RigMath.FromUnityEulerDeg(-15f, 0f, 0f),
+                Yaw = yaw
+            };
+        }
+
+        if (k >= 4)
+        {
+            PlaceFighterBoxer(active[0].Slot, active[1].Slot, isA: true, sideSign: -1f, punch: aPunch, enemyPunch: bPunch);
+            PlaceFighterBoxer(active[2].Slot, active[3].Slot, isA: false, sideSign: 1f, punch: bPunch, enemyPunch: aPunch);
+
+            int crowdCount = k - 4;
+            for (int c = 0; c < crowdCount; c++)
+            {
+                int rank = 4 + c;
+                float ang = (float)(Math.PI * 2.0 * c / Math.Max(1, crowdCount)) + (float)Math.PI * 0.5f;
+                float cx = rootPos.x + (float)Math.Cos(ang) * 2.4f;
+                float cz = rootPos.z + (float)Math.Sin(ang) * 2.4f;
+                float cYaw = YawDegFrom(new V3(rootPos.x - cx, 0f, rootPos.z - cz));
+                float cheer = Math.Max(0f, (float)Math.Sin(phase * 1.9f + c * 1.3f));
+                float cSurfY = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+
+                slotPoses[active[rank].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(cx, cSurfY + StandingRigHeight + cheer * 0.24f, cz),
+                    BodyRot = RigMath.FromYawDeg(cYaw),
+                    HeadRot = RigMath.FromUnityEulerDeg(-8f * cheer, 0f, 0f),
+                    LHandPos = new V3(-0.32f, 0.28f + cheer * 0.28f, 0.20f),
+                    LHandRot = RigMath.FromUnityEulerDeg(-45f, 0f, 0f),
+                    RHandPos = new V3(0.32f, 0.28f + cheer * 0.28f, 0.20f),
+                    RHandRot = RigMath.FromUnityEulerDeg(-45f, 0f, 0f),
+                    Yaw = cYaw
+                };
+            }
+        }
+        else if (k >= 2)
+        {
+            PlaceFighterBoxer(active[0].Slot, -1, isA: true, sideSign: -1f, punch: aPunch, enemyPunch: bPunch);
+            PlaceFighterBoxer(active[1].Slot, -1, isA: false, sideSign: 1f, punch: bPunch, enemyPunch: aPunch);
+            if (k == 3)
+            {
+                float cSurfY = SampleSlotSurfaceY(s, active[2].Slot, surfaceY);
+                slotPoses[active[2].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x - fwd.x * 1.85f, cSurfY + StandingRigHeight, rootPos.z - fwd.z * 1.85f),
+                    BodyRot = RigMath.FromYawDeg(rootYaw),
+                    HeadRot = RigMath.Identity,
+                    LHandPos = new V3(-0.30f, 0.20f, 0.24f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.30f, 0.20f, 0.24f),
+                    RHandRot = RigMath.Identity,
+                    Yaw = rootYaw
+                };
+            }
+        }
+        else
+        {
+            PlaceFighterBoxer(active[0].Slot, -1, isA: true, sideSign: 0f, punch: aPunch, enemyPunch: bPunch);
+        }
+    }
+
+    // Mode 92: Bipedal Squad Sync (V-formation synced bipedal squad + commander)
+
+    private void UpdateBipedalSquadSync(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, float turnX = 0f)
+    {
+        int k = active.Count;
+        if (k == 0) return;
+
+        ComputeBipedalGaitParams(s.bipedalGait, now,
+            out float gSpeed, out float gPhase, out float gStrideZ, out float gLiftY,
+            out float gBobY, out float gCrouch, out float gJumpY, out float gLean, out bool gSit);
+
+        float rigSc = EffectiveRigScale(s);
+        float baseLegY = Math.Max(surfaceY + 0.40f * rigSc, surfaceY + (0.78f - gCrouch + gJumpY) * rigSc);
+        if (!initialized)
+        {
+            initialized = true;
+            rootPos = new V3(anchorPos.x + anchorFwd.x * 2.4f, baseLegY, anchorPos.z + anchorFwd.z * 2.4f);
+            rootYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        }
+
+        phase += dt * 1.55f;
+        if (gSit)
+        {
+            moveBlend = Math.Max(0f, moveBlend - dt * 5.0f);
+            rootPos = new V3(rootPos.x, baseLegY, rootPos.z);
+        }
+        else
+        {
+            SteerGroundRoot(anchorPos, baseLegY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd * gSpeed, dt, stopDist: 1.75f, slither: false, turnX: turnX);
+            if (!joyOnly && moveBlend < 0.08f)
+            {
+                V3 toTarget = new(anchorPos.x - rootPos.x, 0f, anchorPos.z - rootPos.z);
+                if (toTarget.x * toTarget.x + toTarget.z * toTarget.z > 0.04f)
+                    rootYaw = LerpAngleDeg(rootYaw, YawDegFrom(toTarget), 1f - (float)Math.Exp(-6.0 * dt));
+            }
+        }
+
+        V3 fwd = ForwardFromYaw(rootYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+        float wPhase = movePhase * gPhase;
+        float amp = gSit ? 0f : moveBlend;
+        float sinW = (float)Math.Sin(wPhase);
+        float cosW = (float)Math.Cos(wPhase);
+        float walkBob = (Math.Abs(cosW) * gBobY - Math.Abs(sinW) * 0.045f) * amp;
+        float hipSway = cosW * 0.045f * amp;
+        float walkLean = gSit ? gLean : (gCrouch > 0.1f ? gLean : gLean * amp);
+        float torsoTwist = sinW * 7.5f * amp;
+        float lLiftRaw = Math.Max(0f, cosW);
+        float lLiftFrac = lLiftRaw > 0f ? (float)Math.Pow(lLiftRaw, 0.75) : 0f;
+        float rLiftRaw = Math.Max(0f, -cosW);
+        float rLiftFrac = rLiftRaw > 0f ? (float)Math.Pow(rLiftRaw, 0.75) : 0f;
+        float lLift = lLiftFrac * gLiftY * amp;
+        float rLift = rLiftFrac * gLiftY * amp;
+        float baseFootZ = gSit ? 0.54f : (gCrouch > 0.1f ? 0.18f : 0.04f);
+        float lStrideZ = baseFootZ + sinW * gStrideZ * amp;
+        float rStrideZ = baseFootZ - sinW * gStrideZ * amp;
+
+        void PlaceSyncPair(int topSlot, int legSlot, float lat, float back)
+        {
+            float px = rootPos.x + right.x * (lat + hipSway) + fwd.x * back;
+            float pz = rootPos.z + right.z * (lat + hipSway) + fwd.z * back;
+            float pSurfY = SampleSlotSurfaceY(s, legSlot, surfaceY);
+            float pLegY = Math.Max(pSurfY + 0.40f * rigSc, pSurfY + (0.78f - gCrouch + gJumpY + walkBob) * rigSc);
+            float stanceFootY = Math.Clamp((pLegY - (pSurfY + 0.04f * rigSc)) / rigSc, 0.30f, 0.76f);
+            Q4 legRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(walkLean * 0.45f, rootYaw - torsoTwist * 0.5f, -cosW * 2.5f * amp), flipZ));
+            slotPoses[legSlot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(px, pLegY, pz),
+                BodyRot = legRot,
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.16f, Math.Max(0.26f, stanceFootY - rLift), rStrideZ),
+                LHandRot = ComputeBipedalFootRot(legRot, fwd, right, isLeftHandBone: true, gSit ? -35f : (sinW * 20f * rLiftFrac * amp)),
+                RHandPos = new V3(0.16f, Math.Max(0.26f, stanceFootY - lLift), lStrideZ),
+                RHandRot = ComputeBipedalFootRot(legRot, fwd, right, isLeftHandBone: false, gSit ? -35f : (-sinW * 20f * lLiftFrac * amp)),
+                HandPosition = 0,
+                Yaw = rootYaw,
+                IsLowerLimbRole = true
+            };
+
+            float armSwingZ = gStrideZ * 0.95f;
+            float lSwing = -sinW * amp;
+            float rSwing = sinW * amp;
+            float leanFwdOff = (float)Math.Sin(walkLean * 0.45f * Math.PI / 180.0) * 0.41f * rigSc;
+            Q4 topRot = RigMath.FromUnityEulerDeg(walkLean, rootYaw + torsoTwist, cosW * 3.0f * amp);
+            slotPoses[topSlot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(px + fwd.x * leanFwdOff, pLegY + 0.41f * rigSc, pz + fwd.z * leanFwdOff),
+                BodyRot = topRot,
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.26f - Math.Abs(lSwing) * 0.03f, -0.58f + Math.Abs(lSwing) * 0.10f + Math.Max(0f, lSwing) * 0.06f, 0.04f + lSwing * armSwingZ),
+                LHandRot = ComputeBipedalArmHandRot(topRot, fwd, right, isLeftHandBone: true, lSwing * 32f),
+                RHandPos = new V3(0.26f + Math.Abs(rSwing) * 0.03f, -0.58f + Math.Abs(rSwing) * 0.10f + Math.Max(0f, rSwing) * 0.06f, 0.04f + rSwing * armSwingZ),
+                RHandRot = ComputeBipedalArmHandRot(topRot, fwd, right, isLeftHandBone: false, rSwing * 32f),
+                Yaw = rootYaw
+            };
+        }
+
+        int rank = 0;
+        if (k >= 8)
+        {
+            // 4-bot Mini-Scaled Squad Commander at V-formation apex (ranks 0..3)
+            float cmdSurfY = SampleSlotSurfaceY(s, active[3].Slot, surfaceY);
+            float cmdLegY = Math.Max(cmdSurfY + 0.40f, cmdSurfY + 0.78f - gCrouch + gJumpY + walkBob);
+            float cmdStanceFootY = Math.Clamp(cmdLegY - (cmdSurfY + 0.04f), 0.30f, 0.76f);
+            for (int side = 0; side < 2; side++)
+            {
+                bool isLeft = side == 0;
+                float sgn = isLeft ? -1f : 1f;
+                int legR = isLeft ? 2 : 3;
+                float strideS = isLeft ? lStrideZ : rStrideZ;
+                float liftS = isLeft ? lLift : rLift;
+                float liftFracS = isLeft ? lLiftFrac : rLiftFrac;
+                Q4 legRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(walkLean * 0.35f, rootYaw - torsoTwist * 0.4f, -cosW * 2.0f * amp), flipZ));
+                slotPoses[active[legR].Slot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(rootPos.x + right.x * (sgn * 0.30f) + fwd.x * (strideS * 0.4f), cmdLegY + liftS * 0.25f, rootPos.z + right.z * (sgn * 0.30f) + fwd.z * (strideS * 0.4f)),
+                    BodyRot = legRot,
+                    HeadRot = HiddenBackwardsHeadRot,
+                    LHandPos = new V3(-0.16f, Math.Max(0.26f, cmdStanceFootY - liftS), strideS * 0.65f),
+                    LHandRot = ComputeBipedalFootRot(legRot, fwd, right, isLeftHandBone: true, gSit ? -35f : ((isLeft ? -sinW : sinW) * 20f * liftFracS * amp)),
+                    RHandPos = new V3(0.16f, Math.Max(0.26f, cmdStanceFootY - liftS), strideS * 0.65f),
+                    RHandRot = ComputeBipedalFootRot(legRot, fwd, right, isLeftHandBone: false, gSit ? -35f : ((isLeft ? -sinW : sinW) * 20f * liftFracS * amp)),
+                    HandPosition = 0,
+                    Yaw = rootYaw,
+                    IsLowerLimbRole = true
+                };
+            }
+            // Stacked torso (rank 1) + head/crown (rank 0)
+            slotPoses[active[1].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x, cmdLegY + 0.46f, rootPos.z),
+                BodyRot = RigMath.FromUnityEulerDeg(walkLean * 0.7f, rootYaw + torsoTwist * 0.6f, 0f),
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = new V3(-0.28f, -0.18f, 0.14f),
+                LHandRot = RigMath.Identity,
+                RHandPos = new V3(0.28f, -0.18f, 0.14f),
+                RHandRot = RigMath.Identity,
+                Yaw = rootYaw
+            };
+            float cArmZ = gStrideZ * 0.95f;
+            slotPoses[active[0].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x, cmdLegY + 0.96f, rootPos.z),
+                BodyRot = RigMath.FromUnityEulerDeg(walkLean, rootYaw + torsoTwist, sinW * 3.0f * amp),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.42f, -0.44f, 0.08f - sinW * cArmZ * amp),
+                LHandRot = RigMath.FromUnityEulerDeg(10f + sinW * 24f * amp, 0f, 0f),
+                RHandPos = new V3(0.42f, -0.44f, 0.08f + sinW * cArmZ * amp),
+                RHandRot = RigMath.FromUnityEulerDeg(10f - sinW * 24f * amp, 0f, 0f),
+                Yaw = rootYaw
+            };
+            rank = 4;
+
+            int wingPairs = (k - rank) / 2;
+            for (int w = 0; w < wingPairs; w++)
+            {
+                int wingRow = (w / 2) + 1;
+                float sideSign = (w % 2 == 0) ? -1f : 1f;
+                float lat = sideSign * (1.35f + (wingRow - 1) * 1.15f);
+                float back = -1.25f * wingRow;
+                PlaceSyncPair(active[rank].Slot, active[rank + 1].Slot, lat, back);
+                rank += 2;
+            }
+        }
+        else
+        {
+            int pairCount = k / 2;
+            for (int p = 0; p < pairCount; p++)
+            {
+                if (p == 0)
+                {
+                    PlaceSyncPair(active[rank].Slot, active[rank + 1].Slot, 0f, 0f);
+                }
+                else
+                {
+                    int wingRow = (p + 1) / 2;
+                    float sideSign = (p % 2 == 1) ? -1f : 1f;
+                    float lat = sideSign * (1.25f + (wingRow - 1) * 1.10f);
+                    float back = -1.20f * wingRow;
+                    PlaceSyncPair(active[rank].Slot, active[rank + 1].Slot, lat, back);
+                }
+                rank += 2;
+            }
+        }
+
+        // Odd leftover solo scout marches cleanly behind apex
+        if (rank < k)
+        {
+            float soloSurfY = SampleSlotSurfaceY(s, active[rank].Slot, surfaceY);
+            slotPoses[active[rank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(rootPos.x - fwd.x * 1.5f, soloSurfY + StandingRigHeight - gCrouch * 0.5f + gJumpY, rootPos.z - fwd.z * 1.5f),
+                BodyRot = RigMath.FromYawDeg(rootYaw),
+                HeadRot = RigMath.Identity,
+                LHandPos = new V3(-0.30f, -0.34f, 0.22f - sinW * 0.22f * amp),
+                LHandRot = RigMath.FromUnityEulerDeg(8f + sinW * 16f * amp, 0f, 0f),
+                RHandPos = new V3(0.30f, -0.34f, 0.22f + sinW * 0.22f * amp),
+                RHandRot = RigMath.FromUnityEulerDeg(8f - sinW * 16f * amp, 0f, 0f),
+                Yaw = rootYaw
+            };
+        }
+    }
+
+    // Mode 93: Grabbable Linked Bipedal (6-DOF Grab, Orient & Limb Pose Puppet)
+
+    private static float DistPuppet(V3 a, V3 b)
+    {
+        float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+        return (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    private static V3 ClampPuppetLocalLen(V3 v, float maxLen)
+    {
+        float d2 = v.x * v.x + v.y * v.y + v.z * v.z;
+        if (d2 <= maxLen * maxLen) return v;
+        float k = maxLen / (float)Math.Sqrt(d2);
+        return new V3(v.x * k, v.y * k, v.z * k);
+    }
+
+    private void UpdateGrabbableLinkedBipedal(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY,
+        bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float mud, float turnX, float walkSpd, double now, float dt)
+    {
+        int k = active.Count;
+        if (k == 0) return;
+
+        Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+        if (lastPuppetPoseResetSeq != -1 && s.poseResetSeq != lastPuppetPoseResetSeq)
+        {
+            bipedalPuppets.Clear();
+            puppetGrabbers.Clear();
+        }
+        lastPuppetPoseResetSeq = s.poseResetSeq;
+
+        int pairCount = k / 2;
+        bool hasSolo = (k % 2) == 1;
+        int puppetCount = pairCount + (hasSolo ? 1 : 0);
+
+        while (bipedalPuppets.Count > puppetCount)
+            bipedalPuppets.RemoveAt(bipedalPuppets.Count - 1);
+        while (bipedalPuppets.Count < puppetCount)
+            bipedalPuppets.Add(new LinkedBipedalPuppet());
+
+        V3 right0 = new(anchorFwd.z, 0f, -anchorFwd.x);
+        float spawnYaw = YawDegFrom(new V3(-anchorFwd.x, 0f, -anchorFwd.z));
+        for (int i = 0; i < puppetCount; i++)
+        {
+            bool isSolo = hasSolo && i == puppetCount - 1;
+            var pp = bipedalPuppets[i];
+            if (!pp.Initialized || pp.IsSolo != isSolo)
+            {
+                pp.Initialized = true;
+                pp.IsSolo = isSolo;
+                float latOff = puppetCount > 1 ? (i - (puppetCount - 1) * 0.5f) * 1.25f : 0f;
+                int refSlot = isSolo ? active[k - 1].Slot : active[i * 2 + 1].Slot;
+                float refSurfY = SampleSlotSurfaceY(s, refSlot, surfaceY);
+                float spawnY = isSolo
+                    ? (refSurfY + StandingRigHeight)
+                    : (refSurfY + 0.78f);
+                pp.RootPos = new V3(
+                    anchorPos.x + anchorFwd.x * 1.6f + right0.x * latOff,
+                    spawnY,
+                    anchorPos.z + anchorFwd.z * 1.6f + right0.z * latOff);
+                pp.RootRot = RigMath.FromYawDeg(spawnYaw);
+                pp.HeadRot = RigMath.Identity;
+                V3 pFwd = RigMath.Rotate(pp.RootRot, new V3(0f, 0f, 1f));
+                V3 pRight = RigMath.Rotate(pp.RootRot, new V3(1f, 0f, 0f));
+                pp.TopLPos = new V3(-0.26f, -0.58f, 0.04f);
+                pp.TopLRot = ComputeBipedalArmHandRot(pp.RootRot, pFwd, pRight, isLeftHandBone: true, 0f);
+                pp.TopRPos = new V3(0.26f, -0.58f, 0.04f);
+                pp.TopRRot = ComputeBipedalArmHandRot(pp.RootRot, pFwd, pRight, isLeftHandBone: false, 0f);
+                Q4 legBodyRot = RigMath.Normalize(RigMath.Mul(pp.RootRot, flipZ));
+                pp.LegLPos = new V3(-0.16f, 0.74f, 0.04f);
+                pp.LegLRot = ComputeBipedalFootRot(legBodyRot, pFwd, pRight, isLeftHandBone: true, 0f);
+                pp.LegRPos = new V3(0.16f, 0.74f, 0.04f);
+                pp.LegRRot = ComputeBipedalFootRot(legBodyRot, pFwd, pRight, isLeftHandBone: false, 0f);
+            }
+        }
+
+        // Gather active grabber hand pairs (Priority A: local VR hands, B: remote grabbers, C: target fallback)
+        var grabInputs = new List<(int Key, V3 LPos, Q4 LRot, bool LGrip, V3 RPos, Q4 RRot, bool RGrip)>();
+        var activeKeys = new HashSet<int>();
+        if (s.vrHandsValid)
+        {
+            grabInputs.Add((0, s.vrLHandPos, RigMath.Normalize(s.vrLHandRot), s.vrLeftGrab, s.vrRHandPos, RigMath.Normalize(s.vrRHandRot), s.vrRightGrab));
+            activeKeys.Add(0);
+        }
+        if (s.allowOthersGrab && s.remoteGrabbers != null)
+        {
+            for (int i = 0; i < s.remoteGrabbers.Length; i++)
+            {
+                var rp = s.remoteGrabbers[i];
+                if (rp == null || rp.actorNr <= 0 || activeKeys.Contains(rp.actorNr)) continue;
+                if (s.vrHandsValid && s.localActorNr > 0 && rp.actorNr == s.localActorNr) continue;
+                grabInputs.Add((rp.actorNr, rp.lPos, RigMath.Normalize(rp.lRot), rp.leftGrab, rp.rPos, RigMath.Normalize(rp.rRot), rp.rightGrab));
+                activeKeys.Add(rp.actorNr);
+            }
+        }
+        if (!s.vrHandsValid &&
+            (s.targetActor > 0 || !string.IsNullOrEmpty(s.targetName) || s.targetAuto) &&
+            LobbyTracker.TryResolveTarget(s.targetActor, s.targetName, s.targetAuto, now, 0f, out var tPose, out int tActor) &&
+            tActor > 0 && !activeKeys.Contains(tActor))
+        {
+            V3 tLPos = BotPosePhysics.LocalToWorldPos(tPose.BodyPos, tPose.BodyRot, tPose.LHandPos);
+            Q4 tLRot = RigMath.Normalize(RigMath.Mul(tPose.BodyRot, tPose.LHandRot));
+            V3 tRPos = BotPosePhysics.LocalToWorldPos(tPose.BodyPos, tPose.BodyRot, tPose.RHandPos);
+            Q4 tRRot = RigMath.Normalize(RigMath.Mul(tPose.BodyRot, tPose.RHandRot));
+            bool lG = BotPosePhysics.GetLeftGripDigit(tPose.HandPosition) >= 5;
+            bool rG = BotPosePhysics.GetRightGripDigit(tPose.HandPosition) >= 5;
+            grabInputs.Add((tActor, tLPos, tLRot, lG, tRPos, tRRot, rG));
+            activeKeys.Add(tActor);
+        }
+
+        if (puppetGrabbers.Count > activeKeys.Count)
+        {
+            var stale = new List<int>();
+            foreach (int key in puppetGrabbers.Keys)
+                if (!activeKeys.Contains(key)) stale.Add(key);
+            for (int i = 0; i < stale.Count; i++)
+                puppetGrabbers.Remove(stale[i]);
+        }
+
+        void UpdateHandAcquireOrRelease(PuppetGrabberState gs, PuppetHandHold hold, PuppetHandHold other, V3 handPos, Q4 handRot, bool grip)
+        {
+            if (hold.HasPrev && dt > 1e-4f)
+            {
+                V3 rawV = new(
+                    (handPos.x - hold.PrevPos.x) / dt,
+                    (handPos.y - hold.PrevPos.y) / dt,
+                    (handPos.z - hold.PrevPos.z) / dt);
+                float rm = (float)Math.Sqrt(rawV.x * rawV.x + rawV.y * rawV.y + rawV.z * rawV.z);
+                if (rm > 28f)
+                {
+                    float sc = 28f / rm;
+                    rawV = new V3(rawV.x * sc, rawV.y * sc, rawV.z * sc);
+                }
+                hold.SmoothedVel = new V3(
+                    hold.SmoothedVel.x * 0.45f + rawV.x * 0.55f,
+                    hold.SmoothedVel.y * 0.45f + rawV.y * 0.55f,
+                    hold.SmoothedVel.z * 0.45f + rawV.z * 0.55f);
+            }
+            else
+            {
+                hold.SmoothedVel = default;
+            }
+            hold.PrevPos = handPos;
+            hold.HasPrev = true;
+
+            if (!grip)
+            {
+                if (hold.Kind != PuppetHoldKind.None)
+                {
+                    int releasedIdx = hold.PuppetIdx;
+                    bool wasBody = hold.Kind == PuppetHoldKind.Body;
+                    V3 relVel = hold.SmoothedVel;
+                    hold.Kind = PuppetHoldKind.None;
+                    hold.PuppetIdx = -1;
+                    if (gs.TwoHandBodyActive)
+                    {
+                        gs.TwoHandBodyActive = false;
+                        gs.TwoHandPuppetIdx = -1;
+                    }
+                    if (wasBody && releasedIdx >= 0 && releasedIdx < bipedalPuppets.Count &&
+                        !(other.Kind == PuppetHoldKind.Body && other.PuppetIdx == releasedIdx))
+                    {
+                        var ppRel = bipedalPuppets[releasedIdx];
+                        float spd = (float)Math.Sqrt(relVel.x * relVel.x + relVel.y * relVel.y + relVel.z * relVel.z);
+                        if (s.throwPhysics && spd >= 1.2f)
+                        {
+                            float str = Math.Clamp(s.throwStrength <= 0.05f ? 1.0f : s.throwStrength, 0.25f, 4.0f);
+                            V3 v = new(relVel.x * str, relVel.y * str, relVel.z * str);
+                            float vm = (float)Math.Sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+                            if (vm > 28f)
+                            {
+                                float sc = 28f / vm;
+                                v = new V3(v.x * sc, v.y * sc, v.z * sc);
+                            }
+                            ppRel.Velocity = v;
+                            ppRel.AngVel = new V3(Math.Clamp(v.z * 0.4f, -4f, 4f), Math.Clamp(v.x * 0.35f, -4f, 4f), Math.Clamp(-v.x * 0.25f, -4f, 4f));
+                            ppRel.PhysicsActive = true;
+                            ppRel.Settled = false;
+                        }
+                        else
+                        {
+                            ppRel.PhysicsActive = false;
+                            ppRel.Velocity = default;
+                            ppRel.AngVel = default;
+                        }
+                    }
+                }
+                return;
+            }
+            if (hold.Kind != PuppetHoldKind.None)
+            {
+                if (hold.PuppetIdx < 0 || hold.PuppetIdx >= bipedalPuppets.Count)
+                {
+                    hold.Kind = PuppetHoldKind.None;
+                    hold.PuppetIdx = -1;
+                }
+                else
+                {
+                    return;
+                }
+            }
+
+            const float BodyRadius = 0.72f;
+            const float LimbRadius = 0.26f;
+            int bestBodyIdx = -1;
+            float bestBodyDist = BodyRadius;
+            int bestLimbIdx = -1;
+            PuppetHoldKind bestLimbKind = PuppetHoldKind.None;
+            float bestLimbDist = LimbRadius;
+
+            for (int i = 0; i < bipedalPuppets.Count; i++)
+            {
+                var pp = bipedalPuppets[i];
+                V3 topPos = pp.IsSolo ? pp.RootPos : BotPosePhysics.LocalToWorldPos(pp.RootPos, pp.RootRot, new V3(0f, 0.41f, 0f));
+                V3 waistPos = pp.IsSolo ? pp.RootPos : BotPosePhysics.LocalToWorldPos(pp.RootPos, pp.RootRot, new V3(0f, 0.205f, 0f));
+                float bd = Math.Min(DistPuppet(handPos, pp.RootPos), Math.Min(DistPuppet(handPos, waistPos), DistPuppet(handPos, topPos)));
+                if (bd < bestBodyDist)
+                {
+                    bestBodyDist = bd;
+                    bestBodyIdx = i;
+                }
+
+                void CheckLimb(PuppetHoldKind kind, V3 worldPt)
+                {
+                    float ld = DistPuppet(handPos, worldPt);
+                    if (ld < bestLimbDist)
+                    {
+                        bestLimbDist = ld;
+                        bestLimbIdx = i;
+                        bestLimbKind = kind;
+                    }
+                }
+
+                CheckLimb(PuppetHoldKind.UpperLeftHand, BotPosePhysics.LocalToWorldPos(topPos, pp.RootRot, pp.TopLPos));
+                CheckLimb(PuppetHoldKind.UpperRightHand, BotPosePhysics.LocalToWorldPos(topPos, pp.RootRot, pp.TopRPos));
+                CheckLimb(PuppetHoldKind.Head, BotPosePhysics.LocalToWorldPos(topPos, pp.RootRot, new V3(0f, 0.22f, 0f)));
+                if (!pp.IsSolo)
+                {
+                    Q4 legRot = RigMath.Normalize(RigMath.Mul(pp.RootRot, flipZ));
+                    CheckLimb(PuppetHoldKind.LowerLeftFoot, BotPosePhysics.LocalToWorldPos(pp.RootPos, legRot, pp.LegRPos));
+                    CheckLimb(PuppetHoldKind.LowerRightFoot, BotPosePhysics.LocalToWorldPos(pp.RootPos, legRot, pp.LegLPos));
+                }
+            }
+
+            // Pick limb/head only if clearly closer than body (0.72x bias); otherwise grab the rigid linked body.
+            if (bestLimbIdx >= 0 && (bestBodyIdx < 0 || bestLimbDist <= bestBodyDist * 0.72f))
+            {
+                var pp = bipedalPuppets[bestLimbIdx];
+                hold.Kind = bestLimbKind;
+                hold.PuppetIdx = bestLimbIdx;
+                Q4 invHand = RigMath.Conjugate(handRot);
+                Q4 limbWorldRot = pp.RootRot;
+                switch (bestLimbKind)
+                {
+                    case PuppetHoldKind.UpperLeftHand:
+                        limbWorldRot = RigMath.Normalize(RigMath.Mul(pp.RootRot, pp.TopLRot));
+                        break;
+                    case PuppetHoldKind.UpperRightHand:
+                        limbWorldRot = RigMath.Normalize(RigMath.Mul(pp.RootRot, pp.TopRRot));
+                        break;
+                    case PuppetHoldKind.LowerLeftFoot:
+                        limbWorldRot = RigMath.Normalize(RigMath.Mul(RigMath.Normalize(RigMath.Mul(pp.RootRot, flipZ)), pp.LegRRot));
+                        break;
+                    case PuppetHoldKind.LowerRightFoot:
+                        limbWorldRot = RigMath.Normalize(RigMath.Mul(RigMath.Normalize(RigMath.Mul(pp.RootRot, flipZ)), pp.LegLRot));
+                        break;
+                    case PuppetHoldKind.Head:
+                        limbWorldRot = RigMath.Normalize(RigMath.Mul(pp.RootRot, pp.HeadRot));
+                        break;
+                }
+                hold.LocalRotOffset = RigMath.Normalize(RigMath.Mul(invHand, limbWorldRot));
+            }
+            else if (bestBodyIdx >= 0)
+            {
+                var pp = bipedalPuppets[bestBodyIdx];
+                hold.Kind = PuppetHoldKind.Body;
+                hold.PuppetIdx = bestBodyIdx;
+                Q4 invHand = RigMath.Conjugate(handRot);
+                V3 delta = new(pp.RootPos.x - handPos.x, pp.RootPos.y - handPos.y, pp.RootPos.z - handPos.z);
+                hold.LocalPosOffset = RigMath.Rotate(invHand, delta);
+                hold.LocalRotOffset = RigMath.Normalize(RigMath.Mul(invHand, pp.RootRot));
+            }
+            _ = other;
+        }
+
+        var bodyHeldPuppets = new HashSet<int>();
+        for (int i = 0; i < grabInputs.Count; i++)
+        {
+            var inp = grabInputs[i];
+            if (!puppetGrabbers.TryGetValue(inp.Key, out var gs))
+            {
+                gs = new PuppetGrabberState();
+                puppetGrabbers[inp.Key] = gs;
+            }
+            UpdateHandAcquireOrRelease(gs, gs.Left, gs.Right, inp.LPos, inp.LRot, inp.LGrip);
+            UpdateHandAcquireOrRelease(gs, gs.Right, gs.Left, inp.RPos, inp.RRot, inp.RGrip);
+
+            // Stage 1: Apply rigid 6-DOF Body holds BEFORE limbs
+            bool twoHandBody = gs.Left.Kind == PuppetHoldKind.Body &&
+                               gs.Right.Kind == PuppetHoldKind.Body &&
+                               gs.Left.PuppetIdx == gs.Right.PuppetIdx &&
+                               gs.Left.PuppetIdx >= 0 && gs.Left.PuppetIdx < bipedalPuppets.Count;
+            if (twoHandBody)
+            {
+                int idx = gs.Left.PuppetIdx;
+                var pp = bipedalPuppets[idx];
+                V3 mid = new((inp.LPos.x + inp.RPos.x) * 0.5f, (inp.LPos.y + inp.RPos.y) * 0.5f, (inp.LPos.z + inp.RPos.z) * 0.5f);
+                V3 span = new(inp.RPos.x - inp.LPos.x, inp.RPos.y - inp.LPos.y, inp.RPos.z - inp.LPos.z);
+                if (!gs.TwoHandBodyActive || gs.TwoHandPuppetIdx != idx)
+                {
+                    gs.TwoHandBodyActive = true;
+                    gs.TwoHandPuppetIdx = idx;
+                    gs.TwoHandInitSpan = span;
+                    gs.TwoHandInitMidOffset = new V3(pp.RootPos.x - mid.x, pp.RootPos.y - mid.y, pp.RootPos.z - mid.z);
+                    gs.TwoHandInitRot = pp.RootRot;
+                }
+                Q4 delta = BotGrabCoordinator.FromToRotation(gs.TwoHandInitSpan, span);
+                pp.RootRot = RigMath.Normalize(RigMath.Mul(delta, gs.TwoHandInitRot));
+                V3 rotOff = RigMath.Rotate(delta, gs.TwoHandInitMidOffset);
+                pp.RootPos = new V3(mid.x + rotOff.x, mid.y + rotOff.y, mid.z + rotOff.z);
+                pp.PhysicsActive = false;
+                pp.Settled = false;
+                pp.Velocity = default;
+                pp.AngVel = default;
+
+                // Keep single-hand offsets refreshed so releasing either hand transitions with zero snap
+                Q4 invL = RigMath.Conjugate(inp.LRot);
+                gs.Left.LocalPosOffset = RigMath.Rotate(invL, new V3(pp.RootPos.x - inp.LPos.x, pp.RootPos.y - inp.LPos.y, pp.RootPos.z - inp.LPos.z));
+                gs.Left.LocalRotOffset = RigMath.Normalize(RigMath.Mul(invL, pp.RootRot));
+                Q4 invR = RigMath.Conjugate(inp.RRot);
+                gs.Right.LocalPosOffset = RigMath.Rotate(invR, new V3(pp.RootPos.x - inp.RPos.x, pp.RootPos.y - inp.RPos.y, pp.RootPos.z - inp.RPos.z));
+                gs.Right.LocalRotOffset = RigMath.Normalize(RigMath.Mul(invR, pp.RootRot));
+                bodyHeldPuppets.Add(idx);
+            }
+            else
+            {
+                gs.TwoHandBodyActive = false;
+                gs.TwoHandPuppetIdx = -1;
+                void ApplySingleBody(PuppetHandHold hold, V3 hPos, Q4 hRot)
+                {
+                    if (hold.Kind != PuppetHoldKind.Body || hold.PuppetIdx < 0 || hold.PuppetIdx >= bipedalPuppets.Count) return;
+                    var pp = bipedalPuppets[hold.PuppetIdx];
+                    V3 wOff = RigMath.Rotate(hRot, hold.LocalPosOffset);
+                    pp.RootPos = new V3(hPos.x + wOff.x, hPos.y + wOff.y, hPos.z + wOff.z);
+                    pp.RootRot = RigMath.Normalize(RigMath.Mul(hRot, hold.LocalRotOffset));
+                    pp.PhysicsActive = false;
+                    pp.Settled = false;
+                    pp.Velocity = default;
+                    pp.AngVel = default;
+                    bodyHeldPuppets.Add(hold.PuppetIdx);
+                }
+                ApplySingleBody(gs.Left, inp.LPos, inp.LRot);
+                ApplySingleBody(gs.Right, inp.RPos, inp.RRot);
+            }
+
+            // Stage 2: Apply Limb & Head holds in the updated puppet frame
+            void ApplyLimb(PuppetHandHold hold, V3 hPos, Q4 hRot)
+            {
+                if (hold.Kind == PuppetHoldKind.None || hold.Kind == PuppetHoldKind.Body ||
+                    hold.PuppetIdx < 0 || hold.PuppetIdx >= bipedalPuppets.Count) return;
+                var pp = bipedalPuppets[hold.PuppetIdx];
+                V3 topPos = pp.IsSolo ? pp.RootPos : BotPosePhysics.LocalToWorldPos(pp.RootPos, pp.RootRot, new V3(0f, 0.41f, 0f));
+                Q4 legRot = RigMath.Normalize(RigMath.Mul(pp.RootRot, flipZ));
+                Q4 targetWorldRot = RigMath.Normalize(RigMath.Mul(hRot, hold.LocalRotOffset));
+                switch (hold.Kind)
+                {
+                    case PuppetHoldKind.UpperLeftHand:
+                        pp.TopLPos = ClampPuppetLocalLen(BotPosePhysics.WorldToLocalPos(topPos, pp.RootRot, hPos), 0.78f);
+                        pp.TopLRot = BotPosePhysics.WorldToLocalRot(pp.RootRot, targetWorldRot);
+                        break;
+                    case PuppetHoldKind.UpperRightHand:
+                        pp.TopRPos = ClampPuppetLocalLen(BotPosePhysics.WorldToLocalPos(topPos, pp.RootRot, hPos), 0.78f);
+                        pp.TopRRot = BotPosePhysics.WorldToLocalRot(pp.RootRot, targetWorldRot);
+                        break;
+                    case PuppetHoldKind.LowerLeftFoot:
+                        pp.LegRPos = ClampPuppetLocalLen(BotPosePhysics.WorldToLocalPos(pp.RootPos, legRot, hPos), 0.80f);
+                        pp.LegRRot = BotPosePhysics.WorldToLocalRot(legRot, targetWorldRot);
+                        break;
+                    case PuppetHoldKind.LowerRightFoot:
+                        pp.LegLPos = ClampPuppetLocalLen(BotPosePhysics.WorldToLocalPos(pp.RootPos, legRot, hPos), 0.80f);
+                        pp.LegLRot = BotPosePhysics.WorldToLocalRot(legRot, targetWorldRot);
+                        break;
+                    case PuppetHoldKind.Head:
+                        pp.HeadRot = BotPosePhysics.WorldToLocalRot(pp.RootRot, targetWorldRot);
+                        break;
+                }
+            }
+            ApplyLimb(gs.Left, inp.LPos, inp.LRot);
+            ApplyLimb(gs.Right, inp.RPos, inp.RRot);
+        }
+
+        // Integrate throw physics / gravity / floor bounce for released puppets
+        for (int i = 0; i < bipedalPuppets.Count; i++)
+        {
+            if (bodyHeldPuppets.Contains(i)) continue;
+            var pp = bipedalPuppets[i];
+            if (!pp.PhysicsActive) continue;
+
+            if (s.gravityEnabled)
+                pp.Velocity = new V3(pp.Velocity.x, pp.Velocity.y - 9.81f * Math.Clamp(s.gravityScale, 0.1f, 3.0f) * dt, pp.Velocity.z);
+            float drag = (float)Math.Pow(0.985, dt * 60.0);
+            pp.Velocity = new V3(pp.Velocity.x * drag, pp.Velocity.y * drag, pp.Velocity.z * drag);
+            pp.RootPos = new V3(
+                Math.Clamp(pp.RootPos.x + pp.Velocity.x * dt, -900f, 900f),
+                Math.Clamp(pp.RootPos.y + pp.Velocity.y * dt, -900f, 900f),
+                Math.Clamp(pp.RootPos.z + pp.Velocity.z * dt, -900f, 900f));
+
+            float angMag = (float)Math.Sqrt(pp.AngVel.x * pp.AngVel.x + pp.AngVel.y * pp.AngVel.y + pp.AngVel.z * pp.AngVel.z);
+            if (angMag > 0.02f)
+            {
+                V3 axis = new(pp.AngVel.x / angMag, pp.AngVel.y / angMag, pp.AngVel.z / angMag);
+                pp.RootRot = RigMath.Normalize(RigMath.Mul(RigMath.FromAxisAngle(axis, angMag * dt), pp.RootRot));
+            }
+
+            int refSlot = pp.IsSolo ? active[k - 1].Slot : active[i * 2 + 1].Slot;
+            float floorMinY = SampleSlotSurfaceY(s, refSlot, surfaceY) + (pp.IsSolo ? StandingRigHeight : 0.78f);
+            if (pp.RootPos.y < floorMinY)
+            {
+                pp.RootPos = new V3(pp.RootPos.x, floorMinY, pp.RootPos.z);
+                float vy = pp.Velocity.y < 0f ? -pp.Velocity.y * 0.42f : pp.Velocity.y;
+                float vx = pp.Velocity.x * 0.68f;
+                float vz = pp.Velocity.z * 0.68f;
+                pp.Velocity = new V3(vx, vy, vz);
+                pp.AngVel = new V3(pp.AngVel.x * 0.5f, pp.AngVel.y * 0.5f, pp.AngVel.z * 0.5f);
+                float hSpd = (float)Math.Sqrt(vx * vx + vz * vz);
+                if (Math.Abs(vy) < 0.35f && hSpd < 0.35f)
+                {
+                    pp.Velocity = default;
+                    pp.AngVel = default;
+                    pp.PhysicsActive = false;
+                    pp.Settled = true;
+                }
+            }
+        }
+
+        // Optional Joystick move/turn on puppets not currently body-held
+        if (joyOnly && (hasJoy || Math.Abs(mud) > 0.01f || Math.Abs(turnX) > 0.12f))
+        {
+            for (int i = 0; i < bipedalPuppets.Count; i++)
+            {
+                if (bodyHeldPuppets.Contains(i)) continue;
+                var pp = bipedalPuppets[i];
+                if (hasJoy || Math.Abs(mud) > 0.01f)
+                {
+                    pp.RootPos = new V3(
+                        Math.Clamp(pp.RootPos.x + joyUnit.x * walkSpd * joyMag * dt, -900f, 900f),
+                        Math.Clamp(pp.RootPos.y + mud * walkSpd * 0.7f * dt, -900f, 900f),
+                        Math.Clamp(pp.RootPos.z + joyUnit.z * walkSpd * joyMag * dt, -900f, 900f));
+                }
+                if (Math.Abs(turnX) > 0.12f)
+                {
+                    pp.RootRot = RigMath.Normalize(RigMath.Mul(RigMath.FromYawDeg(Math.Clamp(turnX, -1f, 1f) * 140f * dt), pp.RootRot));
+                }
+            }
+        }
+
+        // Emit rigidly linked poses for every pair (and optional odd solo bot)
+        for (int p = 0; p < pairCount; p++)
+        {
+            var pp = bipedalPuppets[p];
+            int topSlot = active[p * 2].Slot;
+            int legSlot = active[p * 2 + 1].Slot;
+            Q4 legBodyRot = RigMath.Normalize(RigMath.Mul(pp.RootRot, flipZ));
+            V3 topWorldPos = BotPosePhysics.LocalToWorldPos(pp.RootPos, pp.RootRot, new V3(0f, 0.41f * EffectiveRigScale(s), 0f));
+            float yawDeg = YawDegFrom(RigMath.Rotate(pp.RootRot, new V3(0f, 0f, 1f)));
+
+            slotPoses[legSlot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = pp.RootPos,
+                BodyRot = legBodyRot,
+                HeadRot = HiddenBackwardsHeadRot,
+                LHandPos = pp.LegLPos,
+                LHandRot = pp.LegLRot,
+                RHandPos = pp.LegRPos,
+                RHandRot = pp.LegRRot,
+                HandPosition = 0,
+                Yaw = yawDeg,
+                IsLowerLimbRole = true
+            };
+            slotPoses[topSlot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = topWorldPos,
+                BodyRot = pp.RootRot,
+                HeadRot = pp.HeadRot,
+                LHandPos = pp.TopLPos,
+                LHandRot = pp.TopLRot,
+                RHandPos = pp.TopRPos,
+                RHandRot = pp.TopRRot,
+                Yaw = yawDeg
+            };
+        }
+
+        if (hasSolo)
+        {
+            var pp = bipedalPuppets[puppetCount - 1];
+            float yawDeg = YawDegFrom(RigMath.Rotate(pp.RootRot, new V3(0f, 0f, 1f)));
+            slotPoses[active[k - 1].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = pp.RootPos,
+                BodyRot = pp.RootRot,
+                HeadRot = pp.HeadRot,
+                LHandPos = pp.TopLPos,
+                LHandRot = pp.TopLRot,
+                RHandPos = pp.TopRPos,
+                RHandRot = pp.TopRRot,
+                Yaw = yawDeg
+            };
+        }
+    }
+
+    private static Q4 ComputeFusedFootRot(Q4 legBodyRot, V3 fwd, V3 right, bool isLeftHandBone, float toePitchDeg, bool pointAlongShin = false)
+    {
+        const float d2r = (float)(Math.PI / 180.0);
+        Q4 normBody = RigMath.Normalize(legBodyRot);
+        V3 legDown = RigMath.Rotate(normBody, new V3(0f, 1f, 0f));
+        V3 baseDir = pointAlongShin
+            ? legDown
+            : NormVec(new V3(legDown.x * 0.65f + fwd.x * 0.76f, legDown.y * 0.65f + fwd.y * 0.76f, legDown.z * 0.65f + fwd.z * 0.76f), fwd);
+        V3 handFwd = RigMath.Rotate(RigMath.FromAxisAngle(right, toePitchDeg * d2r), baseDir);
+        V3 handUp = isLeftHandBone ? new V3(-right.x, -right.y, -right.z) : right;
+        Q4 ctrlWorld = RigMath.LookRotation(handFwd, handUp);
+        Q4 rigWorld = RigMath.Mul(ctrlWorld, isLeftHandBone ? BotWalkSimulator.LeftHandTrackingOffset : BotWalkSimulator.RightHandTrackingOffset);
+        return RigMath.Normalize(RigMath.Mul(RigMath.Conjugate(normBody), rigWorld));
+    }
+
+    private static Q4 ComputeFusedUpperHandRot(Q4 upperBodyRot, V3 fwd, V3 right, bool isLeft, V3 fingerDir, V3 palmDir)
+    {
+        V3 fNorm = NormVec(fingerDir, fwd);
+        float dot = palmDir.x * fNorm.x + palmDir.y * fNorm.y + palmDir.z * fNorm.z;
+        V3 pOrtho = new(palmDir.x - fNorm.x * dot, palmDir.y - fNorm.y * dot, palmDir.z - fNorm.z * dot);
+        float pSq = pOrtho.x * pOrtho.x + pOrtho.y * pOrtho.y + pOrtho.z * pOrtho.z;
+        if (pSq < 0.0001f)
+        {
+            V3 fb = Math.Abs(fNorm.y) < 0.9f ? new V3(0f, 1f, 0f) : new V3(0f, 0f, 1f);
+            pOrtho = new V3(fb.y * fNorm.z - fb.z * fNorm.y, fb.z * fNorm.x - fb.x * fNorm.z, fb.x * fNorm.y - fb.y * fNorm.x);
+        }
+        pOrtho = NormVec(pOrtho, right);
+        V3 ctrlRight = isLeft ? pOrtho : new V3(-pOrtho.x, -pOrtho.y, -pOrtho.z);
+        V3 ctrlUp = NormVec(new V3(
+            fNorm.y * ctrlRight.z - fNorm.z * ctrlRight.y,
+            fNorm.z * ctrlRight.x - fNorm.x * ctrlRight.z,
+            fNorm.x * ctrlRight.y - fNorm.y * ctrlRight.x), new V3(0f, 1f, 0f));
+        Q4 ctrlWorld = RigMath.LookRotation(fNorm, ctrlUp);
+        Q4 rigWorld = RigMath.Mul(ctrlWorld, isLeft ? BotWalkSimulator.LeftHandTrackingOffset : BotWalkSimulator.RightHandTrackingOffset);
+        return RigMath.Normalize(RigMath.Mul(RigMath.Conjugate(RigMath.Normalize(upperBodyRot)), rigWorld));
+    }
+
+    internal static void EvaluateDirectionalLegStride(
+        float legPhase01, float dirX, float dirZ,
+        float strideFwd, float strideBack, float strideLat, float liftAmp,
+        float baseY, float minY, float kneeBend, bool isLeftLeg,
+        out float footX, out float footY, out float footZ, out float toePitchDeg)
+    {
+        float lp = legPhase01 - (float)Math.Floor(legPhase01);
+        float dMag = (float)Math.Sqrt(dirX * dirX + dirZ * dirZ);
+        float ux = dMag > 0.05f ? dirX / dMag : 0f;
+        float uz = dMag > 0.05f ? dirZ / dMag : 1f;
+        float baseX = isLeftLeg ? 0.16f : -0.16f;
+        float restZ = 0.04f + kneeBend * 0.45f;
+        float along;
+        float rawToe;
+        if (lp < 0.55f)
+        {
+            float t = lp / 0.55f;
+            along = strideFwd + (-strideBack - strideFwd) * t;
+            footY = baseY;
+            rawToe = t > 0.72f ? ((t - 0.72f) / 0.28f) * 14f : 0f;
+        }
+        else
+        {
+            float st = (lp - 0.55f) / 0.45f;
+            float ease = 0.5f - 0.5f * (float)Math.Cos(st * Math.PI);
+            along = -strideBack + (strideFwd + strideBack) * ease;
+            float liftShape = (float)Math.Sin(st * Math.PI) * (1.20f - 0.45f * st);
+            footY = Math.Max(minY, baseY - liftShape * liftAmp);
+            rawToe = (1f - st) * 20f - st * 4f;
+        }
+        float stepZ = along * uz;
+        // Under Rz(180°): +X is world LEFT, -X is world RIGHT, +Z is world FORWARD
+        float stepX = -ux * along * (strideLat / Math.Max(0.01f, strideFwd));
+        footX = isLeftLeg ? Math.Max(0.08f, baseX + stepX) : Math.Min(-0.08f, baseX + stepX);
+        footZ = restZ + stepZ;
+        toePitchDeg = (uz >= 0f ? 1f : -1f) * rawToe;
+    }
+
+    internal static void EvaluateClassicWalkLeg(
+        float legPhase01, float dirX, float dirZ, float speedNorm,
+        float strideFwd, float strideBack, float liftAmp,
+        float baseY, float minY, bool isLeftLeg,
+        out float footX, out float footY, out float footZ, out float toePitchDeg)
+    {
+        float spdScale = Math.Clamp(speedNorm, 0.12f, 1.35f);
+        float liftScale = Math.Clamp(speedNorm, 0.18f, 1.25f);
+        float sFwd = strideFwd * spdScale;
+        float sBack = strideBack * spdScale;
+        float lAmp = liftAmp * liftScale;
+
+        float dMag = (float)Math.Sqrt(dirX * dirX + dirZ * dirZ);
+        float ux = dMag > 0.05f ? dirX / dMag : 0f;
+        float uz = dMag > 0.05f ? dirZ / dMag : 1f;
+
+        float latRaw = Math.Clamp((Math.Abs(ux) - 0.15f) / 0.70f, 0f, 1f);
+        float sagRaw = Math.Clamp((Math.Abs(uz) - 0.15f) / 0.70f, 0f, 1f);
+        float wSum = Math.Max(0.001f, latRaw + sagRaw);
+        float wLat = latRaw / wSum;
+        float wSag = sagRaw / wSum;
+
+        float baseX = isLeftLeg ? 0.115f : -0.115f;
+        float lp = legPhase01 - (float)Math.Floor(legPhase01);
+        bool rev = uz < -0.15f;
+
+        float sagY, worldFwdZ, sagToe;
+        float latX, latY, latToe;
+        bool strafeRight = ux >= 0f;
+        bool isLead = (strafeRight && !isLeftLeg) || (!strafeRight && isLeftLeg);
+        float sideSign = isLeftLeg ? 1f : -1f;
+        float latReach = 0.16f * spdScale;
+        float latPull = 0.08f * spdScale;
+
+        if (lp < 0.55f)
+        {
+            float t = lp / 0.55f;
+            sagY = baseY;
+            if (!rev)
+            {
+                worldFwdZ = sFwd + (-sBack - sFwd) * t;
+                sagToe = t > 0.72f ? ((t - 0.72f) / 0.28f) * 14f : 0f;
+            }
+            else
+            {
+                worldFwdZ = -sBack + (sFwd + sBack) * t;
+                sagToe = t > 0.72f ? -((t - 0.72f) / 0.28f) * 12f : 0f;
+            }
+            latX = isLead
+                ? (baseX - sideSign * 0.03f * spdScale)
+                : (baseX + sideSign * 0.05f * spdScale);
+            latY = baseY;
+            latToe = 0f;
+        }
+        else
+        {
+            float st = (lp - 0.55f) / 0.45f;
+            float ease = 0.5f - 0.5f * (float)Math.Cos(st * Math.PI);
+            float liftShape = (float)Math.Sin(st * Math.PI) * (1.20f - 0.45f * st);
+            sagY = Math.Max(minY, baseY - liftShape * lAmp);
+            if (!rev)
+            {
+                worldFwdZ = -sBack + (sFwd + sBack) * ease;
+                sagToe = (1f - st) * 20f - st * 4f;
+            }
+            else
+            {
+                worldFwdZ = sFwd + (-sBack - sFwd) * ease;
+                sagToe = -((1f - st) * 18f - st * 4f);
+            }
+            latX = isLead
+                ? (baseX + sideSign * latReach)
+                : (baseX - sideSign * latPull);
+            latY = Math.Max(minY, baseY - liftShape * lAmp * 0.90f);
+            latToe = 10f * (float)Math.Sin(st * Math.PI);
+        }
+        latX = isLeftLeg ? Math.Max(0.075f, latX) : Math.Min(-0.075f, latX);
+        float sagZ = 0.02f + worldFwdZ;
+        float latZ = 0.02f + (isLead ? 0.025f : -0.025f) * (float)Math.Sin(lp * Math.PI * 2.0) * spdScale;
+
+        footX = baseX * wSag + latX * wLat;
+        footY = sagY * wSag + latY * wLat;
+        footZ = sagZ * wSag + latZ * wLat;
+        toePitchDeg = sagToe * wSag + latToe * wLat;
+    }
+
+    internal static void EvaluateUserBLegStride(
+        float legPhase01, float strideFwd, float strideBack, float liftAmp,
+        float baseY, float minY, out float footY, out float footZ, out float toePitchDeg)
+    {
+        float lp = legPhase01 - (float)Math.Floor(legPhase01);
+        if (lp < 0.55f)
+        {
+            float t = lp / 0.55f;
+            float worldFwdZ = strideFwd + (-strideBack - strideFwd) * t;
+            footY = baseY;
+            footZ = -(0.02f + worldFwdZ);
+            toePitchDeg = t > 0.72f ? ((t - 0.72f) / 0.28f) * 14f : 0f;
+        }
+        else
+        {
+            float st = (lp - 0.55f) / 0.45f;
+            float ease = 0.5f - 0.5f * (float)Math.Cos(st * Math.PI);
+            float worldFwdZ = -strideBack + (strideFwd + strideBack) * ease;
+            float liftShape = (float)Math.Sin(st * Math.PI) * (1.20f - 0.45f * st);
+            footY = Math.Max(minY, baseY - liftShape * liftAmp);
+            footZ = -(0.02f + worldFwdZ);
+            toePitchDeg = (1f - st) * 20f - st * 4f;
+        }
+    }
+
+    // Mode 120: My Legs (Menu User Legs) - attaches hidden-head leg bot beneath user
+
+    private void UpdateMenuUserLegs(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, double now, float dt)
+    {
+        if (active == null || active.Count == 0) return;
+
+        bool targetingLocal = s.targetActor <= 0 || s.targetActor == s.localActorNr;
+        bool hasLiveBody = s.poseValid &&
+            (Math.Abs(s.bodyPos.x) > 0.001f || Math.Abs(s.bodyPos.y) > 0.001f || Math.Abs(s.bodyPos.z) > 0.001f);
+
+        V3 userPos = anchorPos;
+        V3 userFwd = NormFlat(anchorFwd);
+        if (targetingLocal && hasLiveBody)
+        {
+            userPos = s.bodyPos;
+            float qm = s.bodyRot.x * s.bodyRot.x + s.bodyRot.y * s.bodyRot.y + s.bodyRot.z * s.bodyRot.z + s.bodyRot.w * s.bodyRot.w;
+            if (float.IsFinite(qm) && qm > 0.01f)
+            {
+                V3 bodyFwd = RigMath.Rotate(RigMath.Normalize(s.bodyRot), new V3(0f, 0f, 1f));
+                if (bodyFwd.x * bodyFwd.x + bodyFwd.z * bodyFwd.z > 0.01f)
+                    userFwd = NormFlat(bodyFwd);
+            }
+        }
+
+        float targetYaw = YawDegFrom(userFwd);
+        float yawRate = 0f;
+
+        if (!userLegsInit)
+        {
+            userLegsInit = true;
+            userLegsPrevPos = userPos;
+            userLegsPrevYaw = targetYaw;
+            userLegsSmoothedYaw = targetYaw;
+            userLegsVel = default;
+            userLegsStepPhase = 0f;
+            userLegsAmp = 0f;
+            userLegsAirBlend = 0f;
+            userLegsDancePhase = 0f;
+        }
+        else if (targetingLocal && hasLiveBody && s.hasLiveVel)
+        {
+            userLegsVel = new V3(s.liveVelX, s.liveVelY, s.liveVelZ);
+            userLegsSmoothedYaw = targetYaw;
+            if (dt > 0.0005f)
+                yawRate = Math.Abs(DeltaAngleDeg(userLegsPrevYaw, targetYaw)) / dt;
+            userLegsPrevPos = userPos;
+            userLegsPrevYaw = targetYaw;
+        }
+        else if (dt > 0.0005f)
+        {
+            float dx = userPos.x - userLegsPrevPos.x;
+            float dy = userPos.y - userLegsPrevPos.y;
+            float dz = userPos.z - userLegsPrevPos.z;
+            float distSq = dx * dx + dy * dy + dz * dz;
+            V3 rawVel = default;
+            if (distSq <= 2.5f * 2.5f)
+            {
+                rawVel = new V3(dx / dt, dy / dt, dz / dt);
+                float hSq = rawVel.x * rawVel.x + rawVel.z * rawVel.z;
+                if (hSq > 14f * 14f)
+                {
+                    float sc = 14f / (float)Math.Sqrt(hSq);
+                    rawVel = new V3(rawVel.x * sc, Math.Clamp(rawVel.y, -14f, 14f), rawVel.z * sc);
+                }
+                else
+                {
+                    rawVel = new V3(rawVel.x, Math.Clamp(rawVel.y, -14f, 14f), rawVel.z);
+                }
+            }
+
+            float vAlpha = 1f - (float)Math.Exp(-(targetingLocal ? 45.0 : 12.0) * dt);
+            userLegsVel = new V3(
+                userLegsVel.x + (rawVel.x - userLegsVel.x) * vAlpha,
+                userLegsVel.y + (rawVel.y - userLegsVel.y) * vAlpha,
+                userLegsVel.z + (rawVel.z - userLegsVel.z) * vAlpha);
+
+            float yAlpha = 1f - (float)Math.Exp(-14.0 * dt);
+            userLegsSmoothedYaw = (targetingLocal && hasLiveBody) ? targetYaw : LerpAngleDeg(userLegsSmoothedYaw, targetYaw, yAlpha);
+
+            float yawDeltaDeg = DeltaAngleDeg(userLegsPrevYaw, targetYaw);
+            yawRate = Math.Abs(yawDeltaDeg) / dt;
+
+            userLegsPrevPos = userPos;
+            userLegsPrevYaw = targetYaw;
+        }
+
+        ComputeBipedalGaitParams(s.bipedalGait, now,
+            out float _, out float gPhase, out float gStrideZ, out float gLiftY,
+            out float _, out float gCrouch, out float gJumpY, out float gLean, out bool gSit);
+
+        float rigSc = EffectiveRigScale(s);
+        float topGap = Math.Clamp(s.legTorsoGap > 0.05f ? s.legTorsoGap : 0.34f, 0.24f, 0.52f) * rigSc;
+        float kneeBend = Math.Clamp(s.legKneeBend, 0.00f, 0.16f);
+        float fwdBias = -0.02f * rigSc;
+        V3 fwd = ForwardFromYaw(userLegsSmoothedYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        float horizSpd = (float)Math.Sqrt(userLegsVel.x * userLegsVel.x + userLegsVel.z * userLegsVel.z);
+        bool useHoldWeld = targetingLocal && s.hasNativeHoldWeld && s.nativeHoldViewId > 0;
+        float leadX = 0f, leadY = 0f, leadZ = 0f;
+        if (targetingLocal && hasLiveBody)
+        {
+            bool phaseLocked = s.lastLegSyncAt > 0.0 && (now - s.lastLegSyncAt) <= 0.30;
+            float leadSec = useHoldWeld ? 0f : (phaseLocked ? 0.045f : 0.065f);
+            if (horizSpd > 0.25f)
+            {
+                float maxLead = (s.walkSimState == 6 ? 0.55f : (useHoldWeld ? 0.35f : 0.40f)) * rigSc;
+                float leadMag = Math.Min(maxLead, horizSpd * leadSec);
+                leadX = (userLegsVel.x / horizSpd) * leadMag;
+                leadZ = (userLegsVel.z / horizSpd) * leadMag;
+            }
+            if (Math.Abs(userLegsVel.y) > 0.5f)
+            {
+                float maxVert = (useHoldWeld ? 0.16f : 0.18f) * rigSc;
+                leadY = Math.Clamp(userLegsVel.y * leadSec, -maxVert, maxVert);
+            }
+        }
+        float baseX = userPos.x + fwd.x * fwdBias + leadX;
+        float baseZ = userPos.z + fwd.z * fwdBias + leadZ;
+        float fwdVel = userLegsVel.x * fwd.x + userLegsVel.z * fwd.z;
+        float rightVel = userLegsVel.x * right.x + userLegsVel.z * right.z;
+
+        int legSlot = active[0].Slot;
+        float groundY = (targetingLocal && s.hasLiveGroundY)
+            ? s.liveGroundY
+            : (!s.autoFloorY
+                ? SampleSlotSurfaceY(s, legSlot, surfaceY)
+                : (userPos.y - (0.72f + 0.51f) * rigSc));
+
+        float legTorsoY = userPos.y + leadY - topGap - (gSit ? 0.14f : gCrouch * 0.4f) * rigSc + gJumpY * 0.35f * rigSc;
+        float heightAboveGround = legTorsoY - (groundY + 0.04f * rigSc);
+
+        float targetAir = (!s.autoFloorY && heightAboveGround > 0.86f * rigSc)
+            ? Math.Clamp((heightAboveGround - 0.86f * rigSc) / (0.35f * rigSc), 0f, 1f)
+            : 0f;
+        userLegsAirBlend += (targetAir - userLegsAirBlend) * (1f - (float)Math.Exp(-10.0 * dt));
+
+        bool moving = horizSpd > 0.14f;
+        bool pivoting = !moving && yawRate > 24f;
+        bool dancingBob = !moving && !pivoting && Math.Abs(userLegsVel.y) > 0.16f;
+        float phaseScale = gPhase > 0.01f ? (gPhase / 2.9f) : 1.0f;
+
+        if (gSit)
+        {
+            userLegsAmp += (0f - userLegsAmp) * (1f - (float)Math.Exp(-10.0 * dt));
+        }
+        else if (moving)
+        {
+            float targetAmp = Math.Clamp(horizSpd / 2.0f, 0.18f, 1.0f);
+            userLegsStepPhase += dt * Math.Clamp(horizSpd * 2.5f * phaseScale, 2.2f, 13.5f);
+            userLegsAmp += (targetAmp - userLegsAmp) * (1f - (float)Math.Exp(-10.0 * dt));
+        }
+        else if (pivoting)
+        {
+            userLegsStepPhase += dt * Math.Clamp(yawRate * 0.065f, 2.2f, 7.5f);
+            userLegsAmp += (0.38f - userLegsAmp) * (1f - (float)Math.Exp(-8.0 * dt));
+        }
+        else if (dancingBob)
+        {
+            userLegsDancePhase += dt * 5.2f;
+            userLegsAmp += (0.25f - userLegsAmp) * (1f - (float)Math.Exp(-8.0 * dt));
+        }
+        else
+        {
+            userLegsAmp *= (float)Math.Exp(-8.0 * dt);
+        }
+
+        float sinW = (float)Math.Sin(userLegsStepPhase);
+        float cosW = (float)Math.Cos(userLegsStepPhase);
+        float amp = gSit ? 0f : userLegsAmp * (1f - userLegsAirBlend * 0.7f);
+
+        float dirFwd = moving ? Math.Clamp(fwdVel / Math.Max(0.25f, horizSpd), -1f, 1f) : 0.45f;
+        float dirRight = moving ? Math.Clamp(rightVel / Math.Max(0.25f, horizSpd), -1f, 1f) : 0f;
+
+        float stanceFootY = Math.Clamp(heightAboveGround / rigSc, 0.26f, 0.72f);
+        float airFootY = Math.Clamp(0.74f - Math.Max(0f, userLegsVel.y) * 0.06f, 0.50f, 0.80f);
+        float baseFootY = stanceFootY * (1f - userLegsAirBlend) + airFootY * userLegsAirBlend;
+        float baseFootZ = (gSit ? 0.54f : (gCrouch > 0.1f ? 0.16f : 0.04f)) - userLegsAirBlend * Math.Clamp(fwdVel * 0.06f, -0.22f, 0.28f);
+
+        float lLiftRaw = Math.Max(0f, cosW);
+        float lLiftFrac = lLiftRaw > 0f ? (float)Math.Pow(lLiftRaw, 0.75) : 0f;
+        float rLiftRaw = Math.Max(0f, -cosW);
+        float rLiftFrac = rLiftRaw > 0f ? (float)Math.Pow(rLiftRaw, 0.75) : 0f;
+        float danceKnee = dancingBob ? Math.Abs((float)Math.Sin(userLegsDancePhase)) * 0.08f : 0f;
+        float lLift = lLiftFrac * gLiftY * amp;
+        float rLift = rLiftFrac * gLiftY * amp;
+        float strideAmt = gStrideZ * amp;
+
+        // custom Rz(180°) orientation: upside-down, chest facing FORWARD so both chests overlap cleanly
+        // and the back is 100% solid seamless fur. Local +Y -> world DOWN, Local +Z -> world FORWARD,
+        // Local +X -> world LEFT (bot.rightHand = user's LEFT leg), Local -X -> world RIGHT (bot.leftHand = user's RIGHT leg).
+        Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+        V3 legPos;
+        Q4 legBodyRot;
+        Q4 legBotRRot;
+        Q4 legBotLRot;
+        V3 legBotRPos;
+        V3 legBotLPos;
+
+        if (s.localPlayerEmote && s.emote >= 0)
+        {
+            bool hasLegClip = FortniteEmoteLibrary.TryGetBakedClipAsync(s.emote, out var legClip) && legClip != null;
+            bool fullBodyAcrobatic = hasLegClip && legClip.HasFullBodyRotation;
+            double m120SampleTime = hasLegClip
+                ? ResolveFormationEmoteSampleTime(s.emoteSeq, s.emote, s.emoteSpeed, s.emoteFreeze, now, ref mode120EmoteFbSeq, ref mode120EmoteFbIdx, ref mode120EmoteFbStart)
+                : 0.0;
+            EmoteFrame m120Ef = hasLegClip ? legClip.Sample(m120SampleTime, legClip.Loop) : default;
+
+            Q4 worldUpperRot;
+            if (targetingLocal && s.hasLiveBodyRot)
+            {
+                worldUpperRot = RigMath.Normalize(s.liveBodyRot);
+            }
+            else if (hasLegClip)
+            {
+                worldUpperRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(0f, userLegsSmoothedYaw, 0f), m120Ef.BodyRot));
+            }
+            else
+            {
+                worldUpperRot = RigMath.FromUnityEulerDeg(0f, userLegsSmoothedYaw, 0f);
+            }
+
+            V3 emoteFwd = NormFlat(RigMath.Rotate(worldUpperRot, new V3(0f, 0f, 1f)));
+            float eYaw = YawDegFrom(emoteFwd);
+            V3 emoteRight = new(emoteFwd.z, 0f, -emoteFwd.x);
+
+            V3 hipWorldOff = RigMath.Rotate(worldUpperRot, new V3(0f, -topGap, 0f));
+            legPos = new V3(
+                userPos.x + hipWorldOff.x + leadX,
+                userPos.y + hipWorldOff.y + leadY,
+                userPos.z + hipWorldOff.z + leadZ);
+
+            if (hasLegClip)
+            {
+                double sampleTime = m120SampleTime;
+                var ef = m120Ef;
+                FortniteEmoteLibrary.ResolveEmoteLegPose(
+                    ef, sampleTime,
+                    out _, out V3 lFootZ, out V3 rFootZ,
+                    out float lFootPitch, out float rFootPitch, out float hipRoll, out float hipYaw);
+
+                legBodyRot = RigMath.Normalize(RigMath.Mul(worldUpperRot, flipZ));
+
+                // Rz(180°): user LEFT foot (lFootZ) -> bot.rightHand (legBotRPos); user RIGHT foot (rFootZ) -> bot.leftHand (legBotLPos)
+                float floorFootY = Math.Clamp((legPos.y - (groundY + 0.04f * rigSc)) / rigSc, 0.42f, 0.84f);
+                float lY = lFootZ.y, rY = rFootZ.y;
+                if (!fullBodyAcrobatic)
+                {
+                    float maxRawY = Math.Max(lY, rY);
+                    float jumpFade = 1f - Math.Clamp((ef.BodyOffset.y - 0.26f) / 0.14f, 0f, 1f);
+                    if (maxRawY > 0.15f && jumpFade > 0.01f)
+                    {
+                        float pinShift = Math.Clamp(floorFootY - maxRawY, -0.25f, 0.30f) * jumpFade;
+                        lY += pinShift;
+                        rY += pinShift;
+                    }
+                }
+                float maxFootY = fullBodyAcrobatic ? 0.86f : floorFootY;
+                legBotRPos = new V3(Math.Clamp(lFootZ.x, -0.62f, 0.62f), Math.Clamp(lY, 0.06f, maxFootY), Math.Clamp(lFootZ.z, -0.62f, 0.68f));
+                legBotLPos = new V3(Math.Clamp(rFootZ.x, -0.62f, 0.62f), Math.Clamp(rY, 0.06f, maxFootY), Math.Clamp(rFootZ.z, -0.62f, 0.68f));
+                legBotRRot = ComputeFusedFootRot(legBodyRot, emoteFwd, emoteRight, isLeftHandBone: false, lFootPitch, pointAlongShin: fullBodyAcrobatic);
+                legBotLRot = ComputeFusedFootRot(legBodyRot, emoteFwd, emoteRight, isLeftHandBone: true, rFootPitch, pointAlongShin: fullBodyAcrobatic);
+            }
+            else
+            {
+                legBodyRot = RigMath.Normalize(RigMath.Mul(worldUpperRot, flipZ));
+                float standY = Math.Clamp(heightAboveGround / rigSc, 0.76f, 0.84f);
+                legBotRPos = new V3(0.115f, standY, 0.02f);
+                legBotLPos = new V3(-0.115f, standY, 0.02f);
+                legBotRRot = ComputeFusedFootRot(legBodyRot, emoteFwd, emoteRight, isLeftHandBone: false, 0f);
+                legBotLRot = ComputeFusedFootRot(legBodyRot, emoteFwd, emoteRight, isLeftHandBone: true, 0f);
+            }
+        }
+        else if (s.walkSimState > 0)
+        {
+            mode120EmoteFbSeq = -1;
+            mode120EmoteFbIdx = -1;
+            float phaseRad = s.walkSimPhase * (float)(Math.PI * 2.0);
+            float wsSin = (float)Math.Sin(phaseRad);
+            float wsCos = (float)Math.Cos(phaseRad);
+            float wsSpd = Math.Clamp(s.walkSimSpeed, 0f, 1.5f);
+
+            switch (s.walkSimState)
+            {
+                case 6: // Rigid -55 deg power slide matching custom Rz(180°)
+                    {
+                        V3 slideFwd = (s.walkSimSlideDir.x * s.walkSimSlideDir.x + s.walkSimSlideDir.z * s.walkSimSlideDir.z > 0.01f)
+                            ? NormFlat(s.walkSimSlideDir)
+                            : fwd;
+                        V3 slideRight = new(slideFwd.z, 0f, -slideFwd.x);
+                        float slideYaw = YawDegFrom(slideFwd);
+                        bool leftLead = s.walkSimSlideLeftLead;
+                        float slidePitch = (s.walkSimPitchDeg < -0.5f) ? Math.Clamp(s.walkSimPitchDeg, -55f, 0f) : -55f;
+                        Q4 upperSlideRot = RigMath.FromUnityEulerDeg(slidePitch, slideYaw, 0f);
+                        V3 slideHipOff = RigMath.Rotate(upperSlideRot, new V3(0f, -(topGap + 0.02f * rigSc), fwdBias));
+
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(upperSlideRot, flipZ));
+                        legPos = new V3(
+                            userPos.x + slideHipOff.x + leadX,
+                            Math.Max(groundY + 0.16f * rigSc, userPos.y + slideHipOff.y + leadY),
+                            userPos.z + slideHipOff.z + leadZ);
+
+                        legBotRPos = leftLead ? new V3(0.12f, 0.78f, 0.39f) : new V3(0.13f, 0.75f, 0.37f);
+                        legBotLPos = leftLead ? new V3(-0.13f, 0.75f, 0.37f) : new V3(-0.12f, 0.78f, 0.39f);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, slideFwd, slideRight, isLeftHandBone: false, 0f, pointAlongShin: true);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, slideFwd, slideRight, isLeftHandBone: true, 0f, pointAlongShin: true);
+                        break;
+                    }
+                case 4: // Crouch Idle
+                case 5: // Crouch Walk
+                    {
+                        bool cwMoving = s.walkSimState == 5;
+                        float baseY = Math.Clamp(heightAboveGround / rigSc, 0.44f, 0.54f);
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(6f, userLegsSmoothedYaw, 0f), flipZ));
+                        legPos = new V3(baseX, legTorsoY, baseZ);
+                        if (cwMoving)
+                        {
+                            float cwNormSpd = Math.Clamp(wsSpd / 0.30f, 0.20f, 1.20f);
+                            EvaluateClassicWalkLeg(s.walkSimPhase, s.walkSimDirX, s.walkSimDirZ, cwNormSpd, 0.14f, 0.12f, 0.06f, baseY, 0.34f, true, out float lx, out float ly, out float lz, out float lp);
+                            EvaluateClassicWalkLeg(s.walkSimPhase + 0.5f, s.walkSimDirX, s.walkSimDirZ, cwNormSpd, 0.14f, 0.12f, 0.06f, baseY, 0.34f, false, out float rx, out float ry, out float rz, out float rp);
+                            legBotRPos = new V3(lx + 0.01f, ly, lz + 0.06f);
+                            legBotLPos = new V3(rx - 0.01f, ry, rz + 0.06f);
+                            legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, lp * 0.6f);
+                            legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, rp * 0.6f);
+                        }
+                        else
+                        {
+                            legBotRPos = new V3(0.145f, baseY, 0.08f);
+                            legBotLPos = new V3(-0.145f, baseY, 0.08f);
+                            legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, -4f);
+                            legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, -4f);
+                        }
+                        break;
+                    }
+                case 3: // Sprint
+                    {
+                        float baseY = Math.Clamp(heightAboveGround / rigSc, 0.76f, 0.84f);
+                        float spNorm = Math.Clamp(wsSpd, 0.35f, 1.35f);
+                        EvaluateClassicWalkLeg(s.walkSimPhase, s.walkSimDirX, s.walkSimDirZ, spNorm, 0.30f, 0.28f, 0.24f, baseY, 0.48f, true, out float lx, out float ly, out float lz, out float lp);
+                        EvaluateClassicWalkLeg(s.walkSimPhase + 0.5f, s.walkSimDirX, s.walkSimDirZ, spNorm, 0.30f, 0.28f, 0.24f, baseY, 0.48f, false, out float rx, out float ry, out float rz, out float rp);
+
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(6f, userLegsSmoothedYaw, 0f), flipZ));
+                        legPos = new V3(baseX, legTorsoY - 0.02f * rigSc, baseZ);
+                        legBotRPos = new V3(lx, ly, lz);
+                        legBotLPos = new V3(rx, ry, rz);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, lp);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, rp);
+                        break;
+                    }
+                case 2: // Walk
+                    {
+                        float baseY = Math.Clamp(heightAboveGround / rigSc, 0.76f, 0.84f);
+                        float wkNorm = Math.Clamp(wsSpd / 0.55f, 0.15f, 1.35f);
+                        EvaluateClassicWalkLeg(s.walkSimPhase, s.walkSimDirX, s.walkSimDirZ, wkNorm, 0.26f, 0.24f, 0.16f, baseY, 0.56f, true, out float lx, out float ly, out float lz, out float lp);
+                        EvaluateClassicWalkLeg(s.walkSimPhase + 0.5f, s.walkSimDirX, s.walkSimDirZ, wkNorm, 0.26f, 0.24f, 0.16f, baseY, 0.56f, false, out float rx, out float ry, out float rz, out float rp);
+
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(1.0f, userLegsSmoothedYaw, 0f), flipZ));
+                        legPos = new V3(baseX, legTorsoY - 0.02f * rigSc, baseZ);
+                        legBotRPos = new V3(lx, ly, lz);
+                        legBotLPos = new V3(rx, ry, rz);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, lp);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, rp);
+                        break;
+                    }
+                case 7: // JumpUp
+                    {
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(-6f, userLegsSmoothedYaw, 0f), flipZ));
+                        legPos = new V3(baseX, userPos.y + leadY - topGap, baseZ);
+                        legBotRPos = new V3(0.115f, 0.64f, 0.16f);
+                        legBotLPos = new V3(-0.115f, 0.76f, -0.10f);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, 12f);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, 16f);
+                        break;
+                    }
+                case 8: // JumpFall
+                    {
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(4f, userLegsSmoothedYaw, 0f), flipZ));
+                        legPos = new V3(baseX, userPos.y + leadY - topGap, baseZ);
+                        legBotRPos = new V3(0.115f, 0.80f, 0.06f);
+                        legBotLPos = new V3(-0.115f, 0.80f, 0.06f);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, -8f);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, -8f);
+                        break;
+                    }
+                case 9: // Land
+                    {
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(6f, userLegsSmoothedYaw, 0f), flipZ));
+                        legPos = new V3(baseX, userPos.y + leadY - 0.44f * rigSc, baseZ);
+                        legBotRPos = new V3(0.14f, 0.66f, 0.06f);
+                        legBotLPos = new V3(-0.14f, 0.66f, 0.06f);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, -6f);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, -6f);
+                        break;
+                    }
+                case 11: // Sit
+                    {
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(-4f, userLegsSmoothedYaw, 0f), flipZ));
+                        legPos = new V3(baseX, Math.Max(groundY + 0.10f * rigSc, userPos.y + leadY - 0.40f * rigSc), baseZ);
+                        float sitFootY = Math.Clamp((legPos.y - (groundY + 0.04f * rigSc)) / rigSc + 0.04f, 0.08f, 0.16f);
+                        legBotRPos = new V3(0.12f, sitFootY, 0.80f);
+                        legBotLPos = new V3(-0.12f, sitFootY, 0.80f);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, -45f);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, -45f);
+                        break;
+                    }
+                case 12: // LieDown
+                    {
+                        float liePitch = (s.walkSimPitchDeg < -5f) ? s.walkSimPitchDeg : -86f;
+                        Q4 upperLieRot = RigMath.FromUnityEulerDeg(liePitch, userLegsSmoothedYaw, 0f);
+                        V3 lieHipOff = RigMath.Rotate(upperLieRot, new V3(0f, -0.44f * rigSc, -0.01f * rigSc));
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(upperLieRot, flipZ));
+                        legPos = new V3(userPos.x + lieHipOff.x + leadX, userPos.y + lieHipOff.y + leadY, userPos.z + lieHipOff.z + leadZ);
+                        legBotRPos = new V3(0.12f, 0.82f, 0.04f);
+                        legBotLPos = new V3(-0.12f, 0.82f, 0.04f);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, 0f, pointAlongShin: true);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, 0f, pointAlongShin: true);
+                        break;
+                    }
+                case 13: // Flip
+                    {
+                        Q4 upperFlipRot = RigMath.FromUnityEulerDeg(s.walkSimPitchDeg + s.walkSimFlipPitch, userLegsSmoothedYaw, s.walkSimFlipRoll);
+                        V3 flipHipOff = RigMath.Rotate(upperFlipRot, new V3(0f, -0.44f * rigSc, -0.01f * rigSc));
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(upperFlipRot, flipZ));
+                        legPos = new V3(userPos.x + flipHipOff.x + leadX, userPos.y + flipHipOff.y + leadY, userPos.z + flipHipOff.z + leadZ);
+                        legBotRPos = new V3(0.13f, 0.44f, 0.22f);
+                        legBotLPos = new V3(-0.13f, 0.44f, 0.22f);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, 0f);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, 0f);
+                        break;
+                    }
+                case 10: // Fly
+                    {
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(4f, userLegsSmoothedYaw, 0f), flipZ));
+                        legPos = new V3(baseX, userPos.y + leadY - topGap, baseZ);
+                        legBotRPos = new V3(0.115f, 0.82f, -0.12f);
+                        legBotLPos = new V3(-0.115f, 0.82f, -0.12f);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, 22f);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, 22f);
+                        break;
+                    }
+                default: // 1 = Idle
+                    {
+                        float standY = Math.Clamp(heightAboveGround / rigSc, 0.76f, 0.84f);
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(0f, userLegsSmoothedYaw, 0f), flipZ));
+                        legPos = new V3(baseX, legTorsoY, baseZ);
+                        legBotRPos = new V3(0.115f, standY, 0.02f);
+                        legBotLPos = new V3(-0.115f, standY, 0.02f);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, 0f);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, 0f);
+                        break;
+                    }
+            }
+        }
+        else
+        {
+            float walkLean = gSit ? gLean : Math.Clamp(fwdVel * 1.4f, -6f, 8f);
+            legBodyRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(walkLean * 0.45f, userLegsSmoothedYaw, 0f), flipZ));
+            float vrBaseY = Math.Clamp(baseFootY, 0.76f, 0.84f);
+            if (gSit || amp <= 0.02f)
+            {
+                legBotRPos = new(0.115f, vrBaseY - danceKnee, baseFootZ);
+                legBotLPos = new(-0.115f, vrBaseY - danceKnee, baseFootZ);
+                legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, gSit ? -35f : 0f);
+                legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, gSit ? -35f : 0f);
+            }
+            else
+            {
+                float vrPhase = userLegsStepPhase / (float)(Math.PI * 2.0);
+                EvaluateClassicWalkLeg(vrPhase, dirRight, dirFwd, amp, 0.26f, 0.24f, 0.16f, vrBaseY, 0.56f, true, out float lx, out float ly, out float lz, out float lp);
+                EvaluateClassicWalkLeg(vrPhase + 0.5f, dirRight, dirFwd, amp, 0.26f, 0.24f, 0.16f, vrBaseY, 0.56f, false, out float rx, out float ry, out float rz, out float rp);
+                legBotRPos = new(lx, Math.Max(0.56f, ly - danceKnee), lz);
+                legBotLPos = new(rx, Math.Max(0.56f, ry - danceKnee), rz);
+                legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, lp);
+                legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, rp);
+            }
+            legPos = new V3(baseX, legTorsoY, baseZ);
+        }
+
+        Q4 legHeadRot = (float.IsFinite(s.legHeadRotX) && float.IsFinite(s.legHeadRotY) && float.IsFinite(s.legHeadRotZ))
+            ? RigMath.FromUnityEulerDeg(s.legHeadRotX, s.legHeadRotY, s.legHeadRotZ)
+            : HiddenInsideBodyHeadRot;
+
+        slotPoses[legSlot] = new BotFormationPose
+        {
+            Valid = true,
+            Pos = legPos,
+            BodyRot = legBodyRot,
+            HeadRot = legHeadRot,
+            LHandPos = legBotLPos,
+            LHandRot = legBotLRot,
+            RHandPos = legBotRPos,
+            RHandRot = legBotRRot,
+            HandPosition = 0,
+            Yaw = userLegsSmoothedYaw,
+            IsLowerLimbRole = true,
+            UseForwardKneeIK = s.hasLegIkData,
+            TargetBodyRot = s.legIkBodyInitRot,
+            LeftElbowDir = s.legIkLeftElbowDir,
+            RightElbowDir = s.legIkRightElbowDir,
+            UseNativeHoldWeld = useHoldWeld,
+            NativeHoldViewId = useHoldWeld ? s.nativeHoldViewId : -1,
+            NativeHoldOffset = useHoldWeld ? s.nativeHoldOffset : default
+        };
+
+        // Extra bots cleanly orbit in a non-overlapping companion ring around the user
+        int extraCount = active.Count - 1;
+        if (extraCount > 0)
+        {
+            float ringR = Math.Max(2.4f, s.radius);
+            for (int rank = 1; rank < active.Count; rank++)
+            {
+                int extraSlot = active[rank].Slot;
+                double ang = (Math.PI * 2.0 * (rank - 1)) / extraCount + now * 0.25;
+                float ex = userPos.x + (float)Math.Cos(ang) * ringR;
+                float ez = userPos.z + (float)Math.Sin(ang) * ringR;
+                float ey = SampleSlotSurfaceY(s, extraSlot, surfaceY) + StandingRigHeight * rigSc;
+                float bounce = Math.Abs((float)Math.Sin(now * 3.6 + rank * 0.8)) * 0.08f * rigSc;
+                float faceYaw = YawDegFrom(new V3(userPos.x - ex, 0f, userPos.z - ez));
+                float clap = (float)Math.Sin(now * 4.2 + rank) * 0.08f;
+
+                slotPoses[extraSlot] = new BotFormationPose
+                {
+                    Valid = true,
+                    Pos = new V3(ex, ey + bounce, ez),
+                    BodyRot = RigMath.FromYawDeg(faceYaw),
+                    HeadRot = RigMath.FromUnityEulerDeg((float)Math.Sin(now * 2.8 + rank) * 8f, 0f, 0f),
+                    LHandPos = new V3(-0.22f + clap * 0.8f, -0.10f + Math.Abs(clap) * 0.5f, 0.34f),
+                    LHandRot = RigMath.Identity,
+                    RHandPos = new V3(0.22f - clap * 0.8f, -0.10f + Math.Abs(clap) * 0.5f, 0.34f),
+                    RHandRot = RigMath.Identity,
+                    HandPosition = 0,
+                    Yaw = faceYaw,
+                    IsLowerLimbRole = false
+                };
+            }
+        }
+    }
+
+    // Mode 123: Head-Stack Totem (On Me) - bots balance vertically on user's head
+
+    private void UpdateHeadStackTotem(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, double now, float dt)
+    {
+        if (active == null || active.Count == 0) return;
+
+        bool targetingLocal = s.targetActor <= 0 || s.targetActor == s.localActorNr;
+        bool hasLiveBody = s.poseValid &&
+            (Math.Abs(s.bodyPos.x) > 0.001f || Math.Abs(s.bodyPos.y) > 0.001f || Math.Abs(s.bodyPos.z) > 0.001f);
+
+        V3 userPos = anchorPos;
+        V3 userFwd = NormFlat(anchorFwd);
+        if (targetingLocal && hasLiveBody)
+        {
+            userPos = s.bodyPos;
+            float qm = s.bodyRot.x * s.bodyRot.x + s.bodyRot.y * s.bodyRot.y + s.bodyRot.z * s.bodyRot.z + s.bodyRot.w * s.bodyRot.w;
+            if (float.IsFinite(qm) && qm > 0.01f)
+            {
+                V3 bodyFwd = RigMath.Rotate(RigMath.Normalize(s.bodyRot), new V3(0f, 0f, 1f));
+                if (bodyFwd.x * bodyFwd.x + bodyFwd.z * bodyFwd.z > 0.01f)
+                    userFwd = NormFlat(bodyFwd);
+            }
+        }
+
+        float targetYaw = YawDegFrom(userFwd);
+        if (!headTotemInit)
+        {
+            headTotemInit = true;
+            headTotemPrevPos = userPos;
+            headTotemPrevYaw = targetYaw;
+            headTotemSmoothedYaw = targetYaw;
+            headTotemVel = default;
+            headTotemTurnRate = 0f;
+        }
+        else if (dt > 0.0005f)
+        {
+            float dx = userPos.x - headTotemPrevPos.x;
+            float dy = userPos.y - headTotemPrevPos.y;
+            float dz = userPos.z - headTotemPrevPos.z;
+            V3 rawVel = (dx * dx + dy * dy + dz * dz <= 9f)
+                ? new V3(Math.Clamp(dx / dt, -10f, 10f), Math.Clamp(dy / dt, -10f, 10f), Math.Clamp(dz / dt, -10f, 10f))
+                : default;
+            float vAlpha = 1f - (float)Math.Exp(-9.0 * dt);
+            headTotemVel = new V3(
+                headTotemVel.x + (rawVel.x - headTotemVel.x) * vAlpha,
+                headTotemVel.y + (rawVel.y - headTotemVel.y) * vAlpha,
+                headTotemVel.z + (rawVel.z - headTotemVel.z) * vAlpha);
+
+            float rawTurn = Math.Clamp(DeltaAngleDeg(headTotemPrevYaw, targetYaw) / dt, -240f, 240f);
+            float tAlpha = 1f - (float)Math.Exp(-8.0 * dt);
+            headTotemTurnRate += (rawTurn - headTotemTurnRate) * tAlpha;
+            headTotemSmoothedYaw = LerpAngleDeg(headTotemSmoothedYaw, targetYaw, 1f - (float)Math.Exp(-11.0 * dt));
+
+            headTotemPrevPos = userPos;
+            headTotemPrevYaw = targetYaw;
+        }
+
+        float rigSc = EffectiveRigScale(s);
+        V3 fwd = ForwardFromYaw(headTotemSmoothedYaw);
+        V3 right = new(fwd.z, 0f, -fwd.x);
+        float velRight = headTotemVel.x * right.x + headTotemVel.z * right.z;
+
+        for (int rank = 0; rank < active.Count; rank++)
+        {
+            int slot = active[rank].Slot;
+            float swayFactor = (rank + 1) * 0.055f;
+            float trailX = Math.Clamp(-headTotemVel.x * swayFactor, -0.55f, 0.55f);
+            float trailZ = Math.Clamp(-headTotemVel.z * swayFactor, -0.55f, 0.55f);
+            float idleSway = (float)Math.Sin(now * 2.4 + rank * 0.65) * 0.035f * (rank + 1);
+            float turnLean = Math.Clamp(headTotemTurnRate * 0.0028f * (rank + 1), -0.35f, 0.35f);
+
+            float px = userPos.x + trailX + right.x * (idleSway + turnLean * 0.4f);
+            float pz = userPos.z + trailZ + right.z * (idleSway + turnLean * 0.4f);
+            float py = userPos.y + (0.64f + rank * 0.62f) * rigSc;
+
+            float rankYaw = headTotemSmoothedYaw - Math.Clamp(headTotemTurnRate * 0.08f * rank, -32f, 32f);
+            float rollDeg = Math.Clamp(-velRight * 3.5f * (rank + 1) + idleSway * 35f, -22f, 22f);
+            float tilt = Math.Clamp((idleSway + turnLean) * 0.35f, -0.18f, 0.18f);
+
+            slotPoses[slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new V3(px, py, pz),
+                BodyRot = RigMath.FromUnityEulerDeg(Math.Clamp(-headTotemVel.z * 2.2f, -10f, 10f), rankYaw, rollDeg),
+                HeadRot = RigMath.FromUnityEulerDeg((float)Math.Sin(now * 2.1 + rank) * 6f, 0f, -rollDeg * 0.4f),
+                LHandPos = new V3(-0.42f, 0.06f + tilt, 0.14f),
+                LHandRot = RigMath.Identity,
+                RHandPos = new V3(0.42f, 0.06f - tilt, 0.14f),
+                RHandRot = RigMath.Identity,
+                HandPosition = 0,
+                Yaw = rankYaw,
+                IsLowerLimbRole = false
+            };
+        }
+    }
+
+    // Mode 124: Legged Puppet (2 Bots) - upper + lower rig computed and
+    // serialized from the exact same BotEngine tick loop = 0.00ms separation.
+
+    private void UpdateLeggedPuppetPair(
+        BotState s, List<Bot> active, V3 anchorPos, V3 anchorFwd, float surfaceY, double now, float dt)
+    {
+        if (active == null || active.Count == 0) return;
+        _ = dt;
+
+        V3 baseFwd = NormFlat(anchorFwd);
+        V3 baseRight = new(baseFwd.z, 0f, -baseFwd.x);
+        float baseYaw = YawDegFrom(baseFwd);
+        float rigSc = EffectiveRigScale(s);
+        float topGap = Math.Clamp(s.legTorsoGap > 0.05f ? s.legTorsoGap : 0.34f, 0.24f, 0.52f) * rigSc;
+        float kneeBend = Math.Clamp(s.legKneeBend, 0.00f, 0.16f);
+        float fwdBias = 0f;
+        Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+        Q4 legHeadRot = (float.IsFinite(s.legHeadRotX) && float.IsFinite(s.legHeadRotY) && float.IsFinite(s.legHeadRotZ))
+            ? RigMath.FromUnityEulerDeg(s.legHeadRotX, s.legHeadRotY, s.legHeadRotZ)
+            : HiddenInsideBodyHeadRot;
+
+        int ws = s.walkSimState;
+        float phaseRad = s.walkSimPhase * (float)(Math.PI * 2.0);
+        float wsSin = (float)Math.Sin(phaseRad);
+        float wsCos = (float)Math.Cos(phaseRad);
+        float wsSpd = Math.Clamp(s.walkSimSpeed, 0f, 1.5f);
+        float dirRev = s.walkSimDirZ < -0.15f ? -1f : 1f;
+
+        int pairCount = active.Count / 2;
+        for (int p = 0; p < pairCount; p++)
+        {
+            int upperSlot = active[p * 2].Slot;
+            int lowerSlot = active[p * 2 + 1].Slot;
+
+            bool isRidePair = s.nemesisPuppetRide && p == 0;
+            float latOff = isRidePair ? 0f : (s.nemesisPuppetRide ? (1.45f + (p - 1) * 1.15f) : (1.45f + p * 1.15f));
+            float fwdOff = isRidePair ? 0f : 0.45f;
+            float rideLeadX = 0f, rideLeadY = 0f, rideLeadZ = 0f;
+            if (isRidePair && s.hasLiveVel)
+            {
+                rideLeadX = Math.Clamp(s.liveVelX * 0.08f, -0.45f * rigSc, 0.45f * rigSc);
+                rideLeadY = Math.Clamp(s.liveVelY * 0.06f, -0.15f * rigSc, 0.15f * rigSc);
+                rideLeadZ = Math.Clamp(s.liveVelZ * 0.08f, -0.45f * rigSc, 0.45f * rigSc);
+            }
+            float px = anchorPos.x + baseRight.x * latOff + baseFwd.x * fwdOff + rideLeadX;
+            float pz = anchorPos.z + baseRight.z * latOff + baseFwd.z * fwdOff + rideLeadZ;
+            float surfY = (isRidePair && s.hasLiveGroundY) ? s.liveGroundY : SampleSlotSurfaceY(s, lowerSlot, surfaceY);
+
+            V3 slideFwd = (ws == 6 && s.walkSimSlideDir.x * s.walkSimSlideDir.x + s.walkSimSlideDir.z * s.walkSimSlideDir.z > 0.01f)
+                ? NormFlat(s.walkSimSlideDir)
+                : baseFwd;
+            V3 slideRight = new(slideFwd.z, 0f, -slideFwd.x);
+            float pairYaw = ws == 6 ? YawDegFrom(slideFwd) : baseYaw;
+
+            float upperHeight = ws switch
+            {
+                12 => 0.13f, // LieDown
+                11 => (0.44f + (topGap / rigSc - 0.34f)), // Sit
+                6 => (0.38f + (topGap / rigSc - 0.34f) * 0.58f),  // Slide
+                4 or 5 => (0.86f + (topGap / rigSc - 0.34f)), // Crouch
+                _ => (1.18f + (topGap / rigSc - 0.34f) - kneeBend * 0.6f)
+            };
+            V3 upperPos = isRidePair
+                ? new V3(px, anchorPos.y + rideLeadY, pz)
+                : new V3(px, surfY + upperHeight * rigSc, pz);
+            float upperPitch = ws switch
+            {
+                12 => (s.walkSimPitchDeg < -5f ? s.walkSimPitchDeg : -86f),
+                11 => -4f,
+                6 => (s.walkSimPitchDeg < -0.5f ? Math.Clamp(s.walkSimPitchDeg, -55f, 0f) : -55f),
+                3 or 4 or 5 or 9 => 6f,
+                2 => 1f,
+                7 => -6f,
+                8 or 10 => 4f,
+                _ => 0f
+            };
+            float upperRoll = 0f;
+            if (ws == 13)
+            {
+                upperPitch = s.walkSimPitchDeg + s.walkSimFlipPitch;
+                upperRoll = s.walkSimFlipRoll;
+            }
+            Q4 upperRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(upperPitch, pairYaw, upperRoll));
+
+            Q4 upperHeadRot = s.walkSimHeadGesture switch
+            {
+                1 => RigMath.FromUnityEulerDeg((float)Math.Sin(now * 9.5) * 20f, 0f, 0f),
+                2 => RigMath.FromUnityEulerDeg(0f, (float)Math.Sin(now * 11.0) * 26f, 0f),
+                _ => RigMath.Identity
+            };
+
+            // Default upper-body arms & palm orientations matching WalkSim 1:1
+            V3 uLPos = new(-0.21f, -0.54f, 0.06f);
+            V3 uRPos = new(0.21f, -0.54f, 0.06f);
+            V3 uLFinger = new(baseFwd.x * 0.47f, -0.88f, baseFwd.z * 0.47f);
+            V3 uRFinger = new(baseFwd.x * 0.47f, -0.88f, baseFwd.z * 0.47f);
+            V3 uLPalm = baseRight;
+            V3 uRPalm = new(-baseRight.x, 0f, -baseRight.z);
+
+            if (ws == 2 || ws == 3)
+            {
+                float latB = Math.Clamp((Math.Abs(s.walkSimDirX) - 0.15f) / 0.70f, 0f, 1f);
+                float swAmp = Math.Clamp(wsSpd * 1.25f, 0.10f, 1.30f) * dirRev * (1f - latB * 0.75f);
+                float sw = (float)Math.Cos(phaseRad) * (ws == 3 ? 0.105f : 0.075f) * swAmp;
+                float latLift = Math.Abs((float)Math.Sin(phaseRad)) * (ws == 3 ? 0.03f : 0.025f) * latB;
+                float latArmX = 0.22f + 0.07f * latB;
+                float fwdF = ws == 3 ? 0.50f : 0.45f;
+                float downF = ws == 3 ? -0.72f : -0.82f;
+                uLPos = new(-latArmX, (ws == 3 ? -0.50f : -0.54f) + Math.Max(0f, sw) * 0.4f + latLift, 0.05f + sw);
+                uRPos = new(latArmX, (ws == 3 ? -0.50f : -0.54f) + Math.Max(0f, -sw) * 0.4f + latLift, 0.05f - sw);
+                uLFinger = new(baseFwd.x * (fwdF + sw * 4f), downF, baseFwd.z * (fwdF + sw * 4f));
+                uRFinger = new(baseFwd.x * (fwdF - sw * 4f), downF, baseFwd.z * (fwdF - sw * 4f));
+            }
+            else if (ws == 11)
+            {
+                uLPos = new(-0.22f, -0.44f, 0.18f);
+                uRPos = new(0.22f, -0.44f, 0.18f);
+                uLFinger = new(baseFwd.x * 0.72f, -0.69f, baseFwd.z * 0.72f);
+                uRFinger = new(baseFwd.x * 0.72f, -0.69f, baseFwd.z * 0.72f);
+                uLPalm = new(0f, -1f, 0f);
+                uRPalm = new(0f, -1f, 0f);
+            }
+            else if (ws == 12)
+            {
+                uLPos = new(-0.26f, -0.12f, -0.10f);
+                uRPos = new(0.26f, -0.12f, -0.10f);
+            }
+            else if (ws == 4 || ws == 5)
+            {
+                float cLat = ws == 5 ? Math.Clamp((Math.Abs(s.walkSimDirX) - 0.15f) / 0.70f, 0f, 1f) : 0f;
+                float cSpd = ws == 5 ? Math.Clamp(wsSpd / 0.30f, 0.20f, 1.20f) : 0f;
+                float waddle = ws == 5 ? wsSin * 0.08f * cSpd * dirRev * (1f - cLat * 0.75f) : 0f;
+                uLPos = new(-0.24f, -0.34f, 0.16f + waddle);
+                uRPos = new(0.24f, -0.34f, 0.16f - waddle);
+                uLFinger = new(baseFwd.x * 0.85f, -0.52f, baseFwd.z * 0.85f);
+                uRFinger = new(baseFwd.x * 0.85f, -0.52f, baseFwd.z * 0.85f);
+            }
+            else if (ws == 6)
+            {
+                bool leftLead = s.walkSimSlideLeftLead;
+                if (leftLead)
+                {
+                    uLPos = new(-0.32f, -0.18f, 0.16f);
+                    uRPos = new(0.32f, -0.18f, -0.32f);
+                    uLFinger = new(slideFwd.x * 0.96f, -0.25f, slideFwd.z * 0.96f);
+                    uRFinger = new(-slideFwd.x * 0.96f, -0.28f, -slideFwd.z * 0.96f);
+                    uRPalm = new(0f, -1f, 0f);
+                }
+                else
+                {
+                    uLPos = new(-0.32f, -0.18f, -0.32f);
+                    uRPos = new(0.32f, -0.18f, 0.16f);
+                    uLFinger = new(-slideFwd.x * 0.96f, -0.28f, -slideFwd.z * 0.96f);
+                    uRFinger = new(slideFwd.x * 0.96f, -0.25f, slideFwd.z * 0.96f);
+                    uLPalm = new(0f, -1f, 0f);
+                }
+            }
+            else if (ws == 7)
+            {
+                uLPos = new(-0.28f, -0.30f, 0.18f);
+                uRPos = new(0.28f, -0.30f, 0.18f);
+                uLFinger = new(baseFwd.x * 0.95f, 0.25f, baseFwd.z * 0.95f);
+                uRFinger = new(baseFwd.x * 0.95f, 0.25f, baseFwd.z * 0.95f);
+            }
+            else if (ws == 8)
+            {
+                uLPos = new(-0.30f, -0.34f, 0.12f);
+                uRPos = new(0.30f, -0.34f, 0.12f);
+                uLFinger = new(baseFwd.x * 0.95f, -0.20f, baseFwd.z * 0.95f);
+                uRFinger = new(baseFwd.x * 0.95f, -0.20f, baseFwd.z * 0.95f);
+            }
+            else if (ws == 9)
+            {
+                uLPos = new(-0.26f, -0.42f, 0.14f);
+                uRPos = new(0.26f, -0.42f, 0.14f);
+                uLPalm = new(0f, -1f, 0f);
+                uRPalm = new(0f, -1f, 0f);
+            }
+            else if (ws == 10)
+            {
+                uLPos = new(-0.28f, -0.38f, 0.08f);
+                uRPos = new(0.28f, -0.38f, 0.08f);
+            }
+
+            // Apply live WalkSim gestures on upper bot with rotated palms
+            switch (s.walkSimGesture)
+            {
+                case 1: // Wave (open palm forward)
+                    float wSin = (float)Math.Sin(now * 9.5);
+                    uLPos = new(-0.34f + wSin * 0.18f, 0.34f, 0.14f);
+                    uLFinger = new(baseRight.x * (wSin * 0.38f), 1f, baseRight.z * (wSin * 0.38f));
+                    uLPalm = baseFwd;
+                    break;
+                case 2: // Point
+                    uLPos = new(-0.14f, -0.06f, 0.56f);
+                    uLFinger = baseFwd;
+                    uLPalm = new(baseRight.x * 0.76f, -0.65f, baseRight.z * 0.76f);
+                    break;
+                case 3: // Salute (flat knife hand at brow)
+                    uLPos = new(-0.12f, 0.14f, 0.20f);
+                    uLFinger = new(baseRight.x * 0.82f + baseFwd.x * 0.38f, 0.42f, baseRight.z * 0.82f + baseFwd.z * 0.38f);
+                    uLPalm = new(baseFwd.x * 0.52f, -0.85f, baseFwd.z * 0.52f);
+                    break;
+                case 4: // Clap (palms flat facing each other!)
+                    float gap = 0.025f + 0.145f * (0.5f - 0.5f * (float)Math.Cos(now * 11.0));
+                    uLPos = new(-gap, -0.24f, 0.34f);
+                    uRPos = new(gap, -0.24f, 0.34f);
+                    uLFinger = new(baseFwd.x * 0.45f, 0.89f, baseFwd.z * 0.45f);
+                    uRFinger = new(baseFwd.x * 0.45f, 0.89f, baseFwd.z * 0.45f);
+                    uLPalm = baseRight;
+                    uRPalm = new(-baseRight.x, 0f, -baseRight.z);
+                    break;
+                case 5: // HandsUp (palms forward)
+                    uLPos = new(-0.34f, 0.34f, 0.10f);
+                    uRPos = new(0.34f, 0.34f, 0.10f);
+                    uLFinger = new(baseFwd.x * 0.38f, 0.92f, baseFwd.z * 0.38f);
+                    uRFinger = new(baseFwd.x * 0.38f, 0.92f, baseFwd.z * 0.38f);
+                    uLPalm = baseFwd;
+                    uRPalm = baseFwd;
+                    break;
+            }
+
+            Q4 uLRot = ComputeFusedUpperHandRot(upperRot, baseFwd, baseRight, isLeft: true, uLFinger, uLPalm);
+            Q4 uRRot = ComputeFusedUpperHandRot(upperRot, baseFwd, baseRight, isLeft: false, uRFinger, uRPalm);
+
+            // Lower Rz(180°) leg rig welded tightly to upperPos
+            float legGap = ws == 11 ? Math.Max(0.24f * rigSc, topGap - 0.02f * rigSc) : (ws == 6 ? (topGap + 0.02f * rigSc) : topGap);
+            V3 hipOff = RigMath.Rotate(upperRot, new V3(0f, -legGap, fwdBias));
+            V3 legPos = new(upperPos.x + hipOff.x, upperPos.y + hipOff.y, upperPos.z + hipOff.z);
+            Q4 legRot = RigMath.Normalize(RigMath.Mul(upperRot, flipZ));
+            float standY = Math.Clamp((legPos.y - (surfY + 0.04f * rigSc)) / rigSc - kneeBend, 0.72f, 0.84f);
+            float restZ = 0.04f + kneeBend * 0.45f;
+
+            V3 legBotRPos = new(0.115f, Math.Clamp(standY, 0.76f, 0.84f), 0.02f);
+            V3 legBotLPos = new(-0.115f, Math.Clamp(standY, 0.76f, 0.84f), 0.02f);
+            Q4 legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, 0f);
+            Q4 legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, 0f);
+            int upperHandPos = 0;
+
+            if (s.emote < 0)
+            {
+                mode124EmoteFbSeq = -1;
+                mode124EmoteFbIdx = -1;
+            }
+            if (s.emote >= 0 && FortniteEmoteLibrary.TryGetBakedClipAsync(s.emote, out var clip) && clip != null)
+            {
+                double sampleTime = ResolveFormationEmoteSampleTime(
+                    s.emoteSeq, s.emote, s.emoteSpeed, s.emoteFreeze, now,
+                    ref mode124EmoteFbSeq, ref mode124EmoteFbIdx, ref mode124EmoteFbStart);
+                var ef = clip.Sample(sampleTime, clip.Loop);
+                bool fullBody = clip.HasFullBodyRotation;
+                // Allow full-body floor emotes (Worm, Pushups, Breakdance) to drop all the way to the ground while keeping both bodies rigidly welded
+                float eOffX = Math.Clamp(ef.BodyOffset.x, fullBody ? -0.85f : -0.35f, fullBody ? 0.85f : 0.35f) * rigSc;
+                float eOffY = Math.Clamp(ef.BodyOffset.y, fullBody ? -1.40f : -0.22f, fullBody ? 0.90f : 0.05f) * rigSc;
+                float eOffZ = Math.Clamp(ef.BodyOffset.z, fullBody ? -0.85f : -0.35f, fullBody ? 0.85f : 0.35f) * rigSc;
+                V3 rotatedOff = RigMath.Rotate(RigMath.FromUnityEulerDeg(0f, baseYaw, 0f), new V3(eOffX, eOffY, eOffZ));
+                upperPos = new(upperPos.x + rotatedOff.x, upperPos.y + rotatedOff.y, upperPos.z + rotatedOff.z);
+
+                upperRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(0f, baseYaw, 0f), ef.BodyRot));
+                upperHeadRot = ef.HeadRot;
+                uLPos = ef.LHandPos;
+                uRPos = ef.RHandPos;
+                uLRot = ef.LHandRot;
+                uRRot = ef.RHandRot;
+
+                var emoteDef = (s.emote >= 0 && s.emote < FortniteEmoteCatalog.All.Count)
+                    ? FortniteEmoteCatalog.All[s.emote]
+                    : null;
+                upperHandPos = Bot.ResolveEmoteHandPosition(emoteDef, ef);
+
+                V3 eFwd = NormFlat(RigMath.Rotate(upperRot, new V3(0f, 0f, 1f)));
+                float eYaw = YawDegFrom(eFwd);
+                V3 eRight = new(eFwd.z, 0f, -eFwd.x);
+
+                FortniteEmoteLibrary.ResolveEmoteLegPose(
+                    ef, sampleTime,
+                    out _, out V3 lFootZ, out V3 rFootZ,
+                    out float lFootPitch, out float rFootPitch, out float hipRoll, out float hipYaw);
+                hipOff = RigMath.Rotate(upperRot, new V3(0f, -topGap, 0f));
+                legPos = new(upperPos.x + hipOff.x, upperPos.y + hipOff.y, upperPos.z + hipOff.z);
+                legRot = RigMath.Normalize(RigMath.Mul(upperRot, flipZ));
+                float minUpperY = surfY + 0.14f * rigSc;
+                if (upperPos.y < minUpperY)
+                {
+                    float lift = minUpperY - upperPos.y;
+                    upperPos = new(upperPos.x, upperPos.y + lift, upperPos.z);
+                    legPos = new(legPos.x, legPos.y + lift, legPos.z);
+                }
+                float minLegY = surfY + 0.12f * rigSc;
+                if (legPos.y < minLegY)
+                {
+                    float lift = minLegY - legPos.y;
+                    upperPos = new(upperPos.x, upperPos.y + lift, upperPos.z);
+                    legPos = new(legPos.x, legPos.y + lift, legPos.z);
+                }
+                float floorFootY = Math.Clamp((legPos.y - (surfY + 0.04f * rigSc)) / rigSc, 0.42f, 0.84f);
+                float lY = lFootZ.y, rY = rFootZ.y;
+                if (!fullBody)
+                {
+                    float maxRawY = Math.Max(lY, rY);
+                    float jumpFade = 1f - Math.Clamp((ef.BodyOffset.y - 0.26f) / 0.14f, 0f, 1f);
+                    if (maxRawY > 0.15f && jumpFade > 0.01f)
+                    {
+                        float pinShift = Math.Clamp(floorFootY - maxRawY, -0.25f, 0.30f) * jumpFade;
+                        lY += pinShift;
+                        rY += pinShift;
+                    }
+                }
+                float maxFootY = fullBody ? 0.86f : floorFootY;
+                legBotRPos = new(Math.Clamp(lFootZ.x, -0.62f, 0.62f), Math.Clamp(lY, 0.06f, maxFootY), Math.Clamp(lFootZ.z, -0.62f, 0.68f));
+                legBotLPos = new(Math.Clamp(rFootZ.x, -0.62f, 0.62f), Math.Clamp(rY, 0.06f, maxFootY), Math.Clamp(rFootZ.z, -0.62f, 0.68f));
+                legBotRRot = ComputeFusedFootRot(legRot, eFwd, eRight, isLeftHandBone: false, lFootPitch, pointAlongShin: fullBody);
+                legBotLRot = ComputeFusedFootRot(legRot, eFwd, eRight, isLeftHandBone: true, rFootPitch, pointAlongShin: fullBody);
+            }
+            else if (ws == 11) // Sit
+            {
+                float minSitY = surfY + 0.10f * rigSc;
+                if (legPos.y < minSitY)
+                {
+                    float lift = minSitY - legPos.y;
+                    upperPos = new(upperPos.x, upperPos.y + lift, upperPos.z);
+                    legPos = new(legPos.x, legPos.y + lift, legPos.z);
+                }
+                float sitFootY = Math.Clamp((legPos.y - (surfY + 0.04f * rigSc)) / rigSc + 0.04f, 0.08f, 0.16f);
+                legBotRPos = new(0.12f, sitFootY, 0.80f);
+                legBotLPos = new(-0.12f, sitFootY, 0.80f);
+                legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, -45f);
+                legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, -45f);
+            }
+            else if (ws == 12) // LieDown
+            {
+                float minLieY = surfY + 0.10f * rigSc;
+                if (legPos.y < minLieY)
+                {
+                    float lift = minLieY - legPos.y;
+                    upperPos = new(upperPos.x, upperPos.y + lift, upperPos.z);
+                    legPos = new(legPos.x, legPos.y + lift, legPos.z);
+                }
+                legBotRPos = new(0.12f, 0.82f, 0.04f);
+                legBotLPos = new(-0.12f, 0.82f, 0.04f);
+                legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, 0f, pointAlongShin: true);
+                legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, 0f, pointAlongShin: true);
+            }
+            else if (ws == 13) // Flip
+            {
+                legBotRPos = new(0.13f, 0.44f, 0.22f);
+                legBotLPos = new(-0.13f, 0.44f, 0.22f);
+                legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, 0f);
+                legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, 0f);
+            }
+            else if (ws == 6) // Slide
+            {
+                float minSlideY = surfY + 0.16f * rigSc;
+                if (legPos.y < minSlideY)
+                {
+                    float lift = minSlideY - legPos.y;
+                    upperPos = new(upperPos.x, upperPos.y + lift, upperPos.z);
+                    legPos = new(legPos.x, legPos.y + lift, legPos.z);
+                }
+                legBotRPos = s.walkSimSlideLeftLead ? new(0.12f, 0.78f, 0.39f) : new(0.13f, 0.75f, 0.37f);
+                legBotLPos = s.walkSimSlideLeftLead ? new(-0.13f, 0.75f, 0.37f) : new(-0.12f, 0.78f, 0.39f);
+                legBotRRot = ComputeFusedFootRot(legRot, slideFwd, slideRight, isLeftHandBone: false, 0f, pointAlongShin: true);
+                legBotLRot = ComputeFusedFootRot(legRot, slideFwd, slideRight, isLeftHandBone: true, 0f, pointAlongShin: true);
+            }
+            else if (ws == 2 || ws == 3) // Walk / Sprint (speed-scaled, sideways strafe, reversed backup)
+            {
+                float baseY = Math.Clamp(standY, 0.76f, 0.84f);
+                float sf = ws == 3 ? 0.30f : 0.26f;
+                float sb = ws == 3 ? 0.28f : 0.24f;
+                float la = ws == 3 ? 0.24f : 0.16f;
+                float my = ws == 3 ? 0.48f : 0.56f;
+                float gaitSpd = ws == 3 ? Math.Clamp(wsSpd, 0.35f, 1.35f) : Math.Clamp(wsSpd / 0.55f, 0.15f, 1.35f);
+                EvaluateClassicWalkLeg(s.walkSimPhase, s.walkSimDirX, s.walkSimDirZ, gaitSpd, sf, sb, la, baseY, my, true, out float lx, out float ly, out float lz, out float lp);
+                EvaluateClassicWalkLeg(s.walkSimPhase + 0.5f, s.walkSimDirX, s.walkSimDirZ, gaitSpd, sf, sb, la, baseY, my, false, out float rx, out float ry, out float rz, out float rp);
+                legBotRPos = new(lx, ly, lz);
+                legBotLPos = new(rx, ry, rz);
+                legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, lp);
+                legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, rp);
+            }
+            else if (ws == 4 || ws == 5) // Crouch
+            {
+                float cy = Math.Clamp((legPos.y - (surfY + 0.04f * rigSc)) / rigSc, 0.44f, 0.54f);
+                if (ws == 5)
+                {
+                    float cwNormSpd = Math.Clamp(wsSpd / 0.30f, 0.20f, 1.20f);
+                    EvaluateClassicWalkLeg(s.walkSimPhase, s.walkSimDirX, s.walkSimDirZ, cwNormSpd, 0.14f, 0.12f, 0.06f, cy, 0.34f, true, out float lx, out float ly, out float lz, out float lp);
+                    EvaluateClassicWalkLeg(s.walkSimPhase + 0.5f, s.walkSimDirX, s.walkSimDirZ, cwNormSpd, 0.14f, 0.12f, 0.06f, cy, 0.34f, false, out float rx, out float ry, out float rz, out float rp);
+                    legBotRPos = new(lx + 0.01f, ly, lz + 0.06f);
+                    legBotLPos = new(rx - 0.01f, ry, rz + 0.06f);
+                    legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, lp * 0.6f);
+                    legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, rp * 0.6f);
+                }
+                else
+                {
+                    legBotRPos = new(0.145f, cy, 0.08f);
+                    legBotLPos = new(-0.145f, cy, 0.08f);
+                }
+            }
+
+            slotPoses[upperSlot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = upperPos,
+                BodyRot = upperRot,
+                HeadRot = upperHeadRot,
+                LHandPos = uLPos,
+                LHandRot = uLRot,
+                RHandPos = uRPos,
+                RHandRot = uRRot,
+                HandPosition = upperHandPos,
+                Yaw = baseYaw,
+                IsLowerLimbRole = false
+            };
+
+            slotPoses[lowerSlot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = legPos,
+                BodyRot = legRot,
+                HeadRot = legHeadRot,
+                LHandPos = legBotLPos,
+                LHandRot = legBotLRot,
+                RHandPos = legBotRPos,
+                RHandRot = legBotRRot,
+                HandPosition = 0,
+                Yaw = baseYaw,
+                IsLowerLimbRole = true,
+                UseForwardKneeIK = s.hasLegIkData,
+                TargetBodyRot = s.legIkBodyInitRot,
+                LeftElbowDir = s.legIkLeftElbowDir,
+                RightElbowDir = s.legIkRightElbowDir
+            };
+        }
+
+        // Odd leftover bot stands upright as a companion beside the pairs
+        if (active.Count % 2 == 1)
+        {
+            int oddSlot = active[active.Count - 1].Slot;
+            float latOff = 1.45f + pairCount * 1.15f;
+            float ox = anchorPos.x + baseRight.x * latOff + baseFwd.x * 0.45f;
+            float oz = anchorPos.z + baseRight.z * latOff + baseFwd.z * 0.45f;
+            float oy = SampleSlotSurfaceY(s, oddSlot, surfaceY) + StandingRigHeight * rigSc;
+            slotPoses[oddSlot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = new(ox, oy, oz),
+                BodyRot = RigMath.FromYawDeg(baseYaw),
+                HeadRot = RigMath.Identity,
+                LHandPos = new(-0.24f, -0.56f, 0.04f),
+                LHandRot = RigMath.Identity,
+                RHandPos = new(0.24f, -0.56f, 0.04f),
+                RHandRot = RigMath.Identity,
+                HandPosition = 0,
+                Yaw = baseYaw,
+                IsLowerLimbRole = false
+            };
+        }
+    }
+}

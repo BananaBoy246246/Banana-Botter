@@ -1,0 +1,25 @@
+# Build outputs
+**/bin/
+**/obj/
+Release/
+GitHub Release/
+*.dll.mdb
+*.pdb
+
+# User / IDE files
+*.user
+*.suo
+*.log
+*.cache
+.vs/
+.vscode/
+
+# Python
+__pycache__/
+*.pyc
+
+# Secrets & runtime data (never commit)
+Accounts/
+*.maFile
+keys.json
+BotEngine/

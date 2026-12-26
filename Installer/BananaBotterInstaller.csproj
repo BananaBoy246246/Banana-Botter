@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>BananaBotterInstaller</AssemblyName>
+    <RootNamespace>BananaBotterInstaller</RootNamespace>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <PayloadPluginPath Condition="'$(PayloadPluginPath)' == ''">..\Release\Banana_Botter_Menu.dll</PayloadPluginPath>
+    <PayloadEnginePath Condition="'$(PayloadEnginePath)' == ''">..\Release\BotEngine.exe</PayloadEnginePath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(PayloadPluginPath)" LogicalName="BananaBotterInstaller.Payloads.Banana_Botter_Menu.dll" Condition="Exists('$(PayloadPluginPath)')" />
+    <EmbeddedResource Include="$(PayloadEnginePath)" LogicalName="BananaBotterInstaller.Payloads.BotEngine.exe" Condition="Exists('$(PayloadEnginePath)')" />
+  </ItemGroup>
+</Project>

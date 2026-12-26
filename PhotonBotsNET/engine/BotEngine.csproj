@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>BotEngine</AssemblyName>
+    <RootNamespace>BotEngine</RootNamespace>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="AssetsTools.NET" Version="3.0.0" />
+    <PackageReference Include="Concentus" Version="2.2.3" />
+    <PackageReference Include="Fmod5Sharp" Version="3.0.1" />
+    <PackageReference Include="NAudio.Core" Version="2.1.0" />
+    <PackageReference Include="NLayer" Version="1.15.0" />
+    <PackageReference Include="NVorbis" Version="0.10.5" />
+    <PackageReference Include="SteamKit2" Version="3.5.0" />
+    <PackageReference Include="System.Speech" Version="8.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\facade\facade.csproj" />
+    <ProjectReference Include="..\shim\shim.csproj" />
+    <Reference Include="Photon3Unity3D"><HintPath>..\lib\Photon3Unity3D.dll</HintPath></Reference>
+    <Reference Include="PhotonRealtime"><HintPath>..\lib\PhotonRealtime.dll</HintPath></Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="EmbeddedEmotes\tetowiggle.baked" LogicalName="BotEngine.EmbeddedEmotes.tetowiggle.baked" Condition="Exists('EmbeddedEmotes\tetowiggle.baked')" />
+    <EmbeddedResource Include="EmbeddedEmotes\tetowiggle.fsb" LogicalName="BotEngine.EmbeddedEmotes.tetowiggle.fsb" Condition="Exists('EmbeddedEmotes\tetowiggle.fsb')" />
+    <EmbeddedResource Include="EmbeddedEmotes\birdbrain.baked" LogicalName="BotEngine.EmbeddedEmotes.birdbrain.baked" Condition="Exists('EmbeddedEmotes\birdbrain.baked')" />
+    <EmbeddedResource Include="EmbeddedEmotes\birdbrain.ogg" LogicalName="BotEngine.EmbeddedEmotes.birdbrain.ogg" Condition="Exists('EmbeddedEmotes\birdbrain.ogg')" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(BundleSingleFileAssets)' == 'true'">
+    <Content Include="..\..\BotEngine\fn" Link="fn" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="false" Condition="Exists('..\..\BotEngine\fn')" />
+    <Content Include="..\..\BotEngine\atlasemotes" Link="atlasemotes" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="false" Condition="Exists('..\..\BotEngine\atlasemotes')" />
+    <Content Include="..\..\BotEngine\colossalemotes" Link="colossalemotes" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="false" Condition="Exists('..\..\BotEngine\colossalemotes')" />
+    <Content Include="..\..\BotEngine\Sounds\**\*.mp3" Link="Sounds\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="false" Condition="Exists('..\..\BotEngine\Sounds')" />
+  </ItemGroup>
+</Project>
+

@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- GitHub repo uses SHA-256 object format; SourceLink targets expect SHA-1 hashes. -->
+    <EnableSourceLink>false</EnableSourceLink>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+</Project>

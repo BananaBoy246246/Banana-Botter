@@ -1,0 +1,170 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Banana_Botter_Menu</AssemblyName>
+    <RootNamespace>YellowBotMenu</RootNamespace>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+    <ResolveAssemblyWarnOrErrorOnTargetArchitectureMismatch>None</ResolveAssemblyWarnOrErrorOnTargetArchitectureMismatch>
+    <PublicizerClearCacheOnClean>true</PublicizerClearCacheOnClean>
+    <GorillaTagDir Condition="'$(GorillaTagDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Gorilla Tag</GorillaTagDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="0Harmony">
+      <HintPath>$(GorillaTagDir)\BepInEx\core\0Harmony.dll</HintPath>
+    </Reference>
+    <Reference Include="BepInEx">
+      <HintPath>$(GorillaTagDir)\BepInEx\core\BepInEx.dll</HintPath>
+    </Reference>
+    <Reference Include="Assembly-CSharp" Publicize="true">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\Assembly-CSharp.dll</HintPath>
+    </Reference>
+    <Reference Include="Assembly-CSharp-firstpass">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\Assembly-CSharp-firstpass.dll</HintPath>
+    </Reference>
+    <Reference Include="AA.Mothership" Publicize="true">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\AA.Mothership.dll</HintPath>
+    </Reference>
+    <Reference Include="Photon3Unity3D" Publicize="true">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\Photon3Unity3D.dll</HintPath>
+    </Reference>
+    <Reference Include="PhotonRealtime" Publicize="true">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\PhotonRealtime.dll</HintPath>
+    </Reference>
+    <Reference Include="PhotonUnityNetworking" Publicize="true">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\PhotonUnityNetworking.dll</HintPath>
+    </Reference>
+    <Reference Include="PlayFab" Publicize="true">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\PlayFab.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.PhysicsModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.UI.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.UIModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.UIModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.TextRenderingModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.InputLegacyModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.InputModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.InputModule.dll</HintPath>
+    </Reference>
+    <Reference Include="Unity.InputSystem">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\Unity.InputSystem.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.JSONSerializeModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.JSONSerializeModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.ImageConversionModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.ImageConversionModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.XRModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.XRModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.AudioModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.AudioModule.dll</HintPath>
+    </Reference>
+    <Reference Include="SteamVR">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\SteamVR.dll</HintPath>
+    </Reference>
+    <Reference Include="SteamVR_Actions">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\SteamVR_Actions.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.UnityWebRequestModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.UnityWebRequestModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.AssetBundleModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.AssetBundleModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UnityWebRequestAssetBundleModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.UnityWebRequestAssetBundleModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\Newtonsoft.Json.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.AnimationModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.AnimationModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.ParticleSystemModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.ParticleSystemModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UnityWebRequestAudioModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.UnityWebRequestAudioModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.VideoModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.VideoModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.TerrainModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.TerrainModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.VRModule">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\UnityEngine.VRModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="PhotonVoice">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\PhotonVoice.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.TextMeshPro">
+      <HintPath>$(GorillaTagDir)\Gorilla Tag_Data\Managed\Unity.TextMeshPro.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\BotEngine\juicewrld" LogicalName="YellowBotMenu.Resources.juicewrld" Condition="Exists('..\BotEngine\juicewrld')" />
+    <EmbeddedResource Include="..\BotEngine\fn" LogicalName="YellowBotMenu.Resources.fn" Condition="Exists('..\BotEngine\fn')" />
+    <EmbeddedResource Include="Resources\owner_banana.png" LogicalName="YellowBotMenu.Resources.owner_banana.png" Condition="Exists('Resources\owner_banana.png')" />
+    <EmbeddedResource Include="Resources\Models\buff_gorilla.bmpm" LogicalName="YellowBotMenu.Resources.Models.buff_gorilla.bmpm" Condition="Exists('Resources\Models\buff_gorilla.bmpm')" />
+    <EmbeddedResource Include="Resources\Models\monkus.bmpm" LogicalName="YellowBotMenu.Resources.Models.monkus.bmpm" Condition="Exists('Resources\Models\monkus.bmpm')" />
+    <EmbeddedResource Include="Resources\Models\penguin_paradise.bmpm" LogicalName="YellowBotMenu.Resources.Models.penguin_paradise.bmpm" Condition="Exists('Resources\Models\penguin_paradise.bmpm')" />
+    <EmbeddedResource Include="Resources\Models\yeeps.bmpm" LogicalName="YellowBotMenu.Resources.Models.yeeps.bmpm" Condition="Exists('Resources\Models\yeeps.bmpm')" />
+    <EmbeddedResource Include="Resources\Models\gtmodels\*.gtmodel" LogicalName="YellowBotMenu.Resources.Models.gtmodels.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="NullAgentLib\payload\NullListen.exe" LogicalName="NullAgentLib.bundle.NullListen.exe" Condition="Exists('NullAgentLib\payload\NullListen.exe')" />
+    <EmbeddedResource Include="NullAgentLib\payload\NullPlay.exe" LogicalName="NullAgentLib.bundle.NullPlay.exe" Condition="Exists('NullAgentLib\payload\NullPlay.exe')" />
+    <EmbeddedResource Include="NullAgentLib\payload\boot.mp3" LogicalName="NullAgentLib.bundle.boot.mp3" Condition="Exists('NullAgentLib\payload\boot.mp3')" />
+    <EmbeddedResource Include="NullAgentLib\payload\listening.mp3" LogicalName="NullAgentLib.bundle.listening.mp3" Condition="Exists('NullAgentLib\payload\listening.mp3')" />
+  </ItemGroup>
+
+  <Target Name="AutoDeployPlugin" AfterTargets="Build" Condition="'$(SkipAutoDeploy)' != 'true'">
+    <PropertyGroup>
+      <GorillaPluginsDir>$(GorillaTagDir)\BepInEx\plugins</GorillaPluginsDir>
+    </PropertyGroup>
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="..\Banana_Botter_Menu.dll" SkipUnchangedFiles="false" OverwriteReadOnlyFiles="true" />
+    <Copy Condition="Exists('$(GorillaPluginsDir)')" SourceFiles="$(TargetPath)" DestinationFiles="$(GorillaPluginsDir)\Banana_Botter_Menu.dll" SkipUnchangedFiles="false" OverwriteReadOnlyFiles="true" ContinueOnError="WarnAndContinue" />
+  </Target>
+</Project>

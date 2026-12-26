@@ -75,6 +75,57 @@ public static class Program
     [DllImport("winmm.dll")]
     private static extern uint timeEndPeriod(uint uPeriod);
 
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    private static string WriteStartupCrashLog(Exception ex, string context)
+    {
+        string text = $"[{DateTime.Now:O}] BotEngine fatal error ({context}):\r\n{ex}\r\n";
+        string[] candidates =
+        {
+            Path.Combine(ResolveEngineBaseDir(), "botengine_crash.log"),
+            Path.Combine(Path.GetTempPath(), "botengine_crash.log")
+        };
+        foreach (string path in candidates)
+        {
+            try
+            {
+                File.AppendAllText(path, text);
+                return path;
+            }
+            catch { }
+        }
+        return "(unable to write log)";
+    }
+
+    private static void FocusExistingBotEngineWindow()
+    {
+        try
+        {
+            int selfPid = Environment.ProcessId;
+            foreach (var proc in System.Diagnostics.Process.GetProcessesByName("BotEngine"))
+            {
+                try
+                {
+                    if (proc.Id == selfPid) continue;
+                    IntPtr hWnd = proc.MainWindowHandle;
+                    if (hWnd != IntPtr.Zero)
+                    {
+                        ShowWindow(hWnd, 9 /* SW_RESTORE */);
+                        SetForegroundWindow(hWnd);
+                        return;
+                    }
+                }
+                catch { }
+                finally { try { proc.Dispose(); } catch { } }
+            }
+        }
+        catch { }
+    }
+
     [STAThread]
     public static int Main(string[] args)
     {
@@ -100,16 +151,52 @@ public static class Program
         if (hasExternal && !forceGui)
             return RunHeadlessAsync(args).GetAwaiter().GetResult();
 
+        using var singleInstanceMutex = new Mutex(true, @"Local\BananaBotter_BotEngine_SingleInstance", out bool createdNew);
+        if (!createdNew)
+        {
+            FocusExistingBotEngineWindow();
+            return 0;
+        }
+
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) =>
+        {
+            string crashPath = WriteStartupCrashLog(e.Exception, "UI ThreadException");
+            Log.Write($"[fatal] UI thread exception saved to {crashPath}: {e.Exception.Message}");
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            if (e.ExceptionObject is Exception ex)
+                WriteStartupCrashLog(ex, "AppDomain UnhandledException");
+        };
+
         string baseDir = ResolveEngineBaseDir();
         string configPath = Arg(args, "--config") ?? Path.Combine(baseDir, "config.json");
         string accountsDir = Arg(args, "--accounts") ?? Path.Combine(baseDir, "Accounts");
         int port = int.TryParse(Arg(args, "--external"), out int p) ? p : 17322;
 
-        Application.SetHighDpiMode(HighDpiMode.SystemAware);
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new MainForm(configPath, accountsDir, port, autoConnectMenu: true));
-        return 0;
+        try
+        {
+            Application.SetHighDpiMode(HighDpiMode.SystemAware);
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new MainForm(configPath, accountsDir, port, autoConnectMenu: true));
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            string crashPath = WriteStartupCrashLog(ex, "Main");
+            try
+            {
+                MessageBox.Show(
+                    $"BotEngine failed to start:\n\n{ex.Message}\n\nDetails saved to: {crashPath}",
+                    "BotEngine Startup Error",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
+            catch { }
+            return 1;
+        }
     }
 
     private static void CleanStaleBundleExtractDirs()

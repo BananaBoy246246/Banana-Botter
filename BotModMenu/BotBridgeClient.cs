@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using GorillaGameModes;
@@ -6760,6 +6761,15 @@ namespace YellowBotMenu
             }
         }
 
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool DeleteFileW(string lpFileName);
+
         public void OpenEngineGuiNow()
         {
             StartHost();
@@ -6776,17 +6786,28 @@ namespace YellowBotMenu
                 {
                     try
                     {
-                        try
+                        for (int i = 0; i < running.Length; i++)
                         {
-                            string fn = running[0].MainModule?.FileName;
-                            if (!string.IsNullOrEmpty(fn))
-                                RememberEnginePath(fn);
+                            var proc = running[i];
+                            if (proc == null) continue;
+                            IntPtr hWnd = IntPtr.Zero;
+                            try { hWnd = proc.MainWindowHandle; } catch { }
+                            if (hWnd != IntPtr.Zero)
+                            {
+                                try { ShowWindow(hWnd, 9 /* SW_RESTORE */); SetForegroundWindow(hWnd); } catch { }
+                                try
+                                {
+                                    string fn = proc.MainModule?.FileName;
+                                    if (!string.IsNullOrEmpty(fn))
+                                        RememberEnginePath(fn);
+                                }
+                                catch { }
+                                summonLaunchedAt = Time.realtimeSinceStartup;
+                                StatusMessage = "Auto-linking open BotEngine.exe...";
+                                AddLocalLog("Detected open BotEngine.exe — focusing & auto-linking...");
+                                return;
+                            }
                         }
-                        catch { }
-                        summonLaunchedAt = Time.realtimeSinceStartup;
-                        StatusMessage = "Auto-linking open BotEngine.exe...";
-                        AddLocalLog("Detected open BotEngine.exe — auto-linking...");
-                        return;
                     }
                     finally
                     {
@@ -8150,7 +8171,7 @@ namespace YellowBotMenu
             {
                 try
                 {
-                    if (!launchedEngine.HasExited && Time.realtimeSinceStartup - summonLaunchedAt < 4.0f)
+                    if (!launchedEngine.HasExited && Time.realtimeSinceStartup - summonLaunchedAt < 8.0f)
                     {
                         StatusMessage = "Launching BotEngine.exe...";
                         return;
@@ -8167,6 +8188,8 @@ namespace YellowBotMenu
                 return;
             }
 
+            try { DeleteFileW(exe + ":Zone.Identifier"); } catch { }
+
             string workDir = Path.GetDirectoryName(exe) ?? baseDir;
             string args = $"--gui --external {Port}";
 
@@ -8177,9 +8200,8 @@ namespace YellowBotMenu
                     FileName = exe,
                     Arguments = args,
                     WorkingDirectory = workDir,
-                    UseShellExecute = true,
-                    CreateNoWindow = false,
-                    WindowStyle = ProcessWindowStyle.Normal
+                    UseShellExecute = false,
+                    CreateNoWindow = false
                 };
                 launchedEngine = Process.Start(psi);
             }
@@ -8197,8 +8219,9 @@ namespace YellowBotMenu
                         FileName = exe,
                         Arguments = args,
                         WorkingDirectory = workDir,
-                        UseShellExecute = false,
-                        CreateNoWindow = false
+                        UseShellExecute = true,
+                        CreateNoWindow = false,
+                        WindowStyle = ProcessWindowStyle.Normal
                     };
                     launchedEngine = Process.Start(psiFallback);
                 }

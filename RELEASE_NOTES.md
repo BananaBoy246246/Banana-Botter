@@ -1,23 +1,21 @@
-# Banana Botter v1.10.5
+# Banana Botter v1.10.6
 
 Open-source release with unobfuscated `Banana_Botter_Menu.dll` and `BotEngine.exe`. No accounts, tokens, or personal data are included.
 
 ```diff
-Changelog vs. 1.10.4
+Changelog vs. 1.10.5
 
 ADDED:
-+ Full open-source repository release for BotModMenu, PhotonBotsNET, and Installer
-+ Interactive keybinds menu on L-Ctrl + K (Setup -> Keybinds) supporting 21 rebindable actions with live capture, ESC cancel, and Backspace reset
-+ Portable GorillaTagDir MSBuild configuration and Directory.Build.props
++ Single-instance guard in BotEngine.exe that restores and focuses the existing window instead of colliding on duplicate launches
++ Startup crash logging (botengine_crash.log) and error dialog in BotEngine.exe so failures never exit silently
 
 CHANGED:
-+ Published unobfuscated Banana_Botter_Menu.dll and BotEngine.exe builds
-+ Renamed fused two-bot puppet mode to Legged Puppet (2 Bots) and cleaned HUD, nametag, and console labels
-+ Upgraded Bipedal Monke formations to use the fused leg rig, hip-tucked head placement, ground-aligned sit/slide poses, and walk scaling
++ BotBridgeClient now launches BotEngine.exe directly (UseShellExecute = false first) and strips Mark-of-the-Web Zone.Identifier streams before launch
++ OpenEngineGuiNow restores existing BotEngine GUI windows and ignores stale windowless processes
 
 FIXED:
-+ Fixed upper arm counter-swing direction in Bipedal Monke walk cycles
-+ Updated Bipedal Monke and scaled bipedal selftest assertions for the fused rig geometry
++ Isolated non-fatal MainForm startup steps (config, prefs, soundboard, watcher, HTTP deck) so corrupt local files or busy ports cannot stop BotEngine.exe from opening
++ Updated local BotEngine.exe deployment and removed a stale hardcoded fallback config path
 ```
 
 ## Downloads
@@ -25,6 +23,6 @@ Download `Banana_Botter_Menu.dll` and `BotEngine.exe` from this release.
 
 ### SHA-256 Checksums
 ```
-e5c0798d615c7cb7bbe05f746a1fcdae75b468452bda33c6c1c44b20b3f8d0ac  BotEngine.exe
-19ca5c75de46a29ebc20fadf4d8cf0c42d15069859715a963b4b8e5ed419eda5  Banana_Botter_Menu.dll
+da1c4e5e0ac73ff2fd7223d2f699d895c304f476710f456a479e8bc20fcce060  BotEngine.exe
+4cdf73bae455933a96792c055bd17780105e85e9858866de7480d49bdf0f96c3  Banana_Botter_Menu.dll
 ```

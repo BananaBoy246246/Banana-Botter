@@ -527,15 +527,16 @@ public sealed class MainForm : Form
 
         Log.SetSink(AppendLog);
 
-        LoadConfigFromDisk(quiet: true);
-        LoadDesktopPrefs();
-        EnsureAccountsDir();
-        ReloadAccounts();
-        SetupAccountsWatcher();
-        SoundboardLibrary.Initialize(AppContext.BaseDirectory);
+        try { LoadConfigFromDisk(quiet: true); } catch (Exception ex) { Log.Write($"[startup] LoadConfigFromDisk: {ex.Message}"); }
+        try { LoadDesktopPrefs(); } catch (Exception ex) { Log.Write($"[startup] LoadDesktopPrefs: {ex.Message}"); }
+        try { EnsureAccountsDir(); } catch (Exception ex) { Log.Write($"[startup] EnsureAccountsDir: {ex.Message}"); }
+        try { ReloadAccounts(); } catch (Exception ex) { Log.Write($"[startup] ReloadAccounts: {ex.Message}"); }
+        try { SetupAccountsWatcher(); } catch (Exception ex) { Log.Write($"[startup] SetupAccountsWatcher: {ex.Message}"); }
+        try { SoundboardLibrary.Initialize(AppContext.BaseDirectory); } catch (Exception ex) { Log.Write($"[startup] SoundboardLibrary.Initialize: {ex.Message}"); }
         grabCoordinator.OnNeckSnapped += _ => { };
         uiStateSnapshot = CaptureUiBotState();
         StartTickLoop();
+        try {
         BotDeckHttpServer.Start(
             () =>
             {
@@ -650,6 +651,7 @@ public sealed class MainForm : Form
                     () => menuState ??= (uiStateSnapshot?.ShallowCopy() ?? new BotState()),
                     ns => { menuState = ns; uiStateSnapshot = ns; });
             });
+        } catch (Exception ex) { Log.Write($"[startup] BotDeckHttpServer.Start: {ex.Message}"); }
 
         uiRefreshTimer = new System.Windows.Forms.Timer { Interval = 250 };
         uiRefreshTimer.Tick += (_, _) =>
@@ -8595,8 +8597,7 @@ public sealed class MainForm : Form
     {
         string[] candidates =
         {
-            configPath,
-            @"C:\Program Files (x86)\Steam\steamapps\common\Gorilla Tag\iisStupidMenu\PhotonBots\External\config.json"
+            configPath
         };
 
         foreach (string path in candidates)

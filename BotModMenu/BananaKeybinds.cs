@@ -27,7 +27,8 @@ namespace YellowBotMenu
         WalkSimShakeNo = 17,
         WalkSimFlip = 18,
         AdminLaserHold = 19,
-        AdminItemUseHold = 20
+        AdminItemUseHold = 20,
+        WalkSimSpider = 21
     }
 
     public static class BananaKeybinds
@@ -91,7 +92,8 @@ namespace YellowBotMenu
             new BindMeta { Action = BindAction.WalkSimShakeNo,     Title = "WalkSim Head: Shake No",            Description = "Trigger head shake animation",            Initial = "N", DefaultBind = "Digit2",            AllowUnbind = true,  AllowSoloModifier = false },
             new BindMeta { Action = BindAction.WalkSimFlip,        Title = "WalkSim Mid-Air 360 Flip",          Description = "Perform 360 flip while airborne",         Initial = "X", DefaultBind = "X",                 AllowUnbind = true,  AllowSoloModifier = false },
             new BindMeta { Action = BindAction.AdminLaserHold,     Title = "Admin Hand Laser (Hold)",           Description = "Hold to fire synced admin hand laser",    Initial = "L", DefaultBind = "L",                 AllowUnbind = true,  AllowSoloModifier = false },
-            new BindMeta { Action = BindAction.AdminItemUseHold,   Title = "Admin Holdable / Noli Throw (Hold)",Description = "Hold to fire item or aim/throw Noli Star",Initial = "U", DefaultBind = "G",                 AllowUnbind = true,  AllowSoloModifier = false }
+            new BindMeta { Action = BindAction.AdminItemUseHold,   Title = "Admin Holdable / Noli Throw (Hold)",Description = "Hold to fire item or aim/throw Noli Star",Initial = "U", DefaultBind = "G",                 AllowUnbind = true,  AllowSoloModifier = false },
+            new BindMeta { Action = BindAction.WalkSimSpider,      Title = "WalkSim / Legs: Spider Drop & Lunge",Description = "Toggle spider drop & quadruped scurry",  Initial = "S", DefaultBind = "LeftCtrl+S",        AllowUnbind = true,  AllowSoloModifier = false }
         };
 
         private static readonly KeyMapEntry[] KeyMap =

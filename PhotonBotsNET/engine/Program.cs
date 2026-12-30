@@ -134,6 +134,13 @@ public static class Program
         if (Array.IndexOf(args, "--selftest") >= 0)
             return RunSelfTest();
 
+        int tjIdx = Array.IndexOf(args, "--testjoin");
+        if (tjIdx >= 0)
+        {
+            string roomArg = (tjIdx + 1 < args.Length && !args[tjIdx + 1].StartsWith("--")) ? args[tjIdx + 1] : null;
+            return RunTestJoinAsync(args, roomArg).GetAwaiter().GetResult();
+        }
+
         int expIdx = Array.IndexOf(args, "--export-emote");
         if (expIdx >= 0 && expIdx + 5 < args.Length)
         {
@@ -9900,12 +9907,156 @@ public static class Program
                 Console.WriteLine("[PASS] Mode 124 Legged Puppet (2 Bots), rotated Clap/Wave hands, Puppet Ride, split audio (Mic->Top, Emotes->Legs) & Sit/LieDown/Flip verified.");
             }
 
+            // Selftest #96: Ctrl+S Spider Drop & Quadruped Lunge/Scurry across Mode 120, Mode 124, and Mode 78
+            {
+                var spCoord = new BotFormationCoordinator();
+                var spBots = new List<Bot>
+                {
+                    new Bot { Slot = 0, Nickname = "SpBot0" },
+                    new Bot { Slot = 1, Nickname = "SpBot1" }
+                };
+                // Mode 120 (My Legs)
+                var sp120 = new BotState
+                {
+                    mode = 120,
+                    walkSimState = 14,
+                    walkSimPitchDeg = 82f,
+                    walkSimSpeed = 1.0f,
+                    walkSimPhase = 0.25f,
+                    poseValid = true,
+                    bodyPos = new V3(0f, 11f, 0f),
+                    forward = new V3(0f, 0f, 1f),
+                    hasLiveGroundY = true,
+                    liveGroundY = 10.6f
+                };
+                spCoord.Update(spBots, sp120, sp120.bodyPos, sp120.forward, 60.0, 0.016f, requireJoined: false);
+                if (!spCoord.TryGetPose(0, out var p120) || !p120.Valid || !IsFinite(p120.Pos) || !IsFinite(p120.BodyRot))
+                    throw new Exception("Selftest #96: Mode 120 Spider pose invalid/non-finite");
+                if (Math.Abs(p120.LHandPos.x) < 0.40f || Math.Abs(p120.RHandPos.x) < 0.40f)
+                    throw new Exception($"Selftest #96: Mode 120 Spider legs not splayed wide (L={p120.LHandPos.x:F2}, R={p120.RHandPos.x:F2})");
+
+                // Mode 124 (Legged Puppet 2 Bots)
+                var sp124 = new BotState
+                {
+                    mode = 124,
+                    nemesisPuppetRide = true,
+                    walkSimState = 14,
+                    walkSimPitchDeg = 82f,
+                    walkSimSpeed = 1.0f,
+                    walkSimPhase = 0.35f,
+                    poseValid = true,
+                    bodyPos = new V3(0f, 11f, 0f),
+                    forward = new V3(0f, 0f, 1f),
+                    hasLiveGroundY = true,
+                    liveGroundY = 10.6f
+                };
+                spCoord.Update(spBots, sp124, sp124.bodyPos, sp124.forward, 60.5, 0.016f, requireJoined: false);
+                if (!spCoord.TryGetPose(0, out var u124) || !u124.Valid || !spCoord.TryGetPose(1, out var l124) || !l124.Valid)
+                    throw new Exception("Selftest #96: Mode 124 Spider pair poses invalid");
+                if (Math.Abs(u124.LHandPos.x) < 0.40f || Math.Abs(u124.RHandPos.x) < 0.40f ||
+                    Math.Abs(l124.LHandPos.x) < 0.40f || Math.Abs(l124.RHandPos.x) < 0.40f)
+                    throw new Exception($"Selftest #96: Mode 124 Spider limbs not splayed wide (uL={u124.LHandPos.x:F2}, lL={l124.LHandPos.x:F2})");
+
+                // Mode 78 (Bipedal Monke)
+                var sp78 = new BotState
+                {
+                    mode = 78,
+                    walkSimState = 14,
+                    walkSimPitchDeg = 82f,
+                    walkSimSpeed = 1.0f,
+                    walkSimPhase = 0.40f,
+                    poseValid = true,
+                    bodyPos = new V3(0f, 11f, 0f),
+                    forward = new V3(0f, 0f, 1f),
+                    hasLiveGroundY = true,
+                    liveGroundY = 10.6f
+                };
+                spCoord.Update(spBots, sp78, sp78.bodyPos, sp78.forward, 61.0, 0.016f, requireJoined: false);
+                if (!spCoord.TryGetPose(0, out var u78) || !u78.Valid || !spCoord.TryGetPose(1, out var l78) || !l78.Valid)
+                    throw new Exception("Selftest #96: Mode 78 Spider pair poses invalid");
+                if (Math.Abs(u78.LHandPos.x) < 0.40f || Math.Abs(l78.LHandPos.x) < 0.40f)
+                    throw new Exception($"Selftest #96: Mode 78 Spider limbs not splayed wide (uL={u78.LHandPos.x:F2}, lL={l78.LHandPos.x:F2})");
+
+                Console.WriteLine("[PASS] Ctrl+S Spider Drop & Quadruped Lunge/Scurry (Modes 120, 124, 78) verified.");
+            }
+
             Console.WriteLine("ALL SELFTESTS PASSED.");
             return 0;
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"SELFTEST FAILED: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunTestJoinAsync(string[] args, string roomOverride)
+    {
+        string baseDir = ResolveEngineBaseDir();
+        string configPath = Arg(args, "--config") ?? Path.Combine(baseDir, "config.json");
+        string accountsDir = Arg(args, "--accounts") ?? Path.Combine(baseDir, "Accounts");
+        string room = !string.IsNullOrWhiteSpace(roomOverride)
+            ? roomOverride.Trim().ToUpperInvariant()
+            : $"BCHK{Random.Shared.Next(1000, 9999)}";
+
+        try
+        {
+            if (!File.Exists(configPath))
+            {
+                string fallbackCfg = Path.Combine(AppContext.BaseDirectory ?? ".", "config.json");
+                if (File.Exists(fallbackCfg)) configPath = fallbackCfg;
+            }
+            Auth.Config = JsonSerializer.Deserialize<EngineConfig>(File.ReadAllText(configPath));
+            Console.WriteLine($"[testjoin] Config: AppVersion={Auth.Config.photonAppVersion}, PlayFab={Auth.Config.playfabTitleId}, AuthApi={Auth.Config.authApiBase}");
+
+            var accs = BotAccount.LoadAll(accountsDir);
+            BotAccount picked = null;
+            foreach (var a in accs)
+            {
+                if (a.HasToken) { picked = a; break; }
+            }
+            if (picked == null)
+            {
+                Console.Error.WriteLine($"[FAIL] No account with saved refresh token found in {accountsDir} (loaded {accs.Count}).");
+                return 1;
+            }
+
+            Console.WriteLine($"[testjoin] Using account '{picked.Username}' -> private room '{room}'");
+            var bundle = await Auth.FullAuth(picked, m => Console.WriteLine($"[auth] {m}"), allowInteractive: false);
+            var bot = new Bot();
+            await bot.Begin(bundle, 0, "BananaCheck", room, "us", "forest", joinOnly: true);
+
+            var testState = new BotState { room = room, region = 1 };
+            double start = Clock.Now;
+            while (Clock.Now - start < 22.0)
+            {
+                bot.Tick(testState, Bot.DefaultStumpSpawn, 0.05f, Clock.Now, activeBots: 1);
+                if (bot.Joined)
+                {
+                    Console.WriteLine($"[PASS] LIVE_JOIN_OK Room={bot.CurrentRoom?.Name ?? room} Actor={bot.ActorNumber} AppVersion={Auth.Config.photonAppVersion} Players={bot.CurrentRoom?.PlayerCount ?? 1}");
+                    bot.Leave();
+                    await Task.Delay(300);
+                    try { bundle.Steam?.Dispose(); } catch { }
+                    return 0;
+                }
+                if (bot.Failed)
+                {
+                    Console.Error.WriteLine($"[FAIL] Bot failed: {bot.Error}");
+                    bot.Leave();
+                    try { bundle.Steam?.Dispose(); } catch { }
+                    return 1;
+                }
+                await Task.Delay(50);
+            }
+
+            Console.Error.WriteLine($"[FAIL] Timed out waiting to join room '{room}' (err={bot.Error ?? "none"}).");
+            bot.Leave();
+            try { bundle.Steam?.Dispose(); } catch { }
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[FAIL] LIVE_JOIN_ERROR: {ex.Message}");
             return 1;
         }
     }

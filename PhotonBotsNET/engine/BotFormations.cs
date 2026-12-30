@@ -4467,6 +4467,44 @@ public sealed class BotFormationCoordinator
             float wx = rootPos.x + right.x * latOff;
             float wz = rootPos.z + right.z * latOff;
 
+            if (s.walkSimState == 14) // Ctrl+S Spider Drop & Quadruped Lunge/Scurry
+            {
+                float spPitch = s.walkSimPitchDeg > 5f ? s.walkSimPitchDeg : 82f;
+                float spPhaseRad = (s.walkSimPhase > 0.001f ? s.walkSimPhase : cycle01) * (float)(Math.PI * 2.0);
+                float spSpd = Math.Max(0.65f, Math.Clamp(s.walkSimSpeed > 0.01f ? s.walkSimSpeed : amp, 0f, 1.4f));
+                float spRoll = (float)Math.Sin(spPhaseRad) * 6f * Math.Clamp(spSpd, 0f, 1f);
+                Q4 spUpperRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(spPitch, rootYaw, spRoll));
+                V3 spHipOff = RigMath.Rotate(spUpperRot, new V3(0f, -topGap, 0f));
+                V3 spTopPos = new(wx, Math.Max(pairSurfY + 0.34f * rigSc, pairSurfY + 0.34f * rigSc + gJumpY * rigSc), wz);
+                V3 spLegPos = new(spTopPos.x + spHipOff.x, Math.Max(pairSurfY + 0.16f * rigSc, spTopPos.y + spHipOff.y), spTopPos.z + spHipOff.z);
+                Q4 spLegRot = RigMath.Normalize(RigMath.Mul(spUpperRot, flipZ));
+                float spKickL = (float)Math.Sin(spPhaseRad) * 0.22f * spSpd;
+                float spKickR = (float)Math.Sin(spPhaseRad + Math.PI) * 0.22f * spSpd;
+                float spPullL = (float)Math.Sin(spPhaseRad + Math.PI) * 0.24f * spSpd;
+                float spPullR = (float)Math.Sin(spPhaseRad) * 0.24f * spSpd;
+                V3 spLegR = new(0.54f + Math.Max(0f, spKickR) * 0.18f, 0.52f + spKickR * 0.20f, -0.18f + spKickR * 0.35f);
+                V3 spLegL = new(-(0.54f + Math.Max(0f, spKickL) * 0.18f), 0.52f + spKickL * 0.20f, -0.18f + spKickL * 0.35f);
+                V3 spArmL = new(-0.48f, -0.22f + Math.Max(0f, (float)Math.Cos(spPhaseRad + Math.PI)) * 0.11f * spSpd, 0.54f + spPullL);
+                V3 spArmR = new(0.48f, -0.22f + Math.Max(0f, (float)Math.Cos(spPhaseRad)) * 0.11f * spSpd, 0.54f + spPullR);
+                V3 spFingerL = new(fwd.x * 0.90f - right.x * 0.28f, -0.32f, fwd.z * 0.90f - right.z * 0.28f);
+                V3 spFingerR = new(fwd.x * 0.90f + right.x * 0.28f, -0.32f, fwd.z * 0.90f + right.z * 0.28f);
+                slotPoses[active[legRank].Slot] = new BotFormationPose
+                {
+                    Valid = true, Pos = spLegPos, BodyRot = spLegRot, HeadRot = legHeadRot,
+                    LHandPos = spLegL, LHandRot = ComputeFusedFootRot(spLegRot, fwd, right, isLeftHandBone: true, 0f, pointAlongShin: true),
+                    RHandPos = spLegR, RHandRot = ComputeFusedFootRot(spLegRot, fwd, right, isLeftHandBone: false, 0f, pointAlongShin: true),
+                    Yaw = rootYaw, IsLowerLimbRole = true
+                };
+                slotPoses[active[topRank].Slot] = new BotFormationPose
+                {
+                    Valid = true, Pos = spTopPos, BodyRot = spUpperRot,
+                    HeadRot = RigMath.FromUnityEulerDeg(-Math.Min(74f, spPitch * 0.90f), 0f, 0f),
+                    LHandPos = spArmL, LHandRot = ComputeFusedUpperHandRot(spUpperRot, fwd, right, isLeft: true, spFingerL, new V3(0f, -1f, 0f)),
+                    RHandPos = spArmR, RHandRot = ComputeFusedUpperHandRot(spUpperRot, fwd, right, isLeft: false, spFingerR, new V3(0f, -1f, 0f)),
+                    Yaw = rootYaw
+                };
+                continue;
+            }
             // Welded upper + lower rig matching the Legged Puppet / Mode 120 leg system
             float legGap = gSit ? Math.Max(0.24f * rigSc, topGap - 0.02f * rigSc) : topGap;
             float baseLegY = gSit
@@ -7204,6 +7242,23 @@ public sealed class BotFormationCoordinator
                         legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, 22f);
                         break;
                     }
+                case 14: // Spider Drop & Quadruped Lunge/Scurry
+                    {
+                        float spPitch = s.walkSimPitchDeg > 5f ? s.walkSimPitchDeg : 82f;
+                        float spRoll = (float)Math.Sin(phaseRad) * 6f * Math.Clamp(wsSpd, 0f, 1f);
+                        Q4 upperSpRot = RigMath.FromUnityEulerDeg(spPitch, userLegsSmoothedYaw, spRoll);
+                        V3 spHipOff = RigMath.Rotate(upperSpRot, new V3(0f, -topGap, -0.02f * rigSc));
+                        legBodyRot = RigMath.Normalize(RigMath.Mul(upperSpRot, flipZ));
+                        legPos = new V3(userPos.x + spHipOff.x + leadX, Math.Max(groundY + 0.16f * rigSc, userPos.y + spHipOff.y + leadY), userPos.z + spHipOff.z + leadZ);
+                        float spMove = Math.Max(0.55f, Math.Clamp(wsSpd, 0f, 1.4f));
+                        float spKickL = (float)Math.Sin(phaseRad) * 0.22f * spMove;
+                        float spKickR = (float)Math.Sin(phaseRad + Math.PI) * 0.22f * spMove;
+                        legBotRPos = new V3(0.54f + Math.Max(0f, spKickR) * 0.18f, 0.52f + spKickR * 0.20f, -0.18f + spKickR * 0.35f);
+                        legBotLPos = new V3(-(0.54f + Math.Max(0f, spKickL) * 0.18f), 0.52f + spKickL * 0.20f, -0.18f + spKickL * 0.35f);
+                        legBotRRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: false, 0f, pointAlongShin: true);
+                        legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, 0f, pointAlongShin: true);
+                        break;
+                    }
                 default: // 1 = Idle
                     {
                         float standY = Math.Clamp(heightAboveGround / rigSc, 0.76f, 0.84f);
@@ -7455,6 +7510,7 @@ public sealed class BotFormationCoordinator
 
             float upperHeight = ws switch
             {
+                14 => 0.34f, // Spider Drop & Lunge
                 12 => 0.13f, // LieDown
                 11 => (0.44f + (topGap / rigSc - 0.34f)), // Sit
                 6 => (0.38f + (topGap / rigSc - 0.34f) * 0.58f),  // Slide
@@ -7466,6 +7522,7 @@ public sealed class BotFormationCoordinator
                 : new V3(px, surfY + upperHeight * rigSc, pz);
             float upperPitch = ws switch
             {
+                14 => (s.walkSimPitchDeg > 5f ? s.walkSimPitchDeg : 82f),
                 12 => (s.walkSimPitchDeg < -5f ? s.walkSimPitchDeg : -86f),
                 11 => -4f,
                 6 => (s.walkSimPitchDeg < -0.5f ? Math.Clamp(s.walkSimPitchDeg, -55f, 0f) : -55f),
@@ -7476,19 +7533,25 @@ public sealed class BotFormationCoordinator
                 _ => 0f
             };
             float upperRoll = 0f;
-            if (ws == 13)
+            if (ws == 14)
+            {
+                upperRoll = (float)Math.Sin(phaseRad) * 6f * Math.Clamp(wsSpd, 0f, 1f);
+            }
+            else if (ws == 13)
             {
                 upperPitch = s.walkSimPitchDeg + s.walkSimFlipPitch;
                 upperRoll = s.walkSimFlipRoll;
             }
             Q4 upperRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(upperPitch, pairYaw, upperRoll));
 
-            Q4 upperHeadRot = s.walkSimHeadGesture switch
-            {
-                1 => RigMath.FromUnityEulerDeg((float)Math.Sin(now * 9.5) * 20f, 0f, 0f),
-                2 => RigMath.FromUnityEulerDeg(0f, (float)Math.Sin(now * 11.0) * 26f, 0f),
-                _ => RigMath.Identity
-            };
+            Q4 upperHeadRot = ws == 14
+                ? RigMath.FromUnityEulerDeg(-Math.Min(74f, upperPitch * 0.90f), 0f, 0f)
+                : s.walkSimHeadGesture switch
+                {
+                    1 => RigMath.FromUnityEulerDeg((float)Math.Sin(now * 9.5) * 20f, 0f, 0f),
+                    2 => RigMath.FromUnityEulerDeg(0f, (float)Math.Sin(now * 11.0) * 26f, 0f),
+                    _ => RigMath.Identity
+                };
 
             // Default upper-body arms & palm orientations matching WalkSim 1:1
             V3 uLPos = new(-0.21f, -0.54f, 0.06f);
@@ -7574,6 +7637,18 @@ public sealed class BotFormationCoordinator
             {
                 uLPos = new(-0.26f, -0.42f, 0.14f);
                 uRPos = new(0.26f, -0.42f, 0.14f);
+                uLPalm = new(0f, -1f, 0f);
+                uRPalm = new(0f, -1f, 0f);
+            }
+            else if (ws == 14) // Spider Drop & Lunge upper arms
+            {
+                float spMove = Math.Max(0.55f, Math.Clamp(wsSpd, 0f, 1.4f));
+                float spPullL = (float)Math.Sin(phaseRad + Math.PI) * 0.24f * spMove;
+                float spPullR = (float)Math.Sin(phaseRad) * 0.24f * spMove;
+                uLPos = new(-0.48f, -0.22f + Math.Max(0f, (float)Math.Cos(phaseRad + Math.PI)) * 0.11f * spMove, 0.54f + spPullL);
+                uRPos = new(0.48f, -0.22f + Math.Max(0f, (float)Math.Cos(phaseRad)) * 0.11f * spMove, 0.54f + spPullR);
+                uLFinger = new(baseFwd.x * 0.90f - baseRight.x * 0.28f, -0.32f, baseFwd.z * 0.90f - baseRight.z * 0.28f);
+                uRFinger = new(baseFwd.x * 0.90f + baseRight.x * 0.28f, -0.32f, baseFwd.z * 0.90f + baseRight.z * 0.28f);
                 uLPalm = new(0f, -1f, 0f);
                 uRPalm = new(0f, -1f, 0f);
             }
@@ -7712,6 +7787,23 @@ public sealed class BotFormationCoordinator
                 legBotLPos = new(Math.Clamp(rFootZ.x, -0.62f, 0.62f), Math.Clamp(rY, 0.06f, maxFootY), Math.Clamp(rFootZ.z, -0.62f, 0.68f));
                 legBotRRot = ComputeFusedFootRot(legRot, eFwd, eRight, isLeftHandBone: false, lFootPitch, pointAlongShin: fullBody);
                 legBotLRot = ComputeFusedFootRot(legRot, eFwd, eRight, isLeftHandBone: true, rFootPitch, pointAlongShin: fullBody);
+            }
+            else if (ws == 14) // Spider Drop & Lunge lower wide X-splayed arachnid legs
+            {
+                float minSpY = surfY + 0.16f * rigSc;
+                if (legPos.y < minSpY)
+                {
+                    float lift = minSpY - legPos.y;
+                    upperPos = new(upperPos.x, upperPos.y + lift, upperPos.z);
+                    legPos = new(legPos.x, legPos.y + lift, legPos.z);
+                }
+                float spMove = Math.Max(0.55f, Math.Clamp(wsSpd, 0f, 1.4f));
+                float spKickL = (float)Math.Sin(phaseRad) * 0.22f * spMove;
+                float spKickR = (float)Math.Sin(phaseRad + Math.PI) * 0.22f * spMove;
+                legBotRPos = new(0.54f + Math.Max(0f, spKickR) * 0.18f, 0.52f + spKickR * 0.20f, -0.18f + spKickR * 0.35f);
+                legBotLPos = new(-(0.54f + Math.Max(0f, spKickL) * 0.18f), 0.52f + spKickL * 0.20f, -0.18f + spKickL * 0.35f);
+                legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, 0f, pointAlongShin: true);
+                legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, 0f, pointAlongShin: true);
             }
             else if (ws == 11) // Sit
             {

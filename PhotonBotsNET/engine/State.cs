@@ -226,7 +226,7 @@ public sealed class BotState
     public int catapultSeq { get; set; }
     public float bridgeSlope { get; set; } = 0.28f;
     public int bipedalGait { get; set; } // 0=Walk, 1=Jog, 2=Sprint, 3=Stomp, 4=Crouch, 5=Sit, 6=Jump Hop
-    public int walkSimState { get; set; } // 0=Off, 1=Idle, 2=Walk, 3=Sprint, 4=Crouch, 5=CrouchWalk, 6=Slide, 7=JumpUp, 8=JumpFall, 9=Land, 10=Fly, 11=Sit, 12=LieDown, 13=Flip
+    public int walkSimState { get; set; } // 0=Off, 1=Idle, 2=Walk, 3=Sprint, 4=Crouch, 5=CrouchWalk, 6=Slide, 7=JumpUp, 8=JumpFall, 9=Land, 10=Fly, 11=Sit, 12=LieDown, 13=Flip, 14=Spider
     public int walkSimGesture { get; set; } // 0=None, 1=Wave, 2=Point, 3=Salute, 4=Clap, 5=HandsUp
     public int walkSimHeadGesture { get; set; } // 0=None, 1=NodYes, 2=ShakeNo
     public float walkSimFlipPitch { get; set; }

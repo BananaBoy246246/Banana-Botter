@@ -32,6 +32,7 @@ namespace YellowBotMenu
             public const int Sit = 11;
             public const int LieDown = 12;
             public const int Flip = 13;
+            public const int Spider = 14;
         }
 
         public static class WalkSimGesture
@@ -428,6 +429,31 @@ namespace YellowBotMenu
         public static bool BotLegsModeRequested => botLegsWalkSimRequested;
         public static bool IsAnyLegsActive => legsStandaloneEnabled || (walkSimEnabled && !usingBotLegs);
         public static int CurrentAnimState { get; private set; }
+        public static bool IsSpiderModeActive => isSpiderMode;
+        private static bool isSpiderMode;
+        private static float spiderTimer;
+        private static float spiderToggleSuppressSUntil = -10f;
+
+        public static void ToggleSpiderMode(BananaConsole console = null)
+        {
+            isSpiderMode = !isSpiderMode;
+            spiderTimer = 0f;
+            if (isSpiderMode)
+            {
+                isSitting = false;
+                isLyingDown = false;
+                isSliding = false;
+                isFlying = false;
+                isFlipping = false;
+                CurrentFlipPitchDeg = 0f;
+                CurrentFlipRollDeg = 0f;
+            }
+            else
+            {
+                ResetLocalHeadRigRotation();
+            }
+            (console ?? ActiveConsole)?.ShowToast(isSpiderMode ? "Spider Drop ON (Ctrl+S)" : "Spider Drop OFF", 1.8f);
+        }
         public static int CurrentGesture { get; private set; }
         public static int CurrentHeadGesture { get; private set; }
         public static float CurrentFlipPitchDeg { get; private set; }
@@ -1673,6 +1699,28 @@ namespace YellowBotMenu
             if (!HasLocalEmoteRigRot && !BananaEmoteWheel.IsLocalSoloEmoteActive && !localHeadDirtyByEmote)
                 CaptureDefaultLocalHeadRot();
 
+            // Global Ctrl+S Spider Drop & Quadruped Lunge hotkey — works in ANY leg or walk-leg mode!
+            bool spiderContext = walkSimEnabled || BotLegsModeRequested || IsAnyLegsActive
+                || (ActiveBridge != null && (ActiveBridge.Mode == 120 || ActiveBridge.Mode == 124
+                    || ActiveBridge.Mode == 78 || ActiveBridge.Mode == 79
+                    || ActiveBridge.Mode == 92 || ActiveBridge.Mode == 93));
+            if (spiderContext && !suppressKeyboard && !unlockMouse && Keyboard.current != null)
+            {
+                var skb = Keyboard.current;
+                bool altNow = skb.leftAltKey.isPressed || skb.rightAltKey.isPressed;
+                bool ctrlNow = skb.leftCtrlKey.isPressed || skb.rightCtrlKey.isPressed;
+                if (!altNow && (BananaKeybinds.IsDown(BindAction.WalkSimSpider) || (ctrlNow && skb.sKey.wasPressedThisFrame)))
+                {
+                    ToggleSpiderMode();
+                    spiderToggleSuppressSUntil = now + 0.24f;
+                }
+            }
+            else if (!spiderContext && isSpiderMode)
+            {
+                isSpiderMode = false;
+                spiderTimer = 0f;
+            }
+
             if (BananaEmoteWheel.IsLocalSoloEmoteActive)
             {
                 CurrentGesture = WalkSimGesture.None;
@@ -1741,6 +1789,20 @@ namespace YellowBotMenu
             {
                 TickWalkSim(suppressKeyboard, unlockMouse, now);
             }
+            else if (isSpiderMode)
+            {
+                float sDt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f);
+                spiderTimer += sDt;
+                float sPitch = spiderTimer < 0.14f
+                    ? Mathf.Lerp(0f, 52f, spiderTimer / 0.14f)
+                    : (spiderTimer < 0.28f ? Mathf.Lerp(52f, 82f, (spiderTimer - 0.14f) / 0.14f) : 82f);
+                CurrentBodyPitchDeg = sPitch;
+                CurrentBodyRollDeg = spiderTimer >= 0.28f ? Mathf.Sin(spiderTimer * 14f) * 6f : 0f;
+                CurrentWalkPhase = (CurrentWalkPhase + sDt * 2.2f) % 1f;
+                CurrentWalkCycleSpeed = 2.2f;
+                CurrentHorizSpeedNorm = spiderTimer >= 0.28f ? 1.0f : 0.4f;
+                CurrentAnimState = WalkSimAnimState.Spider;
+            }
             else if (Mathf.Abs(CurrentBodyPitchDeg) > 0.01f || Mathf.Abs(CurrentBodyRollDeg) > 0.01f || CurrentAnimState != WalkSimAnimState.Off)
             {
                 CurrentBodyPitchDeg = 0f;
@@ -1802,7 +1864,7 @@ namespace YellowBotMenu
             Vector3 right = Vector3.Cross(Vector3.up, fwd).normalized;
 
             bool keyW = allowInput && kb.wKey.isPressed;
-            bool keyS = allowInput && kb.sKey.isPressed;
+            bool keyS = allowInput && kb.sKey.isPressed && now >= spiderToggleSuppressSUntil;
             bool keyA = allowInput && kb.aKey.isPressed;
             bool keyD = allowInput && kb.dKey.isPressed;
             bool keyShift = allowInput && kb.leftShiftKey.isPressed;
@@ -1844,6 +1906,7 @@ namespace YellowBotMenu
                     isSitting = !isSitting;
                     if (isSitting)
                     {
+                        isSpiderMode = false;
                         isLyingDown = false;
                         isSliding = false;
                         isFlying = false;
@@ -1858,6 +1921,7 @@ namespace YellowBotMenu
                     isLyingDown = !isLyingDown;
                     if (isLyingDown)
                     {
+                        isSpiderMode = false;
                         isSitting = false;
                         isSliding = false;
                         isFlying = false;
@@ -2074,7 +2138,9 @@ namespace YellowBotMenu
                 CurrentFlipRollDeg = 0f;
             }
 
-            bool crouching = keyCtrl && !isSliding && !isFlying && !isSitting && !isLyingDown;
+            if (isSpiderMode)
+                spiderTimer += dt;
+            bool crouching = keyCtrl && !isSpiderMode && !isSliding && !isFlying && !isSitting && !isLyingDown;
             float targetCrouch = crouching ? 1f : 0f;
             CurrentCrouchBlend = Mathf.Lerp(CurrentCrouchBlend, targetCrouch, 1f - Mathf.Exp(-14f * dt));
 
@@ -2119,6 +2185,25 @@ namespace YellowBotMenu
                     isSliding = false;
                     slideCooldownUntil = now + 0.42f;
                 }
+            }
+            else if (isSpiderMode)
+            {
+                float spPitch = spiderTimer < 0.14f
+                    ? Mathf.Lerp(0f, 52f, spiderTimer / 0.14f)
+                    : (spiderTimer < 0.28f ? Mathf.Lerp(52f, 82f, (spiderTimer - 0.14f) / 0.14f) : 82f);
+                if (hasMoveInput)
+                {
+                    float spSpd = (keyShift ? 11.2f : 7.4f) * speedMult * scale;
+                    Vector3 desired = inputDir * spSpd;
+                    float accel = isGrounded ? 18f : 9f;
+                    horizVelocity = Vector3.Lerp(horizVelocity, desired, 1f - Mathf.Exp(-accel * dt));
+                }
+                else
+                {
+                    horizVelocity = Vector3.Lerp(horizVelocity, Vector3.zero, 1f - Mathf.Exp(-14f * dt));
+                }
+                targetBodyPitchDeg = spPitch;
+                targetBodyRollDeg = (hasMoveInput && spiderTimer >= 0.28f) ? Mathf.Sin(walkPhase * Mathf.PI * 2f) * 7f : 0f;
             }
             else if (hasMoveInput)
             {
@@ -2204,9 +2289,11 @@ namespace YellowBotMenu
             {
                 float strideRef = (sprinting ? 1.24f : (crouching ? 0.52f : 0.78f)) * scale;
                 float speedRatio = Mathf.Clamp(horizSpeed / Mathf.Max(0.2f, 4.8f * speedMult * scale), 0f, 2.2f);
-                activeCycleSpeed = usingBotLegs
-                    ? Mathf.Clamp(0.65f + speedRatio * 1.05f, 0.65f, 2.55f)
-                    : Mathf.Clamp(horizSpeed / Mathf.Max(0.4f, strideRef * 1.45f), 0.65f, 3.8f);
+                activeCycleSpeed = isSpiderMode
+                    ? Mathf.Clamp(1.6f + speedRatio * 1.9f, 1.6f, 3.6f)
+                    : (usingBotLegs
+                        ? Mathf.Clamp(0.65f + speedRatio * 1.05f, 0.65f, 2.55f)
+                        : Mathf.Clamp(horizSpeed / Mathf.Max(0.4f, strideRef * 1.45f), 0.65f, 3.8f));
                 // Always keep walkPhase advancing forward [0, 1) so stance/swing lift timing stays upright;
                 // actual backup reversal & lateral strafing apply via CurrentMoveDirX/Z in the stride evaluator!
                 walkPhase = (walkPhase + activeCycleSpeed * dt) % 1f;
@@ -2243,7 +2330,8 @@ namespace YellowBotMenu
                 ? Mathf.Abs(Mathf.Sin(walkPhase * Mathf.PI * 2f)) * (sprinting ? 0.045f : 0.025f) * scale
                 : 0f;
 
-            float targetHeight = (isLyingDown ? lieHeight : (isSitting ? sitHeight : (isSliding ? slideHeight : (crouching ? crouchHeight : standHeight)))) - squashDip + bobY;
+            float spiderHeight = Mathf.Lerp(standHeight, 0.34f * scale, Mathf.Clamp01(spiderTimer / 0.24f));
+            float targetHeight = (isSpiderMode ? spiderHeight : (isLyingDown ? lieHeight : (isSitting ? sitHeight : (isSliding ? slideHeight : (crouching ? crouchHeight : standHeight))))) - squashDip + bobY;
             currentHeightOffset = Mathf.Lerp(currentHeightOffset, targetHeight, 1f - Mathf.Exp(-14f * dt));
 
             bool wasGrounded = isGrounded;
@@ -2293,6 +2381,8 @@ namespace YellowBotMenu
                 CurrentAnimState = WalkSimAnimState.Flip;
             else if (isLyingDown)
                 CurrentAnimState = WalkSimAnimState.LieDown;
+            else if (isSpiderMode)
+                CurrentAnimState = WalkSimAnimState.Spider;
             else if (isSitting)
                 CurrentAnimState = WalkSimAnimState.Sit;
             else if (isSliding)
@@ -2438,6 +2528,20 @@ namespace YellowBotMenu
 
                 switch (CurrentAnimState)
                 {
+                    case WalkSimAnimState.Spider:
+                        {
+                            float sBlend = Mathf.Clamp01(spiderTimer / 0.24f);
+                            float spPhase = phaseRad * 1.2f;
+                            float spPull = moving ? Mathf.Sin(spPhase + (limb.Left ? 0f : Mathf.PI)) * 0.26f : 0f;
+                            float spLift = moving ? Mathf.Max(0f, Mathf.Cos(spPhase + (limb.Left ? 0f : Mathf.PI))) * 0.11f : 0f;
+                            float lat = Mathf.Lerp(0.32f, 0.48f, sBlend);
+                            float reachFwd = Mathf.Lerp(0.18f, 0.56f, sBlend) + spPull;
+                            float armY = Mathf.Lerp(-0.46f, -0.22f, sBlend) + spLift;
+                            desired = origin + (right * (sideSign * lat) + fwd * reachFwd + Vector3.up * armY) * scale;
+                            fingerDir = (fwd * 0.90f + right * (sideSign * 0.28f) + Vector3.down * 0.32f).normalized;
+                            palmDir = Vector3.down;
+                            break;
+                        }
                     case WalkSimAnimState.Sit:
                         {
                             desired = origin
@@ -2667,6 +2771,31 @@ namespace YellowBotMenu
             }
 
             // Slide pose: lead leg extended far forward skimming floor, trail leg tucked back & outward
+            if (isSpiderMode)
+            {
+                bool spMoving = hasMoveInput || horizVelocity.magnitude > 0.35f * scale;
+                float spBlend = Mathf.Clamp01(spiderTimer / 0.24f);
+                for (int i = 0; i < limbs.Length; i++)
+                {
+                    WalkLimb limb = limbs[i];
+                    float side = limb.Left ? -1f : 1f;
+                    float spPhase = walkPhase * Mathf.PI * 2f + (limb.Left ? Mathf.PI : 0f);
+                    float spKick = spMoving ? Mathf.Sin(spPhase) * 0.24f * scale : 0f;
+                    float spLift = spMoving ? Mathf.Max(0f, Mathf.Cos(spPhase)) * 0.12f * scale : 0f;
+                    float lat = Mathf.Lerp(0.36f, 0.54f, spBlend) * scale;
+                    float back = Mathf.Lerp(0.14f, 0.44f, spBlend) * scale;
+                    Vector3 targetWorld = headRef.position - fwd * (back - spKick) + right * (side * lat) + Vector3.down * (0.26f * scale);
+                    var floor = RaycastFootFloor(targetWorld, limb, layers, scale);
+                    Vector3 desired = new Vector3(floor.point.x, floor.point.y + 0.05f * scale + spLift, floor.point.z);
+                    limb.Position = limb.Placed ? Vector3.Lerp(limb.Position, desired, 1f - Mathf.Exp(-20f * dt)) : desired;
+                    limb.Placed = true;
+                    limb.Planted = false;
+                    Vector3 toeFwd = (right * side * 0.72f - fwd * 0.55f + Vector3.down * 0.2f).normalized;
+                    ApplyFootTransform(limb, limb.Position, toeFwd, floor.normal);
+                }
+                walkWasMoving = spMoving;
+                return;
+            }
             if (isSliding)
             {
                 Vector3 slideRight = Vector3.Cross(Vector3.up, slideDir).normalized;
@@ -3083,6 +3212,14 @@ namespace YellowBotMenu
                 {
                     switch (CurrentAnimState)
                     {
+                        case WalkSimAnimState.Spider:
+                            {
+                                float spPitch = CurrentBodyPitchDeg > 5f ? CurrentBodyPitchDeg : 82f;
+                                Quaternion upperSpRot = Quaternion.Euler(spPitch, userYaw, CurrentBodyRollDeg);
+                                desiredLegPos = userPos + upperSpRot * (new Vector3(0f, -topGap, -0.02f * scale));
+                                legBodyRot = upperSpRot * flipZ;
+                                break;
+                            }
                         case WalkSimAnimState.Sit:
                             {
                                 desiredLegPos = new Vector3(userPos.x + fwd.x * fwdBias, userPos.y - (topGap - 0.02f * scale), userPos.z + fwd.z * fwdBias);
@@ -3436,6 +3573,24 @@ namespace YellowBotMenu
 
                 switch (animState)
                 {
+                    case WalkSimAnimState.Spider:
+                        {
+                            float spPitch = CurrentBodyPitchDeg > 5f ? CurrentBodyPitchDeg : 82f;
+                            Quaternion upperSpRot = Quaternion.Euler(spPitch, userYaw, CurrentBodyRollDeg);
+                            legBodyRot = Quaternion.Normalize(upperSpRot * flipZ);
+                            legPos = userPos + upperSpRot * (new Vector3(0f, -topGap, fwdBias));
+                            if (legPos.y < groundY + 0.16f * rigSc)
+                                legPos.y = groundY + 0.16f * rigSc;
+                            float spBlend = Mathf.Clamp01(spiderTimer / 0.24f);
+                            float spKickL = Mathf.Sin(phaseRad) * 0.22f * wsSpd;
+                            float spKickR = Mathf.Sin(phaseRad + Mathf.PI) * 0.22f * wsSpd;
+                            float spX = Mathf.Lerp(0.42f, 0.54f, spBlend);
+                            legBotRPos = new Vector3(spX + Mathf.Max(0f, spKickR) * 0.18f, 0.52f + spKickR * 0.20f, -0.18f + spKickR * 0.35f);
+                            legBotLPos = new Vector3(-(spX + Mathf.Max(0f, spKickL) * 0.18f), 0.52f + spKickL * 0.20f, -0.18f + spKickL * 0.35f);
+                            legBotRRot = ComputeBipedalFootRotLocal(legBodyRot, fwd, right, false, 0f, pointAlongShin: true);
+                            legBotLRot = ComputeBipedalFootRotLocal(legBodyRot, fwd, right, true, 0f, pointAlongShin: true);
+                            break;
+                        }
                     case WalkSimAnimState.Sit:
                         {
                             legBodyRot = Quaternion.Normalize(Quaternion.Euler(-4f, userYaw, 0f) * flipZ);

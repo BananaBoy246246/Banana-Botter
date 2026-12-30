@@ -1,28 +1,17 @@
-# Banana Botter v1.10.6
-
-Open-source release with unobfuscated `Banana_Botter_Menu.dll` and `BotEngine.exe`. No accounts, tokens, or personal data are included.
+Changelog vs. 1.10.7
 
 ```diff
-Changelog vs. 1.10.5
-
-ADDED:
-+ Single-instance guard in BotEngine.exe that restores and focuses the existing window instead of colliding on duplicate launches
-+ Startup crash logging (botengine_crash.log) and error dialog in BotEngine.exe so failures never exit silently
-
 CHANGED:
-+ BotBridgeClient now launches BotEngine.exe directly (UseShellExecute = false first) and strips Mark-of-the-Web Zone.Identifier streams before launch
-+ OpenEngineGuiNow restores existing BotEngine GUI windows and ignores stale windowless processes
++ Removed all client-sided bot movement, sync-buffer delay swap, and local shadow-lerp overrides so local view matches what every other vanilla player sees
++ Locked two-legged forward-knee IK (usingNewIK=true) server-side across all bipedal and leg modes (Modes 78, 79, 80, 81, 82, 83, 84, 85, 91, 92, 93, 120, 124)
++ Locked all two-legged emotes server-side using shared welded body offsets, upperRot * Rz(180) rotations, synchronized floor clamps, hidden leg head orientation, and fused foot rotations
++ Extended back-to-back lockstep pair serialization to all bipedal modes so upper and lower bots update on the same network tick for everyone
++ Wired live GorillaIK forward-knee pole vectors (hasLegIkData, legIkBodyInitRot, legIkLeftElbowDir, legIkRightElbowDir) from BotModMenu to BotEngine over IPC
 
 FIXED:
-+ Isolated non-fatal MainForm startup steps (config, prefs, soundboard, watcher, HTTP deck) so corrupt local files or busy ports cannot stop BotEngine.exe from opening
-+ Updated local BotEngine.exe deployment and removed a stale hardcoded fallback config path
-```
-
-## Downloads
-Download `Banana_Botter_Menu.dll` and `BotEngine.exe` from this release.
-
-### SHA-256 Checksums
-```
-da1c4e5e0ac73ff2fd7223d2f699d895c304f476710f456a479e8bc20fcce060  BotEngine.exe
-4cdf73bae455933a96792c055bd17780105e85e9858866de7480d49bdf0f96c3  Banana_Botter_Menu.dll
++ Prevented right-hand hold-weld from whipping or detaching the leg bot during emotes, Clap, HandsUp, and Spider mode while enabling both arms in Spider mode
++ Guarded RefreshSingleRig and LegsNotArmsIkPatch so client-side LegsNotArms overrides never touch any bot rig
++ Removed procedural beat drift during Mode 82 emotes and zeroed velocity lead during Mode 120 emotes
++ Blocked expressiveIk and body/rig pose presets from overriding lower-limb leg-bot joints
++ Added Selftest #97 verifying server-sided forward-knee IK and welded two-legged emote lock across Modes 78, 82, 92, 120, and 124
 ```

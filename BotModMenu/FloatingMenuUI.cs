@@ -4164,7 +4164,7 @@ namespace YellowBotMenu
                     Initial = "T",
                     IsToggle = false,
                     ActionLabel = () => "Tune",
-                    StatusText = () => $"Gap {BananaLegsWalkSim.LegTorsoGap:0.00}m  Knee {BananaLegsWalkSim.LegKneeBend:0.00}m  Buf {BananaLegsWalkSim.MainRigSyncBufferMs:0}ms",
+                    StatusText = () => $"Gap {BananaLegsWalkSim.LegTorsoGap:0.00}m  Knee {BananaLegsWalkSim.LegKneeBend:0.00}m",
                     OnPrimary = () => ToggleInlineDrawerById("beta_leg_ref_tune"),
                     InlineDrawerFactory = () => new InlineDrawerSpec
                     {
@@ -4189,16 +4189,6 @@ namespace YellowBotMenu
                                 Get = () => BananaLegsWalkSim.LegKneeBend,
                                 Set = v => { BananaLegsWalkSim.LegKneeBend = Mathf.Clamp(v, 0.00f, 0.16f); config.LegKneeBend = BananaLegsWalkSim.LegKneeBend; SaveAllConfig(); bridge.PushStateImmediate(); },
                                 Format = v => $"{v:0.00}m"
-                            },
-                            new InlineSliderDef
-                            {
-                                Label = "Sync Delay",
-                                Min = 0f,
-                                Max = 50f,
-                                Step = 2f,
-                                Get = () => BananaLegsWalkSim.MainRigSyncBufferMs,
-                                Set = v => { BananaLegsWalkSim.MainRigSyncBufferMs = Mathf.Clamp(v, 0f, 50f); config.MainRigSyncBufferMs = BananaLegsWalkSim.MainRigSyncBufferMs; SaveAllConfig(); },
-                                Format = v => $"{v:0}ms"
                             }
                         },
                         Pills = new[]
@@ -4220,12 +4210,6 @@ namespace YellowBotMenu
                                 Label = "Chibi Compact",
                                 IsOn = () => Mathf.Abs(BananaLegsWalkSim.LegTorsoGap - 0.28f) < 0.01f && Mathf.Abs(BananaLegsWalkSim.LegKneeBend - 0.06f) < 0.01f,
                                 OnClick = () => { BananaLegsWalkSim.LegTorsoGap = 0.28f; BananaLegsWalkSim.LegKneeBend = 0.06f; BananaLegsWalkSim.LegHeadRotX = 165f; BananaLegsWalkSim.LegHeadRotY = 95f; BananaLegsWalkSim.LegHeadRotZ = -5f; config.LegTorsoGap = 0.28f; config.LegKneeBend = 0.06f; config.LegHeadRotX = 165f; config.LegHeadRotY = 95f; config.LegHeadRotZ = -5f; SaveAllConfig(); bridge.PushStateImmediate(); }
-                            },
-                            new InlineSubPillDef
-                            {
-                                Label = "Reset Sync",
-                                IsOn = () => BananaLegsWalkSim.MainRigSyncBufferMs < 1f,
-                                OnClick = () => { BananaLegsWalkSim.MainRigSyncBufferMs = 0f; config.MainRigSyncBufferMs = 0f; SaveAllConfig(); }
                             }
                         }
                     },

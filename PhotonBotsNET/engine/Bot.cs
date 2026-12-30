@@ -1908,7 +1908,7 @@ public sealed class Bot
                 bool laggyFx = state.rigFxMode == 2;
                 int rate = ResolveEffectiveRateHz(state, laggyFx, zeroDelayMirrorActive, IsAnyGrabActive, physicsActive || ragdollActive, walkSimActive);
                 bool isLegBotPriority = !laggyFx && state.mode == 120 && !state.copyMovement && !state.freezeBots;
-                bool isMode124Pair = !laggyFx && state.mode == 124 && !state.copyMovement && !state.freezeBots;
+                bool isLockstepPair = !laggyFx && IsLockstepBipedalMode(state.mode) && !state.copyMovement && !state.freezeBots;
                 int wireRate = laggyFx
                     ? rate
                     : (isLegBotPriority
@@ -1945,12 +1945,12 @@ public sealed class Bot
                         try { client.Service(); } catch { }
                     }
                 }
-                else if (isMode124Pair)
+                else if (isLockstepPair)
                 {
-                    if (forcePhaseSyncSend)
+                    if (forcePhaseSyncSend || now >= nextSerialize)
                     {
                         lastImmediateSend = now;
-                        nextSerialize = now + 0.14; // strictly driven together by MainForm lockstep trigger
+                        nextSerialize = now + 0.14; // strictly driven together by MainForm lockstep trigger (0.14s safety fallback)
                         SerializeBody(state);
                         try { client.LoadBalancingPeer?.SendOutgoingCommands(); } catch { }
                     }
@@ -1974,6 +1974,9 @@ public sealed class Bot
             }
         }
     }
+
+    internal static bool IsLockstepBipedalMode(int mode)
+        => mode is 78 or 79 or 80 or 81 or 82 or 83 or 84 or 85 or 91 or 92 or 93 or 124;
 
     internal static int ResolveEffectiveRateHz(BotState s, bool laggyFx, bool zeroDelayMirror, bool anyGrab, bool physicsActive, bool walkSimActive)
     {
@@ -3501,7 +3504,7 @@ public sealed class Bot
                         {
                             var fp = formationPose.Value;
                             float dx = fp.Pos.x - pose.x, dy = fp.Pos.y - pose.y, dz = fp.Pos.z - pose.z;
-                            if ((s.mode == 120 && fp.IsLowerLimbRole) || s.mode == 124)
+                            if ((s.mode == 120 && fp.IsLowerLimbRole) || IsLockstepBipedalMode(s.mode))
                             {
                                 bool legMoved = (dx * dx + dy * dy + dz * dz) > 1e-6f
                                     || Math.Abs(fp.BodyRot.x - bodyRot.x) + Math.Abs(fp.BodyRot.y - bodyRot.y) + Math.Abs(fp.BodyRot.z - bodyRot.z) + Math.Abs(fp.BodyRot.w - bodyRot.w) > 1e-4f
@@ -3511,7 +3514,7 @@ public sealed class Bot
                                 if (legMoved)
                                     immediateMirrorSend = true;
                             }
-                            if ((s.mode == 120 && fp.IsLowerLimbRole) || s.mode == 124)
+                            if ((s.mode == 120 && fp.IsLowerLimbRole) || IsLockstepBipedalMode(s.mode))
                             {
                                 if (!hasPositioned || targetSwitched || dx * dx + dy * dy + dz * dz > 16.0f)
                                 {
@@ -3536,7 +3539,7 @@ public sealed class Bot
                             rideRightGrabbable = fp.RideRightGrabbable;
                             forcedYaw = fp.Yaw;
                             haveForcedYaw = true;
-                            if ((s.mode == 120 || s.mode == 124) && fp.IsLowerLimbRole && fp.UseForwardKneeIK)
+                            if (fp.IsLowerLimbRole && fp.UseForwardKneeIK)
                             {
                                 copyUsingNewIK = true;
                                 targetBodyRot = fp.TargetBodyRot;
@@ -4432,7 +4435,7 @@ public sealed class Bot
             emoteStartTime = syncStartAt;
         }
 
-        if (activeEmote >= 0 && activeEmoteClip != null && !emoteFinishedForSeq && !waitForSync && !(s.mode == 120 && isLowerLimbRole) && s.mode != 124)
+        if (activeEmote >= 0 && activeEmoteClip != null && !emoteFinishedForSeq && !waitForSync && !(s.mode == 120 && isLowerLimbRole) && s.mode != 124 && !(formationPose.HasValue && formationPose.Value.EmoteHandled))
         {
             float speed = s.emoteSpeed > 0.05f ? s.emoteSpeed : 1f;
             double rawElapsed = (now - emoteStartTime) * speed;
@@ -4485,16 +4488,35 @@ public sealed class Bot
                     else
                     {
                         Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
-                        emoteWorldOffset = RigMath.Rotate(facing, new V3(ef.BodyOffset.x, Math.Max(-0.18f, ef.BodyOffset.y + legOff.y * 0.30f), ef.BodyOffset.z));
-                        bodyRot = RigMath.Normalize(RigMath.Mul(RigMath.Mul(facing, RigMath.FromUnityEulerDeg(0f, hipYaw, hipRoll)), flipZ));
-                        headRot = RigMath.FromUnityEulerDeg(180f, 0f, 0f);
+                        emoteWorldOffset = RigMath.Rotate(facing, ef.BodyOffset);
+                        bodyRot = RigMath.Normalize(RigMath.Mul(RigMath.Mul(facing, ef.BodyRot), flipZ));
+                        headRot = (float.IsFinite(s.legHeadRotX) && float.IsFinite(s.legHeadRotY) && float.IsFinite(s.legHeadRotZ))
+                            ? RigMath.FromUnityEulerDeg(s.legHeadRotX, s.legHeadRotY, s.legHeadRotZ)
+                            : RigMath.FromUnityEulerDeg(165f, 95f, -5f);
+                        V3 eFwd = RigMath.Rotate(RigMath.Normalize(RigMath.Mul(facing, ef.BodyRot)), new V3(0f, 0f, 1f));
+                        float eFlat = (float)Math.Sqrt(eFwd.x * eFwd.x + eFwd.z * eFwd.z);
+                        eFwd = eFlat > 0.01f ? new V3(eFwd.x / eFlat, 0f, eFwd.z / eFlat) : new V3(0f, 0f, 1f);
+                        V3 eRight = new(eFwd.z, 0f, -eFwd.x);
                         // Z-180 flipped leg bot: rHandPos = world LEFT foot, lHandPos = world RIGHT foot
                         rHandPos = lFootLocal;
                         lHandPos = rFootLocal;
-                        rHandRot = RigMath.FromUnityEulerDeg(lFootPitch, 0f, 0f);
-                        lHandRot = RigMath.FromUnityEulerDeg(rFootPitch, 0f, 0f);
+                        bool fbRot = activeEmoteClip.HasFullBodyRotation;
+                        rHandRot = BotFormationCoordinator.ComputeFusedFootRot(bodyRot, eFwd, eRight, isLeftHandBone: false, lFootPitch, pointAlongShin: fbRot);
+                        lHandRot = BotFormationCoordinator.ComputeFusedFootRot(bodyRot, eFwd, eRight, isLeftHandBone: true, rFootPitch, pointAlongShin: fbRot);
                     }
-                    copyUsingNewIK = false;
+                    if (s.hasLegIkData)
+                    {
+                        copyUsingNewIK = true;
+                        targetBodyRot = s.legIkBodyInitRot;
+                        localLeftElbowDir = s.legIkLeftElbowDir;
+                        localRightElbowDir = s.legIkRightElbowDir;
+                        upperArm1 = PackRelativePos16(s.legIkLeftElbowDir);
+                        upperArm2 = PackRelativePos16(s.legIkRightElbowDir);
+                    }
+                    else
+                    {
+                        copyUsingNewIK = false;
+                    }
                     handPosition = 0;
                     fullPose = true;
                 }
@@ -4561,7 +4583,7 @@ public sealed class Bot
             fullPose = true;
         }
 
-        bool lockLowerLimbRole = s.mode == 120 && formationPose.HasValue && formationPose.Value.IsLowerLimbRole;
+        bool lockLowerLimbRole = formationPose.HasValue && formationPose.Value.IsLowerLimbRole;
 
         // Whole-body orientation & Spaz (disabled while actively grabbed, emoting, or lower-limb leg bot).
         if (!isBodyGrabbed && !emoteActive && !lockLowerLimbRole)
@@ -5855,7 +5877,7 @@ public sealed class Bot
         // Send strictly ONE rig serialize packet (either 206 reliable OR 201 unreliable, never both)
         // so remote clients' NetworkVector3.distanceTraveled is never zeroed out by a duplicate position.
         int roomPlayers = client.CurrentRoom?.PlayerCount ?? 1;
-        bool isMode120Leg = s != null && ((s.mode == 120 && Slot == 0) || (s.mode == 124 && Slot <= 1));
+        bool isMode120Leg = s != null && ((s.mode == 120 && Slot == 0) || IsLockstepBipedalMode(s.mode));
         double relInterval = isMode120Leg ? 2.50 : (roomPlayers >= 4 ? 1.50 : 0.75);
         bool reliableTick = forceReliable || forceTeleport || teleport || (nowSec - lastReliableSerializeAt >= relInterval);
         if (reliableTick)
@@ -6213,7 +6235,7 @@ public sealed class Bot
         }
 
         // #5 Expressive Torso Swagger & Animated Elbow IK (only when not mirroring target IK or lower-limb Mode 120)
-        if (s.expressiveIk && s.mode != 120 && !s.copyMovement && !isBodyGrabbed && !ragdollActive)
+        if (s.expressiveIk && s.mode != 120 && !lastFormationLowerLimb && !s.copyMovement && !isBodyGrabbed && !ragdollActive)
         {
             float sway = (float)Math.Sin(now * 3.1 + Slot * 0.9);
             float sway2 = (float)Math.Cos(now * 2.3 + Slot * 0.6);

@@ -9980,6 +9980,115 @@ public static class Program
                 Console.WriteLine("[PASS] Ctrl+S Spider Drop & Quadruped Lunge/Scurry (Modes 120, 124, 78) verified.");
             }
 
+            // Selftest #97: Server-sided joint/IK & welded two-legged emote lock across Modes 78, 82, 92, 120, 124
+            {
+                _ = FortniteEmoteLibrary.GetBakedClip(1);
+                var lockCoord = new BotFormationCoordinator();
+                var lockBots = new List<Bot>
+                {
+                    new Bot { Slot = 0, Nickname = "LockBot0" },
+                    new Bot { Slot = 1, Nickname = "LockBot1" }
+                };
+                Q4 flipZ = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+                Q4 expectedHiddenHead = RigMath.FromUnityEulerDeg(165f, 95f, -5f);
+                float topGap = 0.34f;
+                int[] pairModes = { 78, 82, 92, 124 };
+                double lkNow = 70.0;
+                EmoteSyncClock.BeginSync(777, 1);
+                EmoteSyncClock.CommitStart(777, 1, lkNow - 0.25);
+
+                foreach (int m in pairModes)
+                {
+                    var st = new BotState
+                    {
+                        mode = m,
+                        nemesisPuppetRide = m == 124,
+                        emote = 1,
+                        emoteSeq = 777,
+                        emoteSpeed = 1.0f,
+                        expressiveIk = true,
+                        legTorsoGap = topGap,
+                        legHeadRotX = 165f,
+                        legHeadRotY = 95f,
+                        legHeadRotZ = -5f,
+                        hasLegIkData = true,
+                        legIkBodyInitRot = RigMath.Identity,
+                        legIkLeftElbowDir = new V3(0f, 0f, -1f),
+                        legIkRightElbowDir = new V3(0f, 0f, -1f),
+                        poseValid = true,
+                        bodyPos = new V3(0f, 11f, 0f),
+                        forward = new V3(0f, 0f, 1f),
+                        hasLiveGroundY = true,
+                        liveGroundY = 10.0f
+                    };
+                    lkNow += 0.05;
+                    lockCoord.Update(lockBots, st, st.bodyPos, st.forward, lkNow, 0.05f, requireJoined: false);
+                    if (!lockCoord.TryGetPose(0, out var up) || !up.Valid || !lockCoord.TryGetPose(1, out var lo) || !lo.Valid)
+                        throw new Exception($"Selftest #97: Mode {m} pair poses missing");
+                    if (!up.EmoteHandled || !lo.EmoteHandled)
+                        throw new Exception($"Selftest #97: Mode {m} must mark EmoteHandled=true on both bots (u={up.EmoteHandled}, l={lo.EmoteHandled})");
+                    if (!lo.IsLowerLimbRole || !lo.UseForwardKneeIK)
+                        throw new Exception($"Selftest #97: Mode {m} lower bot missing IsLowerLimbRole or UseForwardKneeIK");
+
+                    V3 expectedOff = RigMath.Rotate(RigMath.Normalize(up.BodyRot), new V3(0f, -topGap, 0f));
+                    float posErr = Math.Abs(lo.Pos.x - (up.Pos.x + expectedOff.x))
+                                 + Math.Abs(lo.Pos.y - (up.Pos.y + expectedOff.y))
+                                 + Math.Abs(lo.Pos.z - (up.Pos.z + expectedOff.z));
+                    if (posErr > 0.002f)
+                        throw new Exception($"Selftest #97: Mode {m} upper/lower leg weld drift {posErr:F4}m");
+
+                    Q4 expectedLegRot = RigMath.Normalize(RigMath.Mul(RigMath.Normalize(up.BodyRot), flipZ));
+                    float qDot = Math.Abs(lo.BodyRot.x * expectedLegRot.x + lo.BodyRot.y * expectedLegRot.y + lo.BodyRot.z * expectedLegRot.z + lo.BodyRot.w * expectedLegRot.w);
+                    if (qDot < 0.999f)
+                        throw new Exception($"Selftest #97: Mode {m} leg rotation not locked to upper torso (dot={qDot:F5})");
+
+                    float hDot = Math.Abs(lo.HeadRot.x * expectedHiddenHead.x + lo.HeadRot.y * expectedHiddenHead.y + lo.HeadRot.z * expectedHiddenHead.z + lo.HeadRot.w * expectedHiddenHead.w);
+                    if (hDot < 0.999f)
+                        throw new Exception($"Selftest #97: Mode {m} lower bot head not hidden (dot={hDot:F5})");
+
+                    lockBots[1].StepPoseForTest(st, st.bodyPos, 0.05f, lkNow, activeBots: 2, orbitRank: 1, orbitCount: 2, formationPose: lo);
+                    var pkt = lockBots[1].PackForTest(teleport: false);
+                    if (pkt.Length < 10 || !(pkt[5] is bool pkIk) || !pkIk)
+                        throw new Exception($"Selftest #97: Mode {m} lower bot PackForTest lost usingNewIK=true under expressiveIk");
+                }
+
+                // Mode 120 with expressiveIk=true must also keep usingNewIK=true over Event 201
+                {
+                    var st120 = new BotState
+                    {
+                        mode = 120,
+                        localPlayerEmote = true,
+                        emote = 1,
+                        emoteSeq = 777,
+                        emoteSpeed = 1.0f,
+                        expressiveIk = true,
+                        legTorsoGap = topGap,
+                        legHeadRotX = 165f,
+                        legHeadRotY = 95f,
+                        legHeadRotZ = -5f,
+                        hasLegIkData = true,
+                        legIkBodyInitRot = RigMath.Identity,
+                        legIkLeftElbowDir = new V3(0f, 0f, -1f),
+                        legIkRightElbowDir = new V3(0f, 0f, -1f),
+                        poseValid = true,
+                        bodyPos = new V3(0f, 11f, 0f),
+                        forward = new V3(0f, 0f, 1f),
+                        hasLiveGroundY = true,
+                        liveGroundY = 10.0f
+                    };
+                    lkNow += 0.05;
+                    lockCoord.Update(lockBots, st120, st120.bodyPos, st120.forward, lkNow, 0.05f, requireJoined: false);
+                    if (!lockCoord.TryGetPose(0, out var p120Em) || !p120Em.Valid || !p120Em.UseForwardKneeIK)
+                        throw new Exception("Selftest #97: Mode 120 emote leg missing UseForwardKneeIK");
+                    lockBots[0].StepPoseForTest(st120, st120.bodyPos, 0.05f, lkNow, activeBots: 1, orbitRank: 0, orbitCount: 1, formationPose: p120Em);
+                    var pkt120 = lockBots[0].PackForTest(teleport: false);
+                    if (pkt120.Length < 10 || !(pkt120[5] is bool pkIk120) || !pkIk120)
+                        throw new Exception("Selftest #97: Mode 120 PackForTest lost usingNewIK=true under expressiveIk");
+                }
+                EmoteSyncClock.Clear();
+                Console.WriteLine("[PASS] Server-sided forward-knee IK & welded two-legged emote lock (Modes 78, 82, 92, 120, 124) verified.");
+            }
+
             Console.WriteLine("ALL SELFTESTS PASSED.");
             return 0;
         }

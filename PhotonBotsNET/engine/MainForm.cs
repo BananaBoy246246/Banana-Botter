@@ -5975,8 +5975,8 @@ public sealed class MainForm : Form
                                 }
                             });
                             tagCoordinator.Update(bots, tickState, clockNow, dt);
-                            bool mode124PairSend = tickState != null && tickState.mode == 124 && !tickState.copyMovement && !tickState.freezeBots && clockNow >= nextMode124PairSendAt;
-                            if (mode124PairSend)
+                            bool bipedalPairSend = tickState != null && Bot.IsLockstepBipedalMode(tickState.mode) && !tickState.copyMovement && !tickState.freezeBots && clockNow >= nextMode124PairSendAt;
+                            if (bipedalPairSend)
                                 nextMode124PairSendAt = clockNow + 0.032;
                             for (int i = 0; i < activeCount; i++)
                             {
@@ -5986,7 +5986,7 @@ public sealed class MainForm : Form
                                 BotTagOverride? tOv = tagCoordinator.TryGetOverride(bots[i].Slot, out var tov) ? tov : null;
                                 try
                                 {
-                                    bots[i].Tick(tickState, worldPos, dt, clockNow, joinedCount, orbRanks[i], orbCounts[i], fPose, tOv, forcePhaseSyncSend: mode124PairSend);
+                                    bots[i].Tick(tickState, worldPos, dt, clockNow, joinedCount, orbRanks[i], orbCounts[i], fPose, tOv, forcePhaseSyncSend: bipedalPairSend);
                                 }
                                 catch (Exception ex)
                                 {

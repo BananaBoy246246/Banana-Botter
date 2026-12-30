@@ -25,6 +25,7 @@ public struct BotFormationPose
     public bool UseNativeHoldWeld;
     public int NativeHoldViewId;
     public V3 NativeHoldOffset;
+    public bool EmoteHandled;
 }
 
 /// <summary>
@@ -80,6 +81,9 @@ public sealed class BotFormationCoordinator
     private int mode124EmoteFbSeq = -1;
     private int mode124EmoteFbIdx = -1;
     private double mode124EmoteFbStart;
+    private int bipedalEmoteFbSeq = -1;
+    private int bipedalEmoteFbIdx = -1;
+    private double bipedalEmoteFbStart;
 
     private static double ResolveFormationEmoteSampleTime(
         int emoteSeq, int emoteIdx, float emoteSpeed, bool emoteFreeze, double now,
@@ -519,6 +523,163 @@ public sealed class BotFormationCoordinator
                 UpdateLeggedPuppetPair(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
                 break;
         }
+
+        if (s.hasLegIkData)
+        {
+            for (int i = 0; i < active.Count; i++)
+            {
+                int sl = active[i].Slot;
+                if (slotPoses.TryGetValue(sl, out var fp) && fp.Valid && fp.IsLowerLimbRole)
+                {
+                    ApplyForwardKneeIk(s, ref fp);
+                    slotPoses[sl] = fp;
+                }
+            }
+        }
+    }
+
+    private static void ApplyForwardKneeIk(BotState s, ref BotFormationPose pose)
+    {
+        if (pose.IsLowerLimbRole && s != null && s.hasLegIkData)
+        {
+            pose.UseForwardKneeIK = true;
+            pose.TargetBodyRot = s.legIkBodyInitRot;
+            pose.LeftElbowDir = s.legIkLeftElbowDir;
+            pose.RightElbowDir = s.legIkRightElbowDir;
+        }
+    }
+
+    private static bool TryApplyWeldedPairEmote(
+        BotState s,
+        float baseYaw,
+        float surfY,
+        float rigSc,
+        float topGap,
+        Q4 flipZ,
+        Q4 legHeadRot,
+        double now,
+        bool mirrorPair,
+        ref int fbSeq,
+        ref int fbIdx,
+        ref double fbStart,
+        ref V3 upperPos,
+        ref Q4 upperRot,
+        ref Q4 upperHeadRot,
+        ref V3 uLPos,
+        ref Q4 uLRot,
+        ref V3 uRPos,
+        ref Q4 uRRot,
+        ref int upperHandPos,
+        ref V3 legPos,
+        ref Q4 legRot,
+        ref V3 legBotLPos,
+        ref Q4 legBotLRot,
+        ref V3 legBotRPos,
+        ref Q4 legBotRRot)
+    {
+        if (s.emote < 0 || !FortniteEmoteLibrary.TryGetBakedClipAsync(s.emote, out var clip) || clip == null)
+        {
+            fbSeq = -1;
+            fbIdx = -1;
+            return false;
+        }
+
+        double sampleTime = ResolveFormationEmoteSampleTime(
+            s.emoteSeq, s.emote, s.emoteSpeed, s.emoteFreeze, now,
+            ref fbSeq, ref fbIdx, ref fbStart);
+        var ef = clip.Sample(sampleTime, clip.Loop);
+        bool fullBody = clip.HasFullBodyRotation;
+
+        float eOffX = Math.Clamp(ef.BodyOffset.x, fullBody ? -0.85f : -0.35f, fullBody ? 0.85f : 0.35f) * rigSc;
+        float eOffY = Math.Clamp(ef.BodyOffset.y, fullBody ? -1.40f : -0.22f, fullBody ? 0.90f : 0.05f) * rigSc;
+        float eOffZ = Math.Clamp(ef.BodyOffset.z, fullBody ? -0.85f : -0.35f, fullBody ? 0.85f : 0.35f) * rigSc;
+        if (mirrorPair)
+        {
+            eOffX = -eOffX;
+            V3 oldL = ef.LHandPos;
+            V3 oldR = ef.RHandPos;
+            ef.LHandPos = new V3(-oldR.x, oldR.y, oldR.z);
+            ef.RHandPos = new V3(-oldL.x, oldL.y, oldL.z);
+            Q4 oldLr = ef.LHandRot;
+            Q4 oldRr = ef.RHandRot;
+            ef.LHandRot = new Q4 { x = oldRr.x, y = -oldRr.y, z = -oldRr.z, w = oldRr.w };
+            ef.RHandRot = new Q4 { x = oldLr.x, y = -oldLr.y, z = -oldLr.z, w = oldLr.w };
+            ef.BodyRot = new Q4 { x = ef.BodyRot.x, y = -ef.BodyRot.y, z = -ef.BodyRot.z, w = ef.BodyRot.w };
+            ef.HeadRot = new Q4 { x = ef.HeadRot.x, y = -ef.HeadRot.y, z = -ef.HeadRot.z, w = ef.HeadRot.w };
+        }
+
+        V3 rotatedOff = RigMath.Rotate(RigMath.FromUnityEulerDeg(0f, baseYaw, 0f), new V3(eOffX, eOffY, eOffZ));
+        upperPos = new(upperPos.x + rotatedOff.x, upperPos.y + rotatedOff.y, upperPos.z + rotatedOff.z);
+
+        upperRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(0f, baseYaw, 0f), ef.BodyRot));
+        upperHeadRot = ef.HeadRot;
+        uLPos = ef.LHandPos;
+        uRPos = ef.RHandPos;
+        uLRot = ef.LHandRot;
+        uRRot = ef.RHandRot;
+
+        var emoteDef = (s.emote >= 0 && s.emote < FortniteEmoteCatalog.All.Count)
+            ? FortniteEmoteCatalog.All[s.emote]
+            : null;
+        upperHandPos = Bot.ResolveEmoteHandPosition(emoteDef, ef);
+
+        V3 eFwd = NormFlat(RigMath.Rotate(upperRot, new V3(0f, 0f, 1f)));
+        V3 eRight = new(eFwd.z, 0f, -eFwd.x);
+
+        FortniteEmoteLibrary.ResolveEmoteLegPose(
+            ef, sampleTime,
+            out _, out V3 lFootZ, out V3 rFootZ,
+            out float lFootPitch, out float rFootPitch, out _, out _);
+        if (mirrorPair)
+        {
+            V3 tmpL = lFootZ;
+            lFootZ = new V3(-rFootZ.x, rFootZ.y, rFootZ.z);
+            rFootZ = new V3(-tmpL.x, tmpL.y, tmpL.z);
+            float tmpP = lFootPitch;
+            lFootPitch = rFootPitch;
+            rFootPitch = tmpP;
+        }
+
+        V3 hipOff = RigMath.Rotate(upperRot, new V3(0f, -topGap, 0f));
+        legPos = new(upperPos.x + hipOff.x, upperPos.y + hipOff.y, upperPos.z + hipOff.z);
+        legRot = RigMath.Normalize(RigMath.Mul(upperRot, flipZ));
+
+        float minUpperY = surfY + 0.14f * rigSc;
+        if (upperPos.y < minUpperY)
+        {
+            float lift = minUpperY - upperPos.y;
+            upperPos = new(upperPos.x, upperPos.y + lift, upperPos.z);
+            legPos = new(legPos.x, legPos.y + lift, legPos.z);
+        }
+        float minLegY = surfY + 0.12f * rigSc;
+        if (legPos.y < minLegY)
+        {
+            float lift = minLegY - legPos.y;
+            upperPos = new(upperPos.x, upperPos.y + lift, upperPos.z);
+            legPos = new(legPos.x, legPos.y + lift, legPos.z);
+        }
+
+        float floorFootY = Math.Clamp((legPos.y - (surfY + 0.04f * rigSc)) / rigSc, 0.42f, 0.84f);
+        float lY = lFootZ.y, rY = rFootZ.y;
+        if (!fullBody)
+        {
+            float maxRawY = Math.Max(lY, rY);
+            float jumpFade = 1f - Math.Clamp((ef.BodyOffset.y - 0.26f) / 0.14f, 0f, 1f);
+            if (maxRawY > 0.15f && jumpFade > 0.01f)
+            {
+                float pinShift = Math.Clamp(floorFootY - maxRawY, -0.25f, 0.30f) * jumpFade;
+                lY += pinShift;
+                rY += pinShift;
+            }
+        }
+        float minFootY = fullBody ? 0.24f : 0.06f;
+        float maxFootY = fullBody ? 0.86f : floorFootY;
+        legBotRPos = new(Math.Clamp(lFootZ.x, -0.62f, 0.62f), Math.Clamp(lY, minFootY, maxFootY), Math.Clamp(lFootZ.z, -0.62f, 0.68f));
+        legBotLPos = new(Math.Clamp(rFootZ.x, -0.62f, 0.62f), Math.Clamp(rY, minFootY, maxFootY), Math.Clamp(rFootZ.z, -0.62f, 0.68f));
+        legBotRRot = ComputeFusedFootRot(legRot, eFwd, eRight, isLeftHandBone: false, lFootPitch, pointAlongShin: fullBody);
+        legBotLRot = ComputeFusedFootRot(legRot, eFwd, eRight, isLeftHandBone: true, rFootPitch, pointAlongShin: fullBody);
+        _ = legHeadRot;
+        return true;
     }
 
     // Mode 14: Articulated Centipede (rank 0 leads directly; arms/legs move only when moving)
@@ -4568,21 +4729,6 @@ public sealed class BotFormationCoordinator
                 legBotLRot = ComputeFusedFootRot(legBodyRot, fwd, right, isLeftHandBone: true, 0f);
             }
 
-            slotPoses[active[legRank].Slot] = new BotFormationPose
-            {
-                Valid = true,
-                Pos = legPos,
-                BodyRot = legBodyRot,
-                HeadRot = legHeadRot,
-                LHandPos = legBotLPos,
-                LHandRot = legBotLRot,
-                RHandPos = legBotRPos,
-                RHandRot = legBotRRot,
-                HandPosition = 0,
-                Yaw = rootYaw,
-                IsLowerLimbRole = true
-            };
-
             // Upper bot arms & palms matching the new Legged Puppet / WalkSim rig
             V3 topLPos, topRPos;
             Q4 topLRot, topRRot, topHeadRot;
@@ -4627,6 +4773,41 @@ public sealed class BotFormationCoordinator
                 topHeadRot = RigMath.FromUnityEulerDeg(-2f + breathe * 90f, (float)Math.Sin(phase * 0.9f + p) * 10f, 0f);
             }
 
+            int upperHandPos = 0;
+            bool emoteWelded = false;
+            if (s.emote >= 0 && !aiSpeaking)
+            {
+                bool mirrorPair = s.betaUnlocked && s.betaMirrorDancers && (p % 2 == 1);
+                emoteWelded = TryApplyWeldedPairEmote(
+                    s, rootYaw, pairSurfY, rigSc, topGap, flipZ, legHeadRot, now, mirrorPair,
+                    ref bipedalEmoteFbSeq, ref bipedalEmoteFbIdx, ref bipedalEmoteFbStart,
+                    ref topPos, ref topBodyRot, ref topHeadRot,
+                    ref topLPos, ref topLRot, ref topRPos, ref topRRot, ref upperHandPos,
+                    ref legPos, ref legBodyRot,
+                    ref legBotLPos, ref legBotLRot, ref legBotRPos, ref legBotRRot);
+            }
+            else if (s.emote < 0)
+            {
+                bipedalEmoteFbSeq = -1;
+                bipedalEmoteFbIdx = -1;
+            }
+
+            slotPoses[active[legRank].Slot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = legPos,
+                BodyRot = legBodyRot,
+                HeadRot = legHeadRot,
+                LHandPos = legBotLPos,
+                LHandRot = legBotLRot,
+                RHandPos = legBotRPos,
+                RHandRot = legBotRRot,
+                HandPosition = 0,
+                Yaw = rootYaw,
+                IsLowerLimbRole = true,
+                EmoteHandled = emoteWelded
+            };
+
             slotPoses[active[topRank].Slot] = new BotFormationPose
             {
                 Valid = true,
@@ -4637,7 +4818,9 @@ public sealed class BotFormationCoordinator
                 LHandRot = topLRot,
                 RHandPos = topRPos,
                 RHandRot = topRRot,
-                Yaw = rootYaw
+                HandPosition = upperHandPos,
+                Yaw = rootYaw,
+                EmoteHandled = emoteWelded
             };
         }
 
@@ -5090,6 +5273,7 @@ public sealed class BotFormationCoordinator
         bool joyOnly, V3 joyUnit, float joyMag, bool hasJoy, float walkSpd, double now, float dt, float turnX = 0f)
     {
         UpdateBipedalMonke(s, active, anchorPos, anchorFwd, surfaceY, joyOnly, joyUnit, joyMag, hasJoy, walkSpd, now, dt, aiMode: false, turnX: turnX);
+        if (s.emote >= 0) return; // Welded emote already locks upper & lower rigs together cleanly
         // Add subtle rhythm bounce on lower-limb leg bots while keeping IsLowerLimbRole = true so emotes only drive top bots
         float beat = (float)Math.Sin(now * 6.2) * 0.03f;
         for (int p = 0; p < active.Count / 2; p++)
@@ -5958,38 +6142,70 @@ public sealed class BotFormationCoordinator
             float pSurfY = SampleSlotSurfaceY(s, legSlot, surfaceY);
             float pLegY = Math.Max(pSurfY + 0.40f * rigSc, pSurfY + (0.78f - gCrouch + gJumpY + walkBob) * rigSc);
             float stanceFootY = Math.Clamp((pLegY - (pSurfY + 0.04f * rigSc)) / rigSc, 0.30f, 0.76f);
+            float topGap = Math.Clamp(s.legTorsoGap > 0.05f ? s.legTorsoGap : 0.34f, 0.24f, 0.52f) * rigSc;
+            Q4 legHeadRot = (float.IsFinite(s.legHeadRotX) && float.IsFinite(s.legHeadRotY) && float.IsFinite(s.legHeadRotZ))
+                ? RigMath.FromUnityEulerDeg(s.legHeadRotX, s.legHeadRotY, s.legHeadRotZ)
+                : HiddenInsideBodyHeadRot;
             Q4 legRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(walkLean * 0.45f, rootYaw - torsoTwist * 0.5f, -cosW * 2.5f * amp), flipZ));
-            slotPoses[legSlot] = new BotFormationPose
-            {
-                Valid = true,
-                Pos = new V3(px, pLegY, pz),
-                BodyRot = legRot,
-                HeadRot = HiddenBackwardsHeadRot,
-                LHandPos = new V3(-0.16f, Math.Max(0.26f, stanceFootY - rLift), rStrideZ),
-                LHandRot = ComputeBipedalFootRot(legRot, fwd, right, isLeftHandBone: true, gSit ? -35f : (sinW * 20f * rLiftFrac * amp)),
-                RHandPos = new V3(0.16f, Math.Max(0.26f, stanceFootY - lLift), lStrideZ),
-                RHandRot = ComputeBipedalFootRot(legRot, fwd, right, isLeftHandBone: false, gSit ? -35f : (-sinW * 20f * lLiftFrac * amp)),
-                HandPosition = 0,
-                Yaw = rootYaw,
-                IsLowerLimbRole = true
-            };
+            V3 legPos = new(px, pLegY, pz);
+            V3 legLPos = new(-0.16f, Math.Max(0.26f, stanceFootY - rLift), rStrideZ);
+            Q4 legLRot = ComputeBipedalFootRot(legRot, fwd, right, isLeftHandBone: true, gSit ? -35f : (sinW * 20f * rLiftFrac * amp));
+            V3 legRPos = new(0.16f, Math.Max(0.26f, stanceFootY - lLift), lStrideZ);
+            Q4 legRRot = ComputeBipedalFootRot(legRot, fwd, right, isLeftHandBone: false, gSit ? -35f : (-sinW * 20f * lLiftFrac * amp));
 
             float armSwingZ = gStrideZ * 0.95f;
             float lSwing = -sinW * amp;
             float rSwing = sinW * amp;
             float leanFwdOff = (float)Math.Sin(walkLean * 0.45f * Math.PI / 180.0) * 0.41f * rigSc;
             Q4 topRot = RigMath.FromUnityEulerDeg(walkLean, rootYaw + torsoTwist, cosW * 3.0f * amp);
+            V3 topPos = new(px + fwd.x * leanFwdOff, pLegY + topGap, pz + fwd.z * leanFwdOff);
+            Q4 topHeadRot = RigMath.Identity;
+            V3 topLPos = new(-0.26f - Math.Abs(lSwing) * 0.03f, -0.58f + Math.Abs(lSwing) * 0.10f + Math.Max(0f, lSwing) * 0.06f, 0.04f + lSwing * armSwingZ);
+            Q4 topLRot = ComputeBipedalArmHandRot(topRot, fwd, right, isLeftHandBone: true, lSwing * 32f);
+            V3 topRPos = new(0.26f + Math.Abs(rSwing) * 0.03f, -0.58f + Math.Abs(rSwing) * 0.10f + Math.Max(0f, rSwing) * 0.06f, 0.04f + rSwing * armSwingZ);
+            Q4 topRRot = ComputeBipedalArmHandRot(topRot, fwd, right, isLeftHandBone: false, rSwing * 32f);
+            int topHandPos = 0;
+
+            bool emoteWelded = false;
+            if (s.emote >= 0)
+            {
+                emoteWelded = TryApplyWeldedPairEmote(
+                    s, rootYaw, pSurfY, rigSc, topGap, flipZ, legHeadRot, now, mirrorPair: false,
+                    ref bipedalEmoteFbSeq, ref bipedalEmoteFbIdx, ref bipedalEmoteFbStart,
+                    ref topPos, ref topRot, ref topHeadRot,
+                    ref topLPos, ref topLRot, ref topRPos, ref topRRot, ref topHandPos,
+                    ref legPos, ref legRot,
+                    ref legLPos, ref legLRot, ref legRPos, ref legRRot);
+            }
+
+            slotPoses[legSlot] = new BotFormationPose
+            {
+                Valid = true,
+                Pos = legPos,
+                BodyRot = legRot,
+                HeadRot = legHeadRot,
+                LHandPos = legLPos,
+                LHandRot = legLRot,
+                RHandPos = legRPos,
+                RHandRot = legRRot,
+                HandPosition = 0,
+                Yaw = rootYaw,
+                IsLowerLimbRole = true,
+                EmoteHandled = emoteWelded
+            };
             slotPoses[topSlot] = new BotFormationPose
             {
                 Valid = true,
-                Pos = new V3(px + fwd.x * leanFwdOff, pLegY + 0.41f * rigSc, pz + fwd.z * leanFwdOff),
+                Pos = topPos,
                 BodyRot = topRot,
-                HeadRot = RigMath.Identity,
-                LHandPos = new V3(-0.26f - Math.Abs(lSwing) * 0.03f, -0.58f + Math.Abs(lSwing) * 0.10f + Math.Max(0f, lSwing) * 0.06f, 0.04f + lSwing * armSwingZ),
-                LHandRot = ComputeBipedalArmHandRot(topRot, fwd, right, isLeftHandBone: true, lSwing * 32f),
-                RHandPos = new V3(0.26f + Math.Abs(rSwing) * 0.03f, -0.58f + Math.Abs(rSwing) * 0.10f + Math.Max(0f, rSwing) * 0.06f, 0.04f + rSwing * armSwingZ),
-                RHandRot = ComputeBipedalArmHandRot(topRot, fwd, right, isLeftHandBone: false, rSwing * 32f),
-                Yaw = rootYaw
+                HeadRot = topHeadRot,
+                LHandPos = topLPos,
+                LHandRot = topLRot,
+                RHandPos = topRPos,
+                RHandRot = topRRot,
+                HandPosition = topHandPos,
+                Yaw = rootYaw,
+                EmoteHandled = emoteWelded
             };
         }
 
@@ -6616,7 +6832,7 @@ public sealed class BotFormationCoordinator
         }
     }
 
-    private static Q4 ComputeFusedFootRot(Q4 legBodyRot, V3 fwd, V3 right, bool isLeftHandBone, float toePitchDeg, bool pointAlongShin = false)
+    internal static Q4 ComputeFusedFootRot(Q4 legBodyRot, V3 fwd, V3 right, bool isLeftHandBone, float toePitchDeg, bool pointAlongShin = false)
     {
         const float d2r = (float)(Math.PI / 180.0);
         Q4 normBody = RigMath.Normalize(legBodyRot);
@@ -7030,9 +7246,9 @@ public sealed class BotFormationCoordinator
 
             V3 hipWorldOff = RigMath.Rotate(worldUpperRot, new V3(0f, -topGap, 0f));
             legPos = new V3(
-                userPos.x + hipWorldOff.x + leadX,
-                userPos.y + hipWorldOff.y + leadY,
-                userPos.z + hipWorldOff.z + leadZ);
+                userPos.x + hipWorldOff.x,
+                userPos.y + hipWorldOff.y,
+                userPos.z + hipWorldOff.z);
 
             if (hasLegClip)
             {
@@ -7713,82 +7929,17 @@ public sealed class BotFormationCoordinator
             Q4 legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, 0f);
             int upperHandPos = 0;
 
-            if (s.emote < 0)
+            bool emoteWelded = TryApplyWeldedPairEmote(
+                s, baseYaw, surfY, rigSc, topGap, flipZ, legHeadRot, now, mirrorPair: false,
+                ref mode124EmoteFbSeq, ref mode124EmoteFbIdx, ref mode124EmoteFbStart,
+                ref upperPos, ref upperRot, ref upperHeadRot,
+                ref uLPos, ref uLRot, ref uRPos, ref uRRot, ref upperHandPos,
+                ref legPos, ref legRot,
+                ref legBotLPos, ref legBotLRot, ref legBotRPos, ref legBotRRot);
+            if (emoteWelded)
             {
-                mode124EmoteFbSeq = -1;
-                mode124EmoteFbIdx = -1;
-            }
-            if (s.emote >= 0 && FortniteEmoteLibrary.TryGetBakedClipAsync(s.emote, out var clip) && clip != null)
-            {
-                double sampleTime = ResolveFormationEmoteSampleTime(
-                    s.emoteSeq, s.emote, s.emoteSpeed, s.emoteFreeze, now,
-                    ref mode124EmoteFbSeq, ref mode124EmoteFbIdx, ref mode124EmoteFbStart);
-                var ef = clip.Sample(sampleTime, clip.Loop);
-                bool fullBody = clip.HasFullBodyRotation;
-                // Allow full-body floor emotes (Worm, Pushups, Breakdance) to drop all the way to the ground while keeping both bodies rigidly welded
-                float eOffX = Math.Clamp(ef.BodyOffset.x, fullBody ? -0.85f : -0.35f, fullBody ? 0.85f : 0.35f) * rigSc;
-                float eOffY = Math.Clamp(ef.BodyOffset.y, fullBody ? -1.40f : -0.22f, fullBody ? 0.90f : 0.05f) * rigSc;
-                float eOffZ = Math.Clamp(ef.BodyOffset.z, fullBody ? -0.85f : -0.35f, fullBody ? 0.85f : 0.35f) * rigSc;
-                V3 rotatedOff = RigMath.Rotate(RigMath.FromUnityEulerDeg(0f, baseYaw, 0f), new V3(eOffX, eOffY, eOffZ));
-                upperPos = new(upperPos.x + rotatedOff.x, upperPos.y + rotatedOff.y, upperPos.z + rotatedOff.z);
-
-                upperRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(0f, baseYaw, 0f), ef.BodyRot));
-                upperHeadRot = ef.HeadRot;
-                uLPos = ef.LHandPos;
-                uRPos = ef.RHandPos;
-                uLRot = ef.LHandRot;
-                uRRot = ef.RHandRot;
-
-                var emoteDef = (s.emote >= 0 && s.emote < FortniteEmoteCatalog.All.Count)
-                    ? FortniteEmoteCatalog.All[s.emote]
-                    : null;
-                upperHandPos = Bot.ResolveEmoteHandPosition(emoteDef, ef);
-
-                V3 eFwd = NormFlat(RigMath.Rotate(upperRot, new V3(0f, 0f, 1f)));
-                float eYaw = YawDegFrom(eFwd);
-                V3 eRight = new(eFwd.z, 0f, -eFwd.x);
-
-                FortniteEmoteLibrary.ResolveEmoteLegPose(
-                    ef, sampleTime,
-                    out _, out V3 lFootZ, out V3 rFootZ,
-                    out float lFootPitch, out float rFootPitch, out float hipRoll, out float hipYaw);
-                hipOff = RigMath.Rotate(upperRot, new V3(0f, -topGap, 0f));
-                legPos = new(upperPos.x + hipOff.x, upperPos.y + hipOff.y, upperPos.z + hipOff.z);
-                legRot = RigMath.Normalize(RigMath.Mul(upperRot, flipZ));
-                float minUpperY = surfY + 0.14f * rigSc;
-                if (upperPos.y < minUpperY)
-                {
-                    float lift = minUpperY - upperPos.y;
-                    upperPos = new(upperPos.x, upperPos.y + lift, upperPos.z);
-                    legPos = new(legPos.x, legPos.y + lift, legPos.z);
-                }
-                float minLegY = surfY + 0.12f * rigSc;
-                if (legPos.y < minLegY)
-                {
-                    float lift = minLegY - legPos.y;
-                    upperPos = new(upperPos.x, upperPos.y + lift, upperPos.z);
-                    legPos = new(legPos.x, legPos.y + lift, legPos.z);
-                }
-                float floorFootY = Math.Clamp((legPos.y - (surfY + 0.04f * rigSc)) / rigSc, 0.42f, 0.84f);
-                float lY = lFootZ.y, rY = rFootZ.y;
-                if (!fullBody)
-                {
-                    float maxRawY = Math.Max(lY, rY);
-                    float jumpFade = 1f - Math.Clamp((ef.BodyOffset.y - 0.26f) / 0.14f, 0f, 1f);
-                    if (maxRawY > 0.15f && jumpFade > 0.01f)
-                    {
-                        float pinShift = Math.Clamp(floorFootY - maxRawY, -0.25f, 0.30f) * jumpFade;
-                        lY += pinShift;
-                        rY += pinShift;
-                    }
-                }
-                float maxFootY = fullBody ? 0.86f : floorFootY;
-                legBotRPos = new(Math.Clamp(lFootZ.x, -0.62f, 0.62f), Math.Clamp(lY, 0.06f, maxFootY), Math.Clamp(lFootZ.z, -0.62f, 0.68f));
-                legBotLPos = new(Math.Clamp(rFootZ.x, -0.62f, 0.62f), Math.Clamp(rY, 0.06f, maxFootY), Math.Clamp(rFootZ.z, -0.62f, 0.68f));
-                legBotRRot = ComputeFusedFootRot(legRot, eFwd, eRight, isLeftHandBone: false, lFootPitch, pointAlongShin: fullBody);
-                legBotLRot = ComputeFusedFootRot(legRot, eFwd, eRight, isLeftHandBone: true, rFootPitch, pointAlongShin: fullBody);
-            }
-            else if (ws == 14) // Spider Drop & Lunge lower wide X-splayed arachnid legs
+                // Keep emoteWelded flag set on both upper and lower poses below
+            } if (ws == 14) // Spider Drop & Lunge lower wide X-splayed arachnid legs
             {
                 float minSpY = surfY + 0.16f * rigSc;
                 if (legPos.y < minSpY)
@@ -7902,7 +8053,8 @@ public sealed class BotFormationCoordinator
                 RHandRot = uRRot,
                 HandPosition = upperHandPos,
                 Yaw = baseYaw,
-                IsLowerLimbRole = false
+                IsLowerLimbRole = false,
+                EmoteHandled = emoteWelded
             };
 
             slotPoses[lowerSlot] = new BotFormationPose
@@ -7921,7 +8073,8 @@ public sealed class BotFormationCoordinator
                 UseForwardKneeIK = s.hasLegIkData,
                 TargetBodyRot = s.legIkBodyInitRot,
                 LeftElbowDir = s.legIkLeftElbowDir,
-                RightElbowDir = s.legIkRightElbowDir
+                RightElbowDir = s.legIkRightElbowDir,
+                EmoteHandled = emoteWelded
             };
         }
 

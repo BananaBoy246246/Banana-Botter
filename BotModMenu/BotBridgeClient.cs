@@ -1534,7 +1534,7 @@ namespace YellowBotMenu
             return 1.0f;
         }
 
-        private int GetOwnBotSlot(int actorNr)
+        internal int GetOwnBotSlot(int actorNr)
         {
             if (actorNr <= 0) return -1;
             lock (telemetryLock)
@@ -8930,6 +8930,7 @@ namespace YellowBotMenu
                 out Vector3[] slotWallNormal);
             ReadDriveJoystick(head, out float jMx, out float jMy, out float jMud, out float jTurnX, out float jYawDeg);
 
+            bool hasLegIk = BananaLegsWalkSim.TryGetForwardKneeIkData(out Quaternion legIkBodyInit, out Vector3 legIkEL, out Vector3 legIkER);
             return new StatePayload
             {
                 pos = bodyPos,
@@ -9101,6 +9102,10 @@ namespace YellowBotMenu
                 legHeadRotZ = BananaLegsWalkSim.LegHeadRotZ,
                 legTorsoGap = BananaLegsWalkSim.LegTorsoGap,
                 legKneeBend = BananaLegsWalkSim.LegKneeBend,
+                hasLegIkData = hasLegIk,
+                legIkBodyInitRot = legIkBodyInit,
+                legIkLeftElbowDir = legIkEL,
+                legIkRightElbowDir = legIkER,
                 nemesisPuppetRide = NemesisPuppetRide,
                 walkSimState = BananaLegsWalkSim.CurrentAnimState,
                 walkSimGesture = BananaLegsWalkSim.CurrentGesture,
@@ -11560,6 +11565,10 @@ namespace YellowBotMenu
             public float legHeadRotZ;
             public float legTorsoGap;
             public float legKneeBend;
+            public bool hasLegIkData;
+            public Quaternion legIkBodyInitRot;
+            public Vector3 legIkLeftElbowDir;
+            public Vector3 legIkRightElbowDir;
             public bool nemesisPuppetRide;
             public int walkSimState;
             public int walkSimGesture;

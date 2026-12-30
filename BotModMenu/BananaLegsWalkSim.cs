@@ -396,7 +396,8 @@ namespace YellowBotMenu
             LegHeadRotZ = Mathf.Clamp(cfg.LegHeadRotZ, -180f, 180f);
             LegTorsoGap = cfg.LegTorsoGap <= 0.05f ? 0.34f : Mathf.Clamp(cfg.LegTorsoGap, 0.24f, 0.52f);
             LegKneeBend = Mathf.Clamp(cfg.LegKneeBend, 0.00f, 0.16f);
-            MainRigSyncBufferMs = Mathf.Clamp(cfg.MainRigSyncBufferMs, 0f, 50f);
+            MainRigSyncBufferMs = 0f;
+            cfg.MainRigSyncBufferMs = 0f;
             pendingSavedLegsNotArms = cfg.LegsNotArmsEnabled;
             pendingSavedWalkSim = cfg.WalkSimLegsEnabled;
             pendingSavedBotLegsWalkSim = cfg.BotLegsWalkSimEnabled;
@@ -416,7 +417,8 @@ namespace YellowBotMenu
             cfg.LegHeadRotZ = Mathf.Clamp(LegHeadRotZ, -180f, 180f);
             cfg.LegTorsoGap = Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f);
             cfg.LegKneeBend = Mathf.Clamp(LegKneeBend, 0.00f, 0.16f);
-            cfg.MainRigSyncBufferMs = Mathf.Clamp(MainRigSyncBufferMs, 0f, 50f);
+            MainRigSyncBufferMs = 0f;
+            cfg.MainRigSyncBufferMs = 0f;
             cfg.LegsNotArmsEnabled = hasPendingSavedLegs ? pendingSavedLegsNotArms : legsStandaloneEnabled;
             cfg.WalkSimLegsEnabled = hasPendingSavedLegs ? pendingSavedWalkSim : walkSimEnabled;
             cfg.BotLegsWalkSimEnabled = hasPendingSavedLegs ? pendingSavedBotLegsWalkSim : botLegsWalkSimRequested;
@@ -1553,6 +1555,12 @@ namespace YellowBotMenu
         private static void RefreshSingleRig(VRRig rig)
         {
             if (!rig) return;
+            if (BotBridgeClient.IsOwnLegBotRig(rig) ||
+                (rig.Creator != null && ActiveBridge != null && ActiveBridge.GetOwnBotSlot(rig.Creator.ActorNumber) >= 0))
+            {
+                RestoreSingleRig(rig);
+                return;
+            }
             bool shouldHaveLegs = (rig.isOfflineVRRig || rig == VRRig.LocalRig)
                 ? IsAnyLegsActive
                 : IsRemoteLeggyPlayer(rig.Creator);
@@ -2709,7 +2717,7 @@ namespace YellowBotMenu
                         break;
                 }
 
-                if (!limb.Left && usingBotLegs && !isTwoHandGesture)
+                if (!limb.Left && usingBotLegs && !isTwoHandGesture && CurrentAnimState != WalkSimAnimState.Spider)
                 {
                     // Lock right hand strictly to a relaxed natural pose across held states
                     // so rightHandHoldsPlayer (holdOff) stays rock-solid constant on all remote clients.
@@ -3140,6 +3148,13 @@ namespace YellowBotMenu
             ownerViewId = 0;
             holdLocalOffset = Vector3.zero;
             if (!WalkSimLegsEnabled || !PhotonNetwork.InRoom)
+                return false;
+            // Disable native right-hand hold weld whenever the right hand actively animates (emotes, Clap, HandsUp, Spider)
+            // so remote clients never whip/detach the leg bot along with the swinging right hand.
+            if (IsLocalEmotePlaying ||
+                CurrentGesture == WalkSimGesture.Clap ||
+                CurrentGesture == WalkSimGesture.HandsUp ||
+                CurrentAnimState == WalkSimAnimState.Spider)
                 return false;
 
             try
@@ -3887,43 +3902,44 @@ namespace YellowBotMenu
             Vector3 eFwd = emoteRot * Vector3.forward;
             eFwd.y = 0f;
             eFwd = eFwd.sqrMagnitude > 0.0001f ? eFwd.normalized : GetWalkSimForward(localRig);
-            float eYaw = Mathf.Atan2(eFwd.x, eFwd.z) * Mathf.Rad2Deg;
             Vector3 eRight = new Vector3(eFwd.z, 0f, -eFwd.x);
-            Quaternion worldUpperRot = fullBodyRot ? Quaternion.Normalize(emoteRot) : Quaternion.Euler(0f, eYaw, 0f);
+            Quaternion worldUpperRot = Quaternion.Normalize(emoteRot);
 
-            // Glue lower rig strictly to upper rig (zero double-counted hipsYOff separation)
+            // Glue lower rig strictly to upper rig (zero double-counted hipsYOff separation or yaw/roll drift)
             _ = hipsYOff;
             legPos = userPos + worldUpperRot * new Vector3(0f, -topGap, fwdBias);
             float groundY = hasWalkSimGroundY ? lastWalkSimGroundY : (userPos.y - 1.06f * rigSc);
-            if (legPos.y < groundY + 0.16f * rigSc)
-                legPos.y = groundY + 0.16f * rigSc;
+            if (legPos.y < groundY + 0.12f * rigSc)
+                legPos.y = groundY + 0.12f * rigSc;
 
             if (hasData)
             {
-                legBodyRot = fullBodyRot
-                    ? Quaternion.Normalize(worldUpperRot * flipZ)
-                    : Quaternion.Normalize(Quaternion.Euler(0f, eYaw + hipYaw * 0.35f, hipRoll * 0.30f) * flipZ);
+                legBodyRot = Quaternion.Normalize(worldUpperRot * flipZ);
                 // Rz(180°) leg coordinates (+X=left, +Y=down, +Z=fwd):
                 // lLegZ (user's LEFT foot) -> bot.rightHand (legBotRPos); rLegZ (user's RIGHT foot) -> bot.leftHand (legBotLPos).
+                float floorFootY = Mathf.Clamp((legPos.y - (groundY + 0.04f * rigSc)) / rigSc, 0.42f, 0.84f);
+                float lY = lLegZ.y;
+                float rY = rLegZ.y;
+                if (!fullBodyRot)
+                {
+                    float maxRawY = Mathf.Max(lY, rY);
+                    if (maxRawY > 0.15f)
+                    {
+                        float pinShift = Mathf.Clamp(floorFootY - maxRawY, -0.25f, 0.30f);
+                        lY += pinShift;
+                        rY += pinShift;
+                    }
+                }
+                float minFootY = fullBodyRot ? 0.24f : 0.06f;
+                float maxFootY = fullBodyRot ? 0.86f : floorFootY;
                 legBotRPos = new Vector3(
                     Mathf.Clamp(lLegZ.x, -0.62f, 0.62f),
-                    Mathf.Clamp(lLegZ.y, 0.06f, 0.68f),
+                    Mathf.Clamp(lY, minFootY, maxFootY),
                     Mathf.Clamp(lLegZ.z, -0.62f, 0.68f));
                 legBotLPos = new Vector3(
                     Mathf.Clamp(rLegZ.x, -0.62f, 0.62f),
-                    Mathf.Clamp(rLegZ.y, 0.06f, 0.68f),
+                    Mathf.Clamp(rY, minFootY, maxFootY),
                     Mathf.Clamp(rLegZ.z, -0.62f, 0.68f));
-                if (fullBodyRot)
-                {
-                    legBotRPos = new Vector3(
-                        Mathf.Clamp(legBotRPos.x, -0.55f, 0.55f),
-                        Mathf.Clamp(legBotRPos.y, 0.34f, 0.68f),
-                        Mathf.Clamp(legBotRPos.z, -0.26f, 0.26f));
-                    legBotLPos = new Vector3(
-                        Mathf.Clamp(legBotLPos.x, -0.55f, 0.55f),
-                        Mathf.Clamp(legBotLPos.y, 0.34f, 0.68f),
-                        Mathf.Clamp(legBotLPos.z, -0.26f, 0.26f));
-                }
                 legBotRRot = ComputeBipedalFootRotLocal(legBodyRot, eFwd, eRight, false, lPitch, pointAlongShin: fullBodyRot);
                 legBotLRot = ComputeBipedalFootRotLocal(legBodyRot, eFwd, eRight, true, rPitch, pointAlongShin: fullBodyRot);
             }
@@ -4019,7 +4035,7 @@ namespace YellowBotMenu
         [HarmonyPostfix]
         private static void Postfix(ref JobHandle ___jobXformHandle)
         {
-            if (!BananaLegsWalkSim.IsAnyLegsActive) return;
+            if (!BananaLegsWalkSim.IsAnyLegsActive || BananaLegsWalkSim.BotLegsModeRequested || InProcessPhotonBot.IsJoined) return;
             try
             {
                 ___jobXformHandle.Complete();
@@ -4095,104 +4111,12 @@ namespace YellowBotMenu
             {
                 try { BananaLegsWalkSim.ActiveBridge?.PushLegStatePostTick(); } catch { }
             }
-            LegsWriteSyncPatch.RecordSnapshot(__instance);
         }
     }
 
     [HarmonyPatch(typeof(VRRig), "SerializeWriteShared")]
     internal static class LegsWriteSyncPatch
     {
-        private struct SyncSnapshot
-        {
-            public float Time;
-            public Vector3 Pos;
-            public Quaternion Rot;
-            public Quaternion HeadLocalRot;
-            public Vector3 LLocalPos;
-            public Quaternion LLocalRot;
-            public Vector3 RLocalPos;
-            public Quaternion RLocalRot;
-            public bool Valid;
-        }
-
-        private const int SyncBufCap = 24;
-        private static readonly SyncSnapshot[] buf = new SyncSnapshot[SyncBufCap];
-        private static int bufHead;
-        private static int bufCount;
-
-        private static bool savedForSwap;
-        private static Vector3 savedPos;
-        private static Quaternion savedRot;
-        private static Quaternion savedHeadLocalRot;
-        private static Vector3 savedLLocalPos;
-        private static Quaternion savedLLocalRot;
-        private static Vector3 savedRLocalPos;
-        private static Quaternion savedRLocalRot;
-
-        internal static void RecordSnapshot(VRRig rig)
-        {
-            if (rig == null) return;
-            try
-            {
-                buf[bufHead] = new SyncSnapshot
-                {
-                    Time = Time.realtimeSinceStartup,
-                    Pos = rig.transform.position,
-                    Rot = rig.transform.rotation,
-                    HeadLocalRot = (rig.head != null && rig.head.rigTarget != null) ? rig.head.rigTarget.localRotation : Quaternion.identity,
-                    LLocalPos = (rig.leftHand != null && rig.leftHand.rigTarget != null) ? rig.leftHand.rigTarget.localPosition : Vector3.zero,
-                    LLocalRot = (rig.leftHand != null && rig.leftHand.rigTarget != null) ? rig.leftHand.rigTarget.localRotation : Quaternion.identity,
-                    RLocalPos = (rig.rightHand != null && rig.rightHand.rigTarget != null) ? rig.rightHand.rigTarget.localPosition : Vector3.zero,
-                    RLocalRot = (rig.rightHand != null && rig.rightHand.rigTarget != null) ? rig.rightHand.rigTarget.localRotation : Quaternion.identity,
-                    Valid = true
-                };
-                bufHead = (bufHead + 1) % SyncBufCap;
-                if (bufCount < SyncBufCap) bufCount++;
-            }
-            catch { }
-        }
-
-        private static bool TrySampleBuffer(float targetTime, out SyncSnapshot result)
-        {
-            result = default;
-            if (bufCount == 0) return false;
-            int oldestIdx = (bufHead - bufCount + SyncBufCap) % SyncBufCap;
-            SyncSnapshot prev = buf[oldestIdx];
-            if (!prev.Valid) return false;
-            if (targetTime <= prev.Time || bufCount == 1)
-            {
-                result = prev;
-                return true;
-            }
-            for (int i = 1; i < bufCount; i++)
-            {
-                int idx = (oldestIdx + i) % SyncBufCap;
-                SyncSnapshot cur = buf[idx];
-                if (!cur.Valid) continue;
-                if (cur.Time >= targetTime)
-                {
-                    float span = cur.Time - prev.Time;
-                    float t = span > 0.0001f ? Mathf.Clamp01((targetTime - prev.Time) / span) : 1f;
-                    result = new SyncSnapshot
-                    {
-                        Time = targetTime,
-                        Pos = Vector3.Lerp(prev.Pos, cur.Pos, t),
-                        Rot = Quaternion.Slerp(prev.Rot, cur.Rot, t),
-                        HeadLocalRot = Quaternion.Slerp(prev.HeadLocalRot, cur.HeadLocalRot, t),
-                        LLocalPos = Vector3.Lerp(prev.LLocalPos, cur.LLocalPos, t),
-                        LLocalRot = Quaternion.Slerp(prev.LLocalRot, cur.LLocalRot, t),
-                        RLocalPos = Vector3.Lerp(prev.RLocalPos, cur.RLocalPos, t),
-                        RLocalRot = Quaternion.Slerp(prev.RLocalRot, cur.RLocalRot, t),
-                        Valid = true
-                    };
-                    return true;
-                }
-                prev = cur;
-            }
-            result = prev;
-            return true;
-        }
-
         [HarmonyPrefix]
         private static void Prefix(VRRig __instance)
         {
@@ -4201,57 +4125,12 @@ namespace YellowBotMenu
             {
                 try { BananaLegsWalkSim.ActiveBridge?.PushLegStatePostTick(networkSyncTick: true); } catch { }
             }
-
-            savedForSwap = false;
-            bool useSyncBuffer = InProcessPhotonBot.IsJoined && !BananaLegsWalkSim.IsPuppetRideActive && BananaLegsWalkSim.MainRigSyncBufferMs >= 2f;
-
-            if (useSyncBuffer)
-            {
-                try
-                {
-                    savedPos = __instance.transform.position;
-                    savedRot = __instance.transform.rotation;
-                    savedHeadLocalRot = (__instance.head != null && __instance.head.rigTarget != null) ? __instance.head.rigTarget.localRotation : Quaternion.identity;
-                    savedLLocalPos = (__instance.leftHand != null && __instance.leftHand.rigTarget != null) ? __instance.leftHand.rigTarget.localPosition : Vector3.zero;
-                    savedLLocalRot = (__instance.leftHand != null && __instance.leftHand.rigTarget != null) ? __instance.leftHand.rigTarget.localRotation : Quaternion.identity;
-                    savedRLocalPos = (__instance.rightHand != null && __instance.rightHand.rigTarget != null) ? __instance.rightHand.rigTarget.localPosition : Vector3.zero;
-                    savedRLocalRot = (__instance.rightHand != null && __instance.rightHand.rigTarget != null) ? __instance.rightHand.rigTarget.localRotation : Quaternion.identity;
-                    savedForSwap = true;
-
-                    if (TrySampleBuffer(Time.realtimeSinceStartup - BananaLegsWalkSim.MainRigSyncBufferMs * 0.001f, out SyncSnapshot snap))
-                    {
-                        __instance.transform.SetPositionAndRotation(snap.Pos, snap.Rot);
-                        if (__instance.head != null && __instance.head.rigTarget != null)
-                            __instance.head.rigTarget.localRotation = snap.HeadLocalRot;
-                        if (__instance.leftHand != null && __instance.leftHand.rigTarget != null)
-                            __instance.leftHand.rigTarget.SetLocalPositionAndRotation(snap.LLocalPos, snap.LLocalRot);
-                        if (__instance.rightHand != null && __instance.rightHand.rigTarget != null)
-                            __instance.rightHand.rigTarget.SetLocalPositionAndRotation(snap.RLocalPos, snap.RLocalRot);
-                    }
-                }
-                catch { savedForSwap = false; }
-            }
         }
 
         [HarmonyPostfix]
         private static void Postfix(VRRig __instance)
         {
             if (__instance == null || __instance != VRRig.LocalRig) return;
-            if (savedForSwap)
-            {
-                savedForSwap = false;
-                try
-                {
-                    __instance.transform.SetPositionAndRotation(savedPos, savedRot);
-                    if (__instance.head != null && __instance.head.rigTarget != null)
-                        __instance.head.rigTarget.localRotation = savedHeadLocalRot;
-                    if (__instance.leftHand != null && __instance.leftHand.rigTarget != null)
-                        __instance.leftHand.rigTarget.SetLocalPositionAndRotation(savedLLocalPos, savedLLocalRot);
-                    if (__instance.rightHand != null && __instance.rightHand.rigTarget != null)
-                        __instance.rightHand.rigTarget.SetLocalPositionAndRotation(savedRLocalPos, savedRLocalRot);
-                }
-                catch { }
-            }
             if (InProcessPhotonBot.IsJoined)
             {
                 try { InProcessPhotonBot.OnLocalRigSerialized(0.005f); } catch { }

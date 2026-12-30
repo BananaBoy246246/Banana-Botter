@@ -64,10 +64,6 @@ namespace YellowBotMenu
         private static int regionsTriedCount;
         private static Color lastSentColor;
         private static bool hasSentColor;
-        private static Vector3 shadowRemoteMainPos;
-        private static Vector3 lastSerializedMainPos;
-        private static bool hasShadowMainPos;
-        private static float lastShadowUpdateAt;
         private static Vector3 lastSentSyncPos;
         private static bool hasLastSentSyncPos;
         private static bool savedPhotonRates;
@@ -233,30 +229,12 @@ namespace YellowBotMenu
                     lastColorSyncAt = now;
                     SyncColorIfChanged(force: false);
                 }
-                StepShadowRemoteMainPos(now);
                 // Stale-watchdog fallback only: normal sends happen in exact 1:1 lockstep with VRRig.SerializeWriteShared.
                 if (now - lastSerializeAt >= 0.20f)
                 {
                     OnLocalRigSerialized(minInterval: 0.005f);
                 }
             }
-        }
-
-        private static void StepShadowRemoteMainPos(float now)
-        {
-            if (!hasShadowMainPos)
-            {
-                lastShadowUpdateAt = now;
-                return;
-            }
-            float dt = Mathf.Clamp(now - lastShadowUpdateAt, 0.001f, 0.1f);
-            lastShadowUpdateAt = now;
-            VRRig localRig = VRRig.LocalRig;
-            float lerpBody = (localRig != null && localRig.lerpValueBody > 0.01f && localRig.lerpValueBody < 1f)
-                ? localRig.lerpValueBody
-                : 0.185f;
-            float alpha = 1f - Mathf.Pow(1f - Mathf.Clamp(lerpBody * 0.66f, 0.04f, 0.45f), Mathf.Clamp(dt * 90f, 0.05f, 4f));
-            shadowRemoteMainPos = Vector3.Lerp(shadowRemoteMainPos, lastSerializedMainPos, alpha);
         }
 
         private static void StartInternal(LocalBotAuthConfig cfg)
@@ -276,7 +254,6 @@ namespace YellowBotMenu
             joinedRoom = "";
             triedUpperFallback = false;
             hasSentColor = false;
-            hasShadowMainPos = false;
             hasLastSentSyncPos = false;
             if (savedPhotonRates)
             {
@@ -288,7 +265,6 @@ namespace YellowBotMenu
                 catch { }
                 savedPhotonRates = false;
             }
-            lastShadowUpdateAt = Time.realtimeSinceStartup;
             lastRoomPlayerCount = 0;
             lastSerializeAt = -10f;
             lastColorSyncAt = -10f;
@@ -611,7 +587,6 @@ namespace YellowBotMenu
             if (!IsJoined || !spawned || client == null || client.State != ClientState.Joined || viewId <= 0) return;
             // Do NOT send extra out-of-sync Event 201 packets here - VRRig.SerializeWriteShared drives 1:1 paired sends
             // so botRig and mainPlayerRig arrive and lerp on identical ticks on every remote client.
-            StepShadowRemoteMainPos(Time.realtimeSinceStartup);
             try { client.Service(); } catch { }
         }
 
@@ -625,23 +600,13 @@ namespace YellowBotMenu
             VRRig localRig = VRRig.LocalRig;
             if (localRig == null) return;
 
-            Vector3 curMainPos = localRig.transform.position;
-            lastSerializedMainPos = curMainPos;
-            if (!hasShadowMainPos || (curMainPos - shadowRemoteMainPos).sqrMagnitude > 4f)
-            {
-                shadowRemoteMainPos = curMainPos;
-                hasShadowMainPos = true;
-                lastShadowUpdateAt = now;
-            }
-            else
-            {
-                StepShadowRemoteMainPos(now);
-            }
-
             bool emotePlaying = BananaLegsWalkSim.IsLocalEmotePlaying;
-            // Always allow native hold-weld during Walk, Sprint, Slide, Gestures, Clap, HandsUp, AND Emotes
-            // whenever TryGetNativeHoldWeld returns a live offset.
-            const bool allowHoldWeld = true;
+            // Disable native right-hand hold weld whenever the right hand actively animates (emotes, Clap, HandsUp, Spider)
+            // so remote clients never whip/detach the leg bot along with the swinging right hand.
+            bool allowHoldWeld = !emotePlaying
+                && BananaLegsWalkSim.CurrentGesture != BananaLegsWalkSim.WalkSimGesture.Clap
+                && BananaLegsWalkSim.CurrentGesture != BananaLegsWalkSim.WalkSimGesture.HandsUp
+                && BananaLegsWalkSim.CurrentAnimState != BananaLegsWalkSim.WalkSimAnimState.Spider;
             const float poseLeadSec = 0f;
 
             Vector3 legPos;
@@ -744,7 +709,6 @@ namespace YellowBotMenu
             joinedRoom = "";
             lastRoomPlayerCount = 0;
             hasSentColor = false;
-            hasShadowMainPos = false;
             hasLastSentSyncPos = false;
             if (savedPhotonRates)
             {

@@ -22,6 +22,7 @@ namespace YellowBotMenu
 
         private bool prevChordDown;
         private float lastToggleTime = -10f;
+        private static YellowBotPlugin activeInstance;
         private static bool configDirty;
         private static float configDirtySince = -10f;
         private float nextConfigAutoCheckAt = 1.5f;
@@ -36,8 +37,12 @@ namespace YellowBotMenu
             }
         }
 
+        public static bool SaveAllConfigNow() => activeInstance != null && activeInstance.SaveAllConfig();
+
         private void Awake()
         {
+            activeInstance = this;
+            try { Application.quitting += OnApplicationQuitting; } catch { }
             baseDir = Path.GetDirectoryName(Info.Location) ?? AppDomain.CurrentDomain.BaseDirectory;
             try { MenuPaths.EnsureDirectories(baseDir); } catch (Exception ex) { Logger.LogError($"EnsureDirectories failed: {ex}"); }
             try { config = MenuConfig.Load(baseDir) ?? new MenuConfig(); } catch (Exception ex) { Logger.LogError($"MenuConfig.Load failed: {ex}"); config = new MenuConfig(); }
@@ -162,14 +167,20 @@ namespace YellowBotMenu
             }
         }
 
+        private void WriteAllSubsystemsToConfig()
+        {
+            if (config == null) return;
+            try { bridge?.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"bridge.WriteToConfig failed: {ex}"); }
+            try { gun?.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"gun.WriteToConfig failed: {ex}"); }
+            try { console?.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"console.WriteToConfig failed: {ex}"); }
+            try { BananaLegsWalkSim.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"BananaLegsWalkSim.WriteToConfig failed: {ex}"); }
+            try { BananaKeybinds.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"BananaKeybinds.WriteToConfig failed: {ex}"); }
+        }
+
         private string CaptureConfigSnapshot()
         {
             if (config == null) return "";
-            bridge?.WriteToConfig(config);
-            gun?.WriteToConfig(config);
-            console?.WriteToConfig(config);
-            BananaLegsWalkSim.WriteToConfig(config);
-            BananaKeybinds.WriteToConfig(config);
+            WriteAllSubsystemsToConfig();
             return JsonUtility.ToJson(config, false);
         }
 
@@ -181,11 +192,14 @@ namespace YellowBotMenu
                 string snap = CaptureConfigSnapshot();
                 if (!string.IsNullOrEmpty(snap) && !string.Equals(snap, lastSavedConfigSnapshot, StringComparison.Ordinal))
                 {
-                    config.Save(baseDir);
-                    lastSavedConfigSnapshot = snap;
+                    if (config.Save(baseDir))
+                        lastSavedConfigSnapshot = snap;
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Logger.LogError($"AutoSaveConfigIfChanged failed: {ex}");
+            }
         }
 
         private void FixedUpdate()
@@ -200,21 +214,30 @@ namespace YellowBotMenu
             try { InProcessPhotonBot.FlushLateUpdate(); } catch { }
         }
 
-        private void SaveAllConfig()
+        private bool SaveAllConfig()
         {
             try
             {
-                if (config == null) return;
-                bridge?.WriteToConfig(config);
-                gun?.WriteToConfig(config);
-                console?.WriteToConfig(config);
-                BananaLegsWalkSim.WriteToConfig(config);
-                BananaKeybinds.WriteToConfig(config);
-                config.Save(baseDir);
-                lastSavedConfigSnapshot = JsonUtility.ToJson(config, false);
-                configDirty = false;
+                if (config == null) return false;
+                WriteAllSubsystemsToConfig();
+                bool ok = config.Save(baseDir);
+                if (ok)
+                {
+                    lastSavedConfigSnapshot = JsonUtility.ToJson(config, false);
+                    configDirty = false;
+                }
+                return ok;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Logger.LogError($"SaveAllConfig failed: {ex}");
+                return false;
+            }
+        }
+
+        private void OnApplicationQuitting()
+        {
+            SaveAllConfig();
         }
 
         private void OnApplicationQuit()
@@ -225,6 +248,8 @@ namespace YellowBotMenu
 
         private void OnDestroy()
         {
+            try { Application.quitting -= OnApplicationQuitting; } catch { }
+            if (activeInstance == this) activeInstance = null;
             SaveAllConfig();
             try { BananaNullAgentBridge.Shutdown(); } catch { }
             try { InProcessPhotonBot.StopImmediate(); } catch { }

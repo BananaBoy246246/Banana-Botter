@@ -8600,7 +8600,42 @@ namespace YellowBotMenu
                 BananaLegsWalkSim.CurrentMoveDirZ,
                 BananaLegsWalkSim.LegTorsoGap,
                 BananaLegsWalkSim.LegKneeBend,
-                NemesisPuppetRide ? 1 : 0) + "}\n";
+                NemesisPuppetRide ? 1 : 0);
+            if (BananaLegsWalkSim.HasSpiderSurfaceData &&
+                BananaLegsWalkSim.CurrentAnimState == BananaLegsWalkSim.WalkSimAnimState.Spider)
+            {
+                Quaternion su = BananaLegsWalkSim.SpiderUpperBodyRot;
+                Quaternion sl = BananaLegsWalkSim.SpiderLowerBodyRot;
+                Vector3 sn = BananaLegsWalkSim.SpiderSurfNormal;
+                Vector3 sbn = BananaLegsWalkSim.SpiderBackNormal;
+                Vector3 fl = BananaLegsWalkSim.SpiderWorldFL;
+                Vector3 fr = BananaLegsWalkSim.SpiderWorldFR;
+                Vector3 bl = BananaLegsWalkSim.SpiderWorldBL;
+                Vector3 br = BananaLegsWalkSim.SpiderWorldBR;
+                Vector3 nfl = BananaLegsWalkSim.SpiderNormFL;
+                Vector3 nfr = BananaLegsWalkSim.SpiderNormFR;
+                Vector3 nbl = BananaLegsWalkSim.SpiderNormBL;
+                Vector3 nbr = BananaLegsWalkSim.SpiderNormBR;
+                line += string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    ",\"hs\":1,\"sux\":{0:F4},\"suy\":{1:F4},\"suz\":{2:F4},\"suw\":{3:F4},\"slx\":{4:F4},\"sly\":{5:F4},\"slz\":{6:F4},\"slw\":{7:F4},\"snx\":{8:F3},\"sny\":{9:F3},\"snz\":{10:F3},\"sbnx\":{11:F3},\"sbny\":{12:F3},\"sbnz\":{13:F3},\"sflx\":{14:F3},\"sfly\":{15:F3},\"sflz\":{16:F3},\"sfrx\":{17:F3},\"sfry\":{18:F3},\"sfrz\":{19:F3},\"sblx\":{20:F3},\"sbly\":{21:F3},\"sblz\":{22:F3},\"sbrx\":{23:F3},\"sbry\":{24:F3},\"sbrz\":{25:F3},\"snflx\":{26:F3},\"snfly\":{27:F3},\"snflz\":{28:F3},\"snfrx\":{29:F3},\"snfry\":{30:F3},\"snfrz\":{31:F3},\"snblx\":{32:F3},\"snbly\":{33:F3},\"snblz\":{34:F3},\"snbrx\":{35:F3},\"snbry\":{36:F3},\"snbrz\":{37:F3}",
+                    su.x, su.y, su.z, su.w,
+                    sl.x, sl.y, sl.z, sl.w,
+                    sn.x, sn.y, sn.z,
+                    sbn.x, sbn.y, sbn.z,
+                    fl.x, fl.y, fl.z,
+                    fr.x, fr.y, fr.z,
+                    bl.x, bl.y, bl.z,
+                    br.x, br.y, br.z,
+                    nfl.x, nfl.y, nfl.z,
+                    nfr.x, nfr.y, nfr.z,
+                    nbl.x, nbl.y, nbl.z,
+                    nbr.x, nbr.y, nbr.z) + "}\n";
+            }
+            else
+            {
+                line += ",\"hs\":0}\n";
+            }
 
             EnsureSendThreadStarted();
             byte[] payload = Encoding.UTF8.GetBytes(line);

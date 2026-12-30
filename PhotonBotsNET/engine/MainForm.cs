@@ -143,6 +143,19 @@ public sealed class MainForm : Form
         public bool HasNativeHoldWeld;
         public int NativeHoldViewId;
         public V3 NativeHoldOffset;
+        public bool HasSpiderSurface;
+        public Q4 SpiderUpperRot = RigMath.Identity;
+        public Q4 SpiderLowerRot = RigMath.Identity;
+        public V3 SpiderSurfNormal = new(0f, 1f, 0f);
+        public V3 SpiderBackNormal = new(0f, 1f, 0f);
+        public V3 SpiderFL;
+        public V3 SpiderFR;
+        public V3 SpiderBL;
+        public V3 SpiderBR;
+        public V3 SpiderNormFL = new(0f, 1f, 0f);
+        public V3 SpiderNormFR = new(0f, 1f, 0f);
+        public V3 SpiderNormBL = new(0f, 1f, 0f);
+        public V3 SpiderNormBR = new(0f, 1f, 0f);
     }
     private volatile FastLegPoseOverlay latestLegPose;
     private long legPoseSeqCounter;
@@ -7331,6 +7344,22 @@ public sealed class MainForm : Form
         st.hasNativeHoldWeld = lp.HasNativeHoldWeld && lp.NativeHoldViewId > 0;
         st.nativeHoldViewId = st.hasNativeHoldWeld ? lp.NativeHoldViewId : 0;
         st.nativeHoldOffset = st.hasNativeHoldWeld ? lp.NativeHoldOffset : default;
+        st.hasSpiderSurface = lp.HasSpiderSurface;
+        if (lp.HasSpiderSurface)
+        {
+            st.spiderUpperRot = lp.SpiderUpperRot;
+            st.spiderLowerRot = lp.SpiderLowerRot;
+            st.spiderSurfNormal = lp.SpiderSurfNormal;
+            st.spiderBackNormal = lp.SpiderBackNormal;
+            st.spiderFL = lp.SpiderFL;
+            st.spiderFR = lp.SpiderFR;
+            st.spiderBL = lp.SpiderBL;
+            st.spiderBR = lp.SpiderBR;
+            st.spiderNormFL = lp.SpiderNormFL;
+            st.spiderNormFR = lp.SpiderNormFR;
+            st.spiderNormBL = lp.SpiderNormBL;
+            st.spiderNormBR = lp.SpiderNormBR;
+        }
     }
 
     private void SyncPuppetSplitAudio(BotState st)
@@ -7615,6 +7644,23 @@ public sealed class MainForm : Form
                     NativeHoldViewId = nhw ? nhv : 0,
                     NativeHoldOffset = nhw ? nhOff : default
                 };
+                bool hasSpSurf = GetB(root, "hs");
+                if (hasSpSurf)
+                {
+                    lp.HasSpiderSurface = true;
+                    lp.SpiderUpperRot = RigMath.Normalize(new Q4 { x = GetF(root, "sux"), y = GetF(root, "suy"), z = GetF(root, "suz"), w = GetF(root, "suw") });
+                    lp.SpiderLowerRot = RigMath.Normalize(new Q4 { x = GetF(root, "slx"), y = GetF(root, "sly"), z = GetF(root, "slz"), w = GetF(root, "slw") });
+                    lp.SpiderSurfNormal = new V3(GetF(root, "snx"), GetF(root, "sny"), GetF(root, "snz"));
+                    lp.SpiderBackNormal = new V3(GetF(root, "sbnx"), GetF(root, "sbny"), GetF(root, "sbnz"));
+                    lp.SpiderFL = new V3(GetF(root, "sflx"), GetF(root, "sfly"), GetF(root, "sflz"));
+                    lp.SpiderFR = new V3(GetF(root, "sfrx"), GetF(root, "sfry"), GetF(root, "sfrz"));
+                    lp.SpiderBL = new V3(GetF(root, "sblx"), GetF(root, "sbly"), GetF(root, "sblz"));
+                    lp.SpiderBR = new V3(GetF(root, "sbrx"), GetF(root, "sbry"), GetF(root, "sbrz"));
+                    lp.SpiderNormFL = new V3(GetF(root, "snflx"), GetF(root, "snfly"), GetF(root, "snflz"));
+                    lp.SpiderNormFR = new V3(GetF(root, "snfrx"), GetF(root, "snfry"), GetF(root, "snfrz"));
+                    lp.SpiderNormBL = new V3(GetF(root, "snblx"), GetF(root, "snbly"), GetF(root, "snblz"));
+                    lp.SpiderNormBR = new V3(GetF(root, "snbrx"), GetF(root, "snbry"), GetF(root, "snbrz"));
+                }
                 latestLegPose = lp;
                 if (!lastLoggedLegPoseActive)
                 {

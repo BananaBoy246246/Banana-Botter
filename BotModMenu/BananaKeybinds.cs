@@ -93,7 +93,7 @@ namespace YellowBotMenu
             new BindMeta { Action = BindAction.WalkSimFlip,        Title = "WalkSim Mid-Air 360 Flip",          Description = "Perform 360 flip while airborne",         Initial = "X", DefaultBind = "X",                 AllowUnbind = true,  AllowSoloModifier = false },
             new BindMeta { Action = BindAction.AdminLaserHold,     Title = "Admin Hand Laser (Hold)",           Description = "Hold to fire synced admin hand laser",    Initial = "L", DefaultBind = "L",                 AllowUnbind = true,  AllowSoloModifier = false },
             new BindMeta { Action = BindAction.AdminItemUseHold,   Title = "Admin Holdable / Noli Throw (Hold)",Description = "Hold to fire item or aim/throw Noli Star",Initial = "U", DefaultBind = "G",                 AllowUnbind = true,  AllowSoloModifier = false },
-            new BindMeta { Action = BindAction.WalkSimSpider,      Title = "WalkSim / Legs: Spider Drop & Lunge",Description = "Toggle spider drop & quadruped scurry",  Initial = "S", DefaultBind = "LeftCtrl+S",        AllowUnbind = true,  AllowSoloModifier = false }
+            new BindMeta { Action = BindAction.WalkSimSpider,      Title = "WalkSim / Legs: Spider Mode",       Description = "Toggle spider drop & quadruped scurry",  Initial = "I", DefaultBind = "I",                 AllowUnbind = true,  AllowSoloModifier = false }
         };
 
         private static readonly KeyMapEntry[] KeyMap =
@@ -163,6 +163,17 @@ namespace YellowBotMenu
             // Navigation & Punctuation
             new KeyMapEntry { InputKey = Key.Insert,       LegacyCode = KeyCode.Insert,       Token = "Insert",       Display = "INSERT" },
             new KeyMapEntry { InputKey = Key.Delete,       LegacyCode = KeyCode.Delete,       Token = "Delete",       Display = "DELETE" },
+            new KeyMapEntry { InputKey = Key.NumpadPeriod, LegacyCode = KeyCode.KeypadPeriod, Token = "NumpadPeriod", Display = "NUM DEL" },
+            new KeyMapEntry { InputKey = Key.Numpad0,      LegacyCode = KeyCode.Keypad0,      Token = "Numpad0",      Display = "NUM 0" },
+            new KeyMapEntry { InputKey = Key.Numpad1,      LegacyCode = KeyCode.Keypad1,      Token = "Numpad1",      Display = "NUM 1" },
+            new KeyMapEntry { InputKey = Key.Numpad2,      LegacyCode = KeyCode.Keypad2,      Token = "Numpad2",      Display = "NUM 2" },
+            new KeyMapEntry { InputKey = Key.Numpad3,      LegacyCode = KeyCode.Keypad3,      Token = "Numpad3",      Display = "NUM 3" },
+            new KeyMapEntry { InputKey = Key.Numpad4,      LegacyCode = KeyCode.Keypad4,      Token = "Numpad4",      Display = "NUM 4" },
+            new KeyMapEntry { InputKey = Key.Numpad5,      LegacyCode = KeyCode.Keypad5,      Token = "Numpad5",      Display = "NUM 5" },
+            new KeyMapEntry { InputKey = Key.Numpad6,      LegacyCode = KeyCode.Keypad6,      Token = "Numpad6",      Display = "NUM 6" },
+            new KeyMapEntry { InputKey = Key.Numpad7,      LegacyCode = KeyCode.Keypad7,      Token = "Numpad7",      Display = "NUM 7" },
+            new KeyMapEntry { InputKey = Key.Numpad8,      LegacyCode = KeyCode.Keypad8,      Token = "Numpad8",      Display = "NUM 8" },
+            new KeyMapEntry { InputKey = Key.Numpad9,      LegacyCode = KeyCode.Keypad9,      Token = "Numpad9",      Display = "NUM 9" },
             new KeyMapEntry { InputKey = Key.Home,         LegacyCode = KeyCode.Home,         Token = "Home",         Display = "HOME" },
             new KeyMapEntry { InputKey = Key.End,          LegacyCode = KeyCode.End,          Token = "End",          Display = "END" },
             new KeyMapEntry { InputKey = Key.PageUp,       LegacyCode = KeyCode.PageUp,       Token = "PageUp",       Display = "PGUP" },
@@ -201,6 +212,7 @@ namespace YellowBotMenu
         private static int captureStartFrame = -1;
         private static Key pendingSoloMod = Key.None;
         private static float suppressHotkeysUntil = -10f;
+        private static bool legacyInputDisabled;
 
         public static bool IsCapturing => isCapturing;
         public static BindAction? CapturingAction => isCapturing ? capturingAction : (BindAction?)null;
@@ -283,8 +295,14 @@ namespace YellowBotMenu
                 string actName = line.Substring(0, eq).Trim();
                 string rawVal = line.Substring(eq + 1).Trim();
                 if (Enum.TryParse(actName, ignoreCase: true, out BindAction act))
+                {
+                    if (act == BindAction.WalkSimSpider && string.Equals(rawVal, "LeftCtrl+S", StringComparison.OrdinalIgnoreCase))
+                        rawVal = "I";
                     SetBind(act, rawVal);
+                }
             }
+            if (cfg.CustomKeybinds.Count > 0)
+                Debug.Log($"[YellowBotMenu] Loaded {cfg.CustomKeybinds.Count} custom keybind(s) from config.");
         }
 
         public static void WriteToConfig(MenuConfig cfg)
@@ -309,9 +327,10 @@ namespace YellowBotMenu
             if (meta.AllowUnbind) list.Add("None");
             string[] common =
             {
-                "Insert", "RightShift", "F6", "F7", "F8", "F9", "F10", "F11",
+                "Insert", "Delete", "Home", "End", "PageUp", "PageDown",
+                "RightShift", "F6", "F7", "F8", "F9", "F10", "F11",
                 "Tab", "Backquote", "LeftCtrl+K", "LeftCtrl+M", "RightShift+Period",
-                "B", "N", "V", "R", "T", "G", "F", "C", "H", "X", "Z", "L", "Slash", "Digit1", "Digit2"
+                "B", "N", "V", "R", "T", "G", "F", "C", "H", "I", "X", "Z", "L", "Slash", "Digit1", "Digit2"
             };
             for (int i = 0; i < common.Length; i++)
             {
@@ -348,9 +367,7 @@ namespace YellowBotMenu
             var meta = GetMeta(capturingAction);
 
             // Cancel on Escape
-            bool esc = (kb != null && kb.escapeKey.wasPressedThisFrame);
-            if (!esc) { try { esc = Input.GetKeyDown(KeyCode.Escape); } catch { } }
-            if (esc)
+            if (IsRawKeyDown(Key.Escape, KeyCode.Escape))
             {
                 var cb = captureCallback;
                 isCapturing = false;
@@ -362,9 +379,7 @@ namespace YellowBotMenu
             }
 
             // Unbind / reset on Backspace
-            bool bs = (kb != null && kb.backspaceKey.wasPressedThisFrame);
-            if (!bs) { try { bs = Input.GetKeyDown(KeyCode.Backspace); } catch { } }
-            if (bs)
+            if (IsRawKeyDown(Key.Backspace, KeyCode.Backspace))
             {
                 var cb = captureCallback;
                 var act = capturingAction;
@@ -417,6 +432,7 @@ namespace YellowBotMenu
                     pendingSoloMod = Key.None;
                     suppressHotkeysUntil = Time.realtimeSinceStartup + 0.28f;
                     SetBind(act, combo);
+                    Debug.Log($"[YellowBotMenu] Keybind captured: {act} = {GetRawBind(act)} ({GetDisplayLabel(act)})");
                     cb?.Invoke($"Bound {meta.Title} to {GetDisplayLabel(act)}");
                     return;
                 }
@@ -443,6 +459,7 @@ namespace YellowBotMenu
                         pendingSoloMod = Key.None;
                         suppressHotkeysUntil = Time.realtimeSinceStartup + 0.28f;
                         SetBind(act, modEntry.Token);
+                        Debug.Log($"[YellowBotMenu] Keybind captured: {act} = {GetRawBind(act)} ({GetDisplayLabel(act)})");
                         cb?.Invoke($"Bound {meta.Title} to {GetDisplayLabel(act)}");
                         return;
                     }
@@ -499,38 +516,42 @@ namespace YellowBotMenu
 
         private static bool IsRawKeyDown(Key inputKey, KeyCode legacyCode)
         {
-            try
+            var kb = Keyboard.current;
+            if (kb != null && inputKey != Key.None)
             {
-                var kb = Keyboard.current;
-                if (kb != null && inputKey != Key.None)
+                try
                 {
                     var ctrl = kb[inputKey];
-                    if (ctrl != null && ctrl.wasPressedThisFrame) return true;
+                    return ctrl != null && ctrl.wasPressedThisFrame;
                 }
+                catch { return false; }
             }
-            catch { }
-            if (legacyCode != KeyCode.None)
+            if (legacyCode != KeyCode.None && !legacyInputDisabled)
             {
-                try { if (Input.GetKeyDown(legacyCode)) return true; } catch { }
+                try { return Input.GetKeyDown(legacyCode); }
+                catch (InvalidOperationException) { legacyInputDisabled = true; }
+                catch { }
             }
             return false;
         }
 
         private static bool IsRawKeyHeld(Key inputKey, KeyCode legacyCode)
         {
-            try
+            var kb = Keyboard.current;
+            if (kb != null && inputKey != Key.None)
             {
-                var kb = Keyboard.current;
-                if (kb != null && inputKey != Key.None)
+                try
                 {
                     var ctrl = kb[inputKey];
-                    if (ctrl != null && ctrl.isPressed) return true;
+                    return ctrl != null && ctrl.isPressed;
                 }
+                catch { return false; }
             }
-            catch { }
-            if (legacyCode != KeyCode.None)
+            if (legacyCode != KeyCode.None && !legacyInputDisabled)
             {
-                try { if (Input.GetKey(legacyCode)) return true; } catch { }
+                try { return Input.GetKey(legacyCode); }
+                catch (InvalidOperationException) { legacyInputDisabled = true; }
+                catch { }
             }
             return false;
         }

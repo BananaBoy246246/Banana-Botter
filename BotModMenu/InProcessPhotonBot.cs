@@ -628,6 +628,12 @@ namespace YellowBotMenu
             }
 
             bool hasIk = BananaLegsWalkSim.TryGetForwardKneeIkData(out Quaternion ikBodyInit, out Vector3 ikEL, out Vector3 ikER);
+            if (hasIk && !emotePlaying && BananaLegsWalkSim.CurrentAnimState == BananaLegsWalkSim.WalkSimAnimState.Spider)
+            {
+                // Flip elbow poles upward so vanilla GorillaIK bends the back spider legs into a high ^ arch.
+                ikEL = -ikEL;
+                ikER = -ikER;
+            }
             int holdViewId = 0;
             Vector3 holdOff = Vector3.zero;
             bool hasHold = allowHoldWeld && BananaLegsWalkSim.TryGetNativeHoldWeld(out holdViewId, out holdOff) && holdViewId > 0;

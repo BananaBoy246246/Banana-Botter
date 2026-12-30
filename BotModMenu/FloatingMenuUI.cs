@@ -533,6 +533,7 @@ namespace YellowBotMenu
         private void OnKeyboardTextInput(char ch)
         {
             if (!isOpen || !isPcMode) return;
+            if (BananaKeybinds.IsCapturing) return;
             if (activeKeyboard != null)
             {
                 if (ch == '\b') { BackspaceKeyboard(); return; }
@@ -4252,10 +4253,27 @@ namespace YellowBotMenu
                     },
                     CanFavorite = true
                 },
-                new FeatureItem { Id = "rig_wasd_legs_walksim", Title = "WASD Legs WalkSim (Networked)", Category = "Legs", Initial = "W", IsToggle = true, IsOn = () => BananaLegsWalkSim.NetworkedWalkSimEnabled, StatusText = () => "Networked LegsNotArms | Shift sprint | Ctrl crouch | Shift+Ctrl slide | Space jump", OnPrimary = () => BananaLegsWalkSim.SetNetworkedWalkSimLegs(!BananaLegsWalkSim.NetworkedWalkSimEnabled), CanFavorite = true },
-                new FeatureItem { Id = "rig_legs_not_arms", Title = "Legs Not Arms (Networked)", Category = "Legs", Initial = "L", IsToggle = true, IsOn = () => BananaLegsWalkSim.LegsNotArmsEnabled, StatusText = () => "Networked LegsNotArms prop visible to compatible menus", OnPrimary = () => BananaLegsWalkSim.SetLegsNotArms(!BananaLegsWalkSim.LegsNotArmsEnabled), CanFavorite = true },
-                new FeatureItem { Id = "rig_wasd_legs_speed", Title = "Legs WalkSim Speed", Category = "Legs", Initial = "S", IsToggle = false, ActionLabel = () => "Pick", StatusText = () => BananaLegsWalkSim.SpeedLabels[Mathf.Clamp(BananaLegsWalkSim.SpeedPresetIndex, 0, BananaLegsWalkSim.SpeedLabels.Length - 1)], DropdownFactory = () => new DropdownSpec { Title = "LEGS WALKSIM SPEED", GetOptions = () => BananaLegsWalkSim.SpeedLabels, GetSelectedIndex = () => Mathf.Clamp(BananaLegsWalkSim.SpeedPresetIndex, 0, BananaLegsWalkSim.SpeedLabels.Length - 1), OnSelectIndex = idx => BananaLegsWalkSim.SpeedPresetIndex = Mathf.Clamp(idx, 0, BananaLegsWalkSim.SpeedLabels.Length - 1) }, CanFavorite = true },
-                new FeatureItem { Id = "rig_wasd_legs_stepsfx", Title = "Legs Footstep & Slide SFX", Category = "Legs", Initial = "A", IsToggle = true, IsOn = () => BananaLegsWalkSim.FootstepSfxEnabled, StatusText = () => "Footstep taps & slide scrape audio", OnPrimary = () => BananaLegsWalkSim.FootstepSfxEnabled = !BananaLegsWalkSim.FootstepSfxEnabled, CanFavorite = true },
+                new FeatureItem { Id = "rig_wasd_legs_walksim", Title = "WASD Legs WalkSim (Networked)", Category = "Legs", Initial = "W", IsToggle = true, IsOn = () => BananaLegsWalkSim.NetworkedWalkSimEnabled, StatusText = () => "Networked LegsNotArms | Shift sprint | Ctrl crouch | Shift+Ctrl slide | Space jump", OnPrimary = () => { BananaLegsWalkSim.SetNetworkedWalkSimLegs(!BananaLegsWalkSim.NetworkedWalkSimEnabled); SaveAllConfig(); }, CanFavorite = true },
+                new FeatureItem { Id = "rig_legs_not_arms", Title = "Legs Not Arms (Networked)", Category = "Legs", Initial = "L", IsToggle = true, IsOn = () => BananaLegsWalkSim.LegsNotArmsEnabled, StatusText = () => "Networked LegsNotArms prop visible to compatible menus", OnPrimary = () => { BananaLegsWalkSim.SetLegsNotArms(!BananaLegsWalkSim.LegsNotArmsEnabled); SaveAllConfig(); }, CanFavorite = true },
+                new FeatureItem { Id = "rig_wasd_legs_speed", Title = "Legs WalkSim Speed", Category = "Legs", Initial = "S", IsToggle = false, ActionLabel = () => "Pick", StatusText = () => BananaLegsWalkSim.SpeedLabels[Mathf.Clamp(BananaLegsWalkSim.SpeedPresetIndex, 0, BananaLegsWalkSim.SpeedLabels.Length - 1)], DropdownFactory = () => new DropdownSpec { Title = "LEGS WALKSIM SPEED", GetOptions = () => BananaLegsWalkSim.SpeedLabels, GetSelectedIndex = () => Mathf.Clamp(BananaLegsWalkSim.SpeedPresetIndex, 0, BananaLegsWalkSim.SpeedLabels.Length - 1), OnSelectIndex = idx => { BananaLegsWalkSim.SpeedPresetIndex = Mathf.Clamp(idx, 0, BananaLegsWalkSim.SpeedLabels.Length - 1); SaveAllConfig(); } }, CanFavorite = true },
+                new FeatureItem { Id = "rig_wasd_legs_stepsfx", Title = "Legs Footstep & Slide SFX", Category = "Legs", Initial = "A", IsToggle = true, IsOn = () => BananaLegsWalkSim.FootstepSfxEnabled, StatusText = () => "Footstep taps & slide scrape audio", OnPrimary = () => { BananaLegsWalkSim.FootstepSfxEnabled = !BananaLegsWalkSim.FootstepSfxEnabled; SaveAllConfig(); }, CanFavorite = true },
+                new FeatureItem
+                {
+                    Id = "rig_spider_wall_climb",
+                    Title = "Spider Wall-Climb & Surface IK",
+                    Category = "Legs",
+                    Initial = "S",
+                    IsToggle = true,
+                    IsOn = () => BananaLegsWalkSim.SpiderWallClimbEnabled,
+                    StatusText = () => "Climb walls, ceilings upside-down & adjust each foot on uneven ground",
+                    OnPrimary = () =>
+                    {
+                        BananaLegsWalkSim.SpiderWallClimbEnabled = !BananaLegsWalkSim.SpiderWallClimbEnabled;
+                        config.SpiderWallClimb = BananaLegsWalkSim.SpiderWallClimbEnabled;
+                        SaveAllConfig();
+                    },
+                    CanFavorite = true
+                },
                 new FeatureItem
                 {
                     Id = "beta_leg_head_pos",
@@ -5257,7 +5275,7 @@ namespace YellowBotMenu
                 new FeatureItem { Id = "set_rate", Title = "Bot Update Rate", Category = "Engine", Initial = "H", IsToggle = false, ActionLabel = () => $"{config.GetBotUpdateRateHz()} Hz", StatusText = () => "20–144 Hz uncapped", DropdownFactory = () => new DropdownSpec { Title = "BOT UPDATE RATE", GetOptions = () => MenuConfig.BotRateNames, GetSelectedIndex = () => config.GetBotRatePresetIndex(), OnSelectIndex = idx => { config.BotUpdateRateHz = MenuConfig.BotRateValues[Mathf.Clamp(idx, 0, MenuConfig.BotRateValues.Length - 1)]; config.Save(baseDir); } }, CanFavorite = false },
                 new FeatureItem { Id = "set_turbo", Title = "144 Hz Turbo", Category = "Engine", Initial = "T", IsToggle = true, IsOn = () => config.GetBotUpdateRateHz() >= 144, OnPrimary = () => { config.BotUpdateRateHz = config.GetBotUpdateRateHz() >= 144 ? 60 : 144; config.Save(baseDir); }, CanFavorite = false },
                 new FeatureItem { Id = "set_sfx", Title = "Click Sound", Category = "Engine", Initial = "C", IsToggle = false, ActionLabel = () => "Pick", StatusText = () => MenuConfig.ClickSoundNames[Mathf.Clamp(config.ClickSoundIndex, 0, MenuConfig.ClickSoundNames.Length - 1)], DropdownFactory = () => new DropdownSpec { Title = "CLICK SOUND", GetOptions = () => MenuConfig.ClickSoundNames, GetSelectedIndex = () => Mathf.Clamp(config.ClickSoundIndex, 0, MenuConfig.ClickSoundNames.Length - 1), OnSelectIndex = idx => { config.ClickSoundIndex = Mathf.Clamp(idx, 0, MenuConfig.ClickSoundNames.Length - 1); config.Save(baseDir); } }, CanFavorite = false },
-                new FeatureItem { Id = "set_save_cfg", Title = "Save Config Now", Category = "Engine", Initial = "S", IsToggle = false, ActionLabel = () => "Save", StatusText = () => System.IO.Path.GetFileName(MenuConfig.GetResolvedConfigPath(baseDir)), OnPrimary = () => { SaveAllConfig(); console?.ShowToast("Saved YellowBotMenu_Config.json", 2.0f); }, CanFavorite = false },
+                new FeatureItem { Id = "set_save_cfg", Title = "Save Config Now", Category = "Engine", Initial = "S", IsToggle = false, ActionLabel = () => "Save", StatusText = () => System.IO.Path.GetFileName(MenuConfig.GetResolvedConfigPath(baseDir)), OnPrimary = () => { bool ok = SaveAllConfig(); console?.ShowToast(ok ? "Saved YellowBotMenu_Config.json" : "Save FAILED — check BepInEx LogOutput.log", 2.4f); }, CanFavorite = false },
                 new FeatureItem { Id = "set_prof_save", Title = "Save Engine Profile", Category = "Engine", Initial = "P", IsToggle = false, ActionLabel = () => "Save", StatusText = () => $"Active: {config.ActiveProfileName}", OnPrimary = () => OpenKeyboard(new KeyboardSpec { Title = "Save BotEngine profile", SubmitLabel = "Save", Placeholder = "Profile name", MaxLength = 28, OnSubmit = n => { string nm = string.IsNullOrWhiteSpace(n) ? "Default" : n.Trim(); config.ActiveProfileName = nm; config.Save(baseDir); bridge.SendProfileSave(nm); } }, config.ActiveProfileName), CanFavorite = false },
                 new FeatureItem { Id = "set_prof_load", Title = "Load Engine Profile", Category = "Engine", Initial = "L", IsToggle = false, ActionLabel = () => "Load", StatusText = () => "Load saved JSON profile from BotEngine", OnPrimary = () => OpenKeyboard(new KeyboardSpec { Title = "Load BotEngine profile", SubmitLabel = "Load", Placeholder = "Profile name", MaxLength = 28, OnSubmit = n => { string nm = string.IsNullOrWhiteSpace(n) ? "Default" : n.Trim(); config.ActiveProfileName = nm; config.Save(baseDir); bridge.SendProfileLoad(nm); } }, config.ActiveProfileName), CanFavorite = false },
                 new FeatureItem { Id = "set_reset", Title = "Reset Theme Defaults", Category = "Theme", Initial = "R", IsToggle = false, ActionLabel = () => "Reset", OnPrimary = () => { config.ResetDefaults(); config.Save(baseDir); ApplyThemeColors(); ConfigureCanvasRenderMode(); }, CanFavorite = false }
@@ -6172,17 +6190,25 @@ namespace YellowBotMenu
             return items;
         }
 
-        private void SaveAllConfig()
+        private bool SaveAllConfig()
         {
+            if (YellowBotPlugin.SaveAllConfigNow())
+                return true;
             try
             {
-                bridge?.WriteToConfig(config);
-                gun?.WriteToConfig(config);
-                console?.WriteToConfig(config);
-                BananaLegsWalkSim.WriteToConfig(config);
-                config?.Save(baseDir);
+                if (config == null) return false;
+                try { bridge?.WriteToConfig(config); } catch (Exception ex) { Debug.LogError($"[YellowBotMenu] bridge.WriteToConfig failed: {ex}"); }
+                try { gun?.WriteToConfig(config); } catch (Exception ex) { Debug.LogError($"[YellowBotMenu] gun.WriteToConfig failed: {ex}"); }
+                try { console?.WriteToConfig(config); } catch (Exception ex) { Debug.LogError($"[YellowBotMenu] console.WriteToConfig failed: {ex}"); }
+                try { BananaLegsWalkSim.WriteToConfig(config); } catch (Exception ex) { Debug.LogError($"[YellowBotMenu] BananaLegsWalkSim.WriteToConfig failed: {ex}"); }
+                try { BananaKeybinds.WriteToConfig(config); } catch (Exception ex) { Debug.LogError($"[YellowBotMenu] BananaKeybinds.WriteToConfig failed: {ex}"); }
+                return config.Save(baseDir);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[YellowBotMenu] SaveAllConfig fallback failed: {ex}");
+                return false;
+            }
         }
 
         private void SetMode(int modeIdx)

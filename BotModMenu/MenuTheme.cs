@@ -771,6 +771,7 @@ namespace YellowBotMenu
         public bool BotLegsWalkSimEnabled = false;
         public int WalkSimSpeedPresetIndex = 1;
         public bool WalkSimFootstepSfx = true;
+        public bool SpiderWallClimb = false;
         public bool DisableAutoConnectOnLaunch = false;
 
         // Persistent Admin & Console Toggles (BananaConsole.cs)
@@ -1709,6 +1710,7 @@ namespace YellowBotMenu
                     if (cfg != null)
                     {
                         if (cfg.FavoriteIds == null) cfg.FavoriteIds = new List<string>();
+                        if (cfg.CustomKeybinds == null) cfg.CustomKeybinds = new List<string>();
                         if (cfg.SelectedModKeys == null) cfg.SelectedModKeys = new List<string>();
                         if (cfg.CustomTypedModKeys == null) cfg.CustomTypedModKeys = new List<string>();
                         cfg.BackdropOpacity = Mathf.Clamp(cfg.BackdropOpacity <= 0.001f ? 0.45f : cfg.BackdropOpacity, 0.05f, 1.0f);
@@ -1755,44 +1757,64 @@ namespace YellowBotMenu
             return def;
         }
 
-        public void Save(string baseDir)
+        public bool Save(string baseDir)
         {
+            string target = "";
             try
             {
                 if (FavoriteIds == null) FavoriteIds = new List<string>();
+                if (CustomKeybinds == null) CustomKeybinds = new List<string>();
                 if (SelectedModKeys == null) SelectedModKeys = new List<string>();
                 if (CustomTypedModKeys == null) CustomTypedModKeys = new List<string>();
                 EnsureDefaultPresets();
-                string target = GetResolvedConfigPath(baseDir);
+                target = GetResolvedConfigPath(baseDir);
                 string dir = Path.GetDirectoryName(target);
                 if (!string.IsNullOrEmpty(dir))
                     Directory.CreateDirectory(dir);
                 string json = JsonUtility.ToJson(this, true);
-                string tmp = target + ".tmp";
-                File.WriteAllText(tmp, json);
-                if (File.Exists(target))
-                {
-                    try { File.Replace(tmp, target, null); }
-                    catch
-                    {
-                        File.Copy(tmp, target, true);
-                        try { File.Delete(tmp); } catch { }
-                    }
-                }
-                else
-                {
-                    File.Move(tmp, target);
-                }
-
+                bool wrotePrimary = false;
                 try
                 {
-                    string backupDir = Path.Combine(MenuPaths.GetMenuFolder(baseDir), "Backups");
-                    Directory.CreateDirectory(backupDir);
-                    File.WriteAllText(Path.Combine(backupDir, "YellowBotMenu_Config.bak.json"), json);
+                    string tmp = target + ".tmp";
+                    File.WriteAllText(tmp, json);
+                    if (File.Exists(target))
+                    {
+                        try { File.Replace(tmp, target, null); }
+                        catch
+                        {
+                            File.Copy(tmp, target, true);
+                            try { File.Delete(tmp); } catch { }
+                        }
+                    }
+                    else
+                    {
+                        File.Move(tmp, target);
+                    }
+                    wrotePrimary = true;
                 }
-                catch { }
+                catch
+                {
+                    File.WriteAllText(target, json);
+                    wrotePrimary = true;
+                }
+
+                if (wrotePrimary)
+                {
+                    try
+                    {
+                        string backupDir = Path.Combine(MenuPaths.GetMenuFolder(baseDir), "Backups");
+                        Directory.CreateDirectory(backupDir);
+                        File.WriteAllText(Path.Combine(backupDir, "YellowBotMenu_Config.bak.json"), json);
+                    }
+                    catch { }
+                }
+                return wrotePrimary;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[YellowBotMenu] MenuConfig.Save failed ({target}): {ex}");
+                return false;
+            }
         }
 
         [Serializable]

@@ -95,7 +95,7 @@ namespace YellowBotMenu
                     StatusText = () =>
                         (BananaKeybinds.IsCapturing && BananaKeybinds.CapturingAction == act)
                             ? "Listening — press key or combo (ESC cancel, Backspace unbind)"
-                            : $"{meta.Description} · Default: {BananaKeybinds.FormatDisplay(meta.DefaultBind)}",
+                            : $"Click row & press any key (or ≡ for presets) · Default: {BananaKeybinds.FormatDisplay(meta.DefaultBind)}",
                     OnPrimary = () =>
                     {
                         if (BananaKeybinds.IsCapturing && BananaKeybinds.CapturingAction == act)
@@ -108,6 +108,8 @@ namespace YellowBotMenu
                         {
                             BananaKeybinds.WriteToConfig(config);
                             SaveAllConfig();
+                            YellowBotPlugin.MarkConfigDirty();
+                            RebuildFilteredList(resetScroll: false);
                             console?.ShowToast(msg, 2.4f);
                         });
                         console?.ShowToast($"Press any key for {meta.Title} (ESC cancel)", 3.0f);
@@ -144,6 +146,8 @@ namespace YellowBotMenu
                                 BananaKeybinds.SetBind(act, rawOpts[ci]);
                                 BananaKeybinds.WriteToConfig(config);
                                 SaveAllConfig();
+                                YellowBotPlugin.MarkConfigDirty();
+                                RebuildFilteredList(resetScroll: false);
                                 console?.ShowToast($"Bound {meta.Title} to {BananaKeybinds.GetDisplayLabel(act)}", 2.2f);
                             }
                         };

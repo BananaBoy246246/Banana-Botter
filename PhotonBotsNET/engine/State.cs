@@ -239,6 +239,19 @@ public sealed class BotState
     public float walkSimCrouchBlend { get; set; }
     public bool walkSimSlideLeftLead { get; set; }
     public V3 walkSimSlideDir { get; set; }
+    public bool hasSpiderSurface { get; set; }
+    public Q4 spiderUpperRot { get; set; } = RigMath.Identity;
+    public Q4 spiderLowerRot { get; set; } = RigMath.Identity;
+    public V3 spiderSurfNormal { get; set; } = new(0f, 1f, 0f);
+    public V3 spiderBackNormal { get; set; } = new(0f, 1f, 0f);
+    public V3 spiderFL { get; set; }
+    public V3 spiderFR { get; set; }
+    public V3 spiderBL { get; set; }
+    public V3 spiderBR { get; set; }
+    public V3 spiderNormFL { get; set; } = new(0f, 1f, 0f);
+    public V3 spiderNormFR { get; set; } = new(0f, 1f, 0f);
+    public V3 spiderNormBL { get; set; } = new(0f, 1f, 0f);
+    public V3 spiderNormBR { get; set; } = new(0f, 1f, 0f);
     public float liveVelX { get; set; }
     public float liveVelY { get; set; }
     public float liveVelZ { get; set; }

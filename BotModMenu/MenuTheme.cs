@@ -772,6 +772,14 @@ namespace YellowBotMenu
         public int WalkSimSpeedPresetIndex = 1;
         public bool WalkSimFootstepSfx = true;
         public bool SpiderWallClimb = false;
+        public bool SpiderSkitterSfx = true;
+        public bool QuickRoomJoinHud = true;
+        public bool LocalPlayerEmote = false;
+        public bool EmoteMedleyLoop = false;
+        public bool NoliStarEnabled = false;
+        public bool NoliStarSilent = false;
+        public bool DualConsoleCompatEnabled = true;
+        public bool HideLocalHeadInFirstPerson = true;
         public bool DisableAutoConnectOnLaunch = false;
 
         // Persistent Admin & Console Toggles (BananaConsole.cs)
@@ -1698,81 +1706,19 @@ namespace YellowBotMenu
         private static string LegacyConfigFilePath(string baseDir) =>
             Path.Combine(baseDir ?? "", "YellowBotMenu_Config.json");
 
-        public static MenuConfig Load(string baseDir)
+        private static bool WriteJsonFileSafe(string target, string json, out string error)
         {
-            string primary = GetResolvedConfigPath(baseDir);
-            string[] fallbacks = { LegacyBepInExConfigPath(), LegacyConfigFilePath(baseDir) };
-            try
+            error = null;
+            if (string.IsNullOrEmpty(target))
             {
-                if (File.Exists(primary))
-                {
-                    var cfg = JsonUtility.FromJson<MenuConfig>(File.ReadAllText(primary));
-                    if (cfg != null)
-                    {
-                        if (cfg.FavoriteIds == null) cfg.FavoriteIds = new List<string>();
-                        if (cfg.CustomKeybinds == null) cfg.CustomKeybinds = new List<string>();
-                        if (cfg.SelectedModKeys == null) cfg.SelectedModKeys = new List<string>();
-                        if (cfg.CustomTypedModKeys == null) cfg.CustomTypedModKeys = new List<string>();
-                        cfg.BackdropOpacity = Mathf.Clamp(cfg.BackdropOpacity <= 0.001f ? 0.45f : cfg.BackdropOpacity, 0.05f, 1.0f);
-                        cfg.LegHeadPosX = Mathf.Clamp(cfg.LegHeadPosX, -0.45f, 0.45f);
-                        cfg.LegHeadPosY = Mathf.Clamp(cfg.LegHeadPosY, -0.45f, 0.45f);
-                        cfg.LegHeadPosZ = Mathf.Clamp(cfg.LegHeadPosZ, -0.45f, 0.45f);
-                        cfg.LegHeadRotX = Mathf.Clamp(cfg.LegHeadRotX, -180f, 180f);
-                        cfg.LegHeadRotY = Mathf.Clamp(cfg.LegHeadRotY, -180f, 180f);
-                        cfg.LegHeadRotZ = Mathf.Clamp(cfg.LegHeadRotZ, -180f, 180f);
-                        cfg.LegTorsoGap = cfg.LegTorsoGap <= 0.05f ? 0.34f : Mathf.Clamp(cfg.LegTorsoGap, 0.24f, 0.52f);
-                        cfg.LegKneeBend = Mathf.Clamp(cfg.LegKneeBend, 0.00f, 0.16f);
-                        cfg.MainRigSyncBufferMs = Mathf.Clamp(cfg.MainRigSyncBufferMs, 0f, 50f);
-                        cfg.BackdropDim = Mathf.Clamp(cfg.BackdropDim, 0f, 0.85f);
-                        cfg.BackdropBlur = Mathf.Clamp(cfg.BackdropBlur, 0, BackdropBlurLabels.Length - 1);
-                        if (cfg.BackdropFileName == null) cfg.BackdropFileName = "";
-                        cfg.EnsureDefaultPresets();
-                        return cfg;
-                    }
-                }
-                else
-                {
-                    for (int i = 0; i < fallbacks.Length; i++)
-                    {
-                        string legacy = fallbacks[i];
-                        if (string.IsNullOrEmpty(legacy) || string.Equals(primary, legacy, StringComparison.OrdinalIgnoreCase) || !File.Exists(legacy))
-                            continue;
-                        var cfg = JsonUtility.FromJson<MenuConfig>(File.ReadAllText(legacy));
-                        if (cfg != null)
-                        {
-                            if (cfg.FavoriteIds == null) cfg.FavoriteIds = new List<string>();
-                            if (cfg.SelectedModKeys == null) cfg.SelectedModKeys = new List<string>();
-                            if (cfg.CustomTypedModKeys == null) cfg.CustomTypedModKeys = new List<string>();
-                            cfg.EnsureDefaultPresets();
-                            cfg.Save(baseDir);
-                            return cfg;
-                        }
-                    }
-                }
+                error = "empty target path";
+                return false;
             }
-            catch { }
-            var def = new MenuConfig();
-            def.EnsureDefaultPresets();
-            def.Save(baseDir);
-            return def;
-        }
-
-        public bool Save(string baseDir)
-        {
-            string target = "";
             try
             {
-                if (FavoriteIds == null) FavoriteIds = new List<string>();
-                if (CustomKeybinds == null) CustomKeybinds = new List<string>();
-                if (SelectedModKeys == null) SelectedModKeys = new List<string>();
-                if (CustomTypedModKeys == null) CustomTypedModKeys = new List<string>();
-                EnsureDefaultPresets();
-                target = GetResolvedConfigPath(baseDir);
                 string dir = Path.GetDirectoryName(target);
                 if (!string.IsNullOrEmpty(dir))
                     Directory.CreateDirectory(dir);
-                string json = JsonUtility.ToJson(this, true);
-                bool wrotePrimary = false;
                 try
                 {
                     string tmp = target + ".tmp";
@@ -1790,31 +1736,128 @@ namespace YellowBotMenu
                     {
                         File.Move(tmp, target);
                     }
-                    wrotePrimary = true;
+                    return true;
                 }
                 catch
                 {
                     File.WriteAllText(target, json);
-                    wrotePrimary = true;
+                    return true;
                 }
-
-                if (wrotePrimary)
-                {
-                    try
-                    {
-                        string backupDir = Path.Combine(MenuPaths.GetMenuFolder(baseDir), "Backups");
-                        Directory.CreateDirectory(backupDir);
-                        File.WriteAllText(Path.Combine(backupDir, "YellowBotMenu_Config.bak.json"), json);
-                    }
-                    catch { }
-                }
-                return wrotePrimary;
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[YellowBotMenu] MenuConfig.Save failed ({target}): {ex}");
+                error = ex.ToString();
                 return false;
             }
+        }
+
+        private void NormalizeLoadedConfig()
+        {
+            if (FavoriteIds == null) FavoriteIds = new List<string>();
+            if (CustomKeybinds == null) CustomKeybinds = new List<string>();
+            if (SelectedModKeys == null) SelectedModKeys = new List<string>();
+            if (CustomTypedModKeys == null) CustomTypedModKeys = new List<string>();
+            BackdropOpacity = Mathf.Clamp(BackdropOpacity <= 0.001f ? 0.45f : BackdropOpacity, 0.05f, 1.0f);
+            LegHeadPosX = Mathf.Clamp(LegHeadPosX, -0.45f, 0.45f);
+            LegHeadPosY = Mathf.Clamp(LegHeadPosY, -0.45f, 0.45f);
+            LegHeadPosZ = Mathf.Clamp(LegHeadPosZ, -0.45f, 0.45f);
+            LegHeadRotX = Mathf.Clamp(LegHeadRotX, -180f, 180f);
+            LegHeadRotY = Mathf.Clamp(LegHeadRotY, -180f, 180f);
+            LegHeadRotZ = Mathf.Clamp(LegHeadRotZ, -180f, 180f);
+            LegTorsoGap = LegTorsoGap <= 0.05f ? 0.34f : Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f);
+            LegKneeBend = Mathf.Clamp(LegKneeBend, 0.00f, 0.16f);
+            MainRigSyncBufferMs = Mathf.Clamp(MainRigSyncBufferMs, 0f, 50f);
+            BackdropDim = Mathf.Clamp(BackdropDim, 0f, 0.85f);
+            BackdropBlur = Mathf.Clamp(BackdropBlur, 0, BackdropBlurLabels.Length - 1);
+            if (BackdropFileName == null) BackdropFileName = "";
+            EnsureDefaultPresets();
+        }
+
+        public static MenuConfig Load(string baseDir)
+        {
+            string primary = GetResolvedConfigPath(baseDir);
+            string bepCfg = LegacyBepInExConfigPath();
+            string legacyBase = LegacyConfigFilePath(baseDir);
+            string backup = "";
+            try { backup = Path.Combine(MenuPaths.GetMenuFolder(baseDir), "Backups", "YellowBotMenu_Config.bak.json"); } catch { }
+
+            string[] allCandidates = { primary, bepCfg, legacyBase, backup };
+            var existing = new List<string>(4);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < allCandidates.Length; i++)
+            {
+                string p = allCandidates[i];
+                if (string.IsNullOrEmpty(p) || !seen.Add(p)) continue;
+                try { if (File.Exists(p)) existing.Add(p); } catch { }
+            }
+
+            // Always prefer the newest saved config file across primary, BepInEx\config, legacy, and backup.
+            existing.Sort((a, b) =>
+            {
+                try { return File.GetLastWriteTimeUtc(b).CompareTo(File.GetLastWriteTimeUtc(a)); }
+                catch { return 0; }
+            });
+
+            for (int i = 0; i < existing.Count; i++)
+            {
+                string path = existing[i];
+                try
+                {
+                    var cfg = JsonUtility.FromJson<MenuConfig>(File.ReadAllText(path));
+                    if (cfg != null)
+                    {
+                        cfg.NormalizeLoadedConfig();
+                        YellowBotPlugin.LogInfo($"Loaded config from {path} (CustomKeybinds={cfg.CustomKeybinds.Count}, BotMode={cfg.BotMode})");
+                        return cfg;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    YellowBotPlugin.LogError($"MenuConfig.Load failed ({path}): {ex}");
+                }
+            }
+
+            YellowBotPlugin.LogInfo($"No existing valid config found; creating defaults at {primary}");
+            var def = new MenuConfig();
+            def.EnsureDefaultPresets();
+            def.Save(baseDir);
+            return def;
+        }
+
+        public bool Save(string baseDir)
+        {
+            if (FavoriteIds == null) FavoriteIds = new List<string>();
+            if (CustomKeybinds == null) CustomKeybinds = new List<string>();
+            if (SelectedModKeys == null) SelectedModKeys = new List<string>();
+            if (CustomTypedModKeys == null) CustomTypedModKeys = new List<string>();
+            EnsureDefaultPresets();
+            string json = JsonUtility.ToJson(this, true);
+
+            string primary = GetResolvedConfigPath(baseDir);
+            string bepCfg = LegacyBepInExConfigPath();
+
+            bool wrotePrimary = WriteJsonFileSafe(primary, json, out string primaryErr);
+            if (!wrotePrimary)
+                YellowBotPlugin.LogError($"MenuConfig.Save failed ({primary}): {primaryErr}");
+
+            bool wroteBepCfg = false;
+            if (!string.IsNullOrEmpty(bepCfg) && !string.Equals(primary, bepCfg, StringComparison.OrdinalIgnoreCase))
+            {
+                wroteBepCfg = WriteJsonFileSafe(bepCfg, json, out string bepErr);
+                if (!wroteBepCfg)
+                    YellowBotPlugin.LogError($"MenuConfig.Save failed ({bepCfg}): {bepErr}");
+            }
+
+            if (wrotePrimary || wroteBepCfg)
+            {
+                try
+                {
+                    string backupPath = Path.Combine(MenuPaths.GetMenuFolder(baseDir), "Backups", "YellowBotMenu_Config.bak.json");
+                    WriteJsonFileSafe(backupPath, json, out _);
+                }
+                catch { }
+            }
+            return wrotePrimary || wroteBepCfg;
         }
 
         [Serializable]

@@ -71,6 +71,7 @@ namespace YellowBotMenu
                 {
                     BananaKeybinds.CancelCapture();
                     BananaKeybinds.ResetAll(config);
+                    YellowBotPlugin.LogInfo("All keybinds reset to defaults.");
                     SaveAllConfig();
                     console?.ShowToast("All keybinds reset to defaults.", 2.2f);
                 },
@@ -144,6 +145,7 @@ namespace YellowBotMenu
                                 int ci = Mathf.Clamp(idx, 0, rawOpts.Length - 1);
                                 BananaKeybinds.CancelCapture();
                                 BananaKeybinds.SetBind(act, rawOpts[ci]);
+                                YellowBotPlugin.LogInfo($"Keybind preset selected: {act} = {BananaKeybinds.GetRawBind(act)} ({BananaKeybinds.GetDisplayLabel(act)})");
                                 BananaKeybinds.WriteToConfig(config);
                                 SaveAllConfig();
                                 YellowBotPlugin.MarkConfigDirty();

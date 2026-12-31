@@ -6793,8 +6793,8 @@ public static class Program
                     throw new Exception($"Selftest #76: Leg bot has no stance foot planted near floor (L={pLeg.LHandPos.y:0.00}, R={pLeg.RHandPos.y:0.00})");
                 if (maxWalkStride < 0.05f)
                     throw new Exception($"Selftest #76: Leg bot walk stride did not alternate (maxStride={maxWalkStride:0.00}, Lz={peakLeg.LHandPos.z:0.00}, Rz={peakLeg.RHandPos.z:0.00})");
-                if (MathF.Abs(pTop.LHandPos.x) > 0.32f || pTop.LHandPos.y > -0.40f ||
-                    MathF.Abs(pTop.RHandPos.x) > 0.32f || pTop.RHandPos.y > -0.40f ||
+                if (MathF.Abs(pTop.LHandPos.x) > 0.42f || pTop.LHandPos.y > -0.40f ||
+                    MathF.Abs(pTop.RHandPos.x) > 0.42f || pTop.RHandPos.y > -0.40f ||
                     !IsFinite(pTop.LHandRot) || !IsFinite(pTop.RHandRot))
                     throw new Exception($"Selftest #76: Upper bot arms not hanging long & close (L={pTop.LHandPos.x:0.00},{pTop.LHandPos.y:0.00}, R={pTop.RHandPos.x:0.00},{pTop.RHandPos.y:0.00})");
                 if (MathF.Abs(peakLeg.RHandPos.z - peakLeg.LHandPos.z) > 0.05f &&
@@ -9981,25 +9981,119 @@ public static class Program
                 AssertSpiderLimbOnFloor("Mode 124 Upper", u124, sp124.liveGroundY);
                 AssertSpiderLimbOnFloor("Mode 124 Lower", l124, sp124.liveGroundY);
                 if (!l124.UseForwardKneeIK || l124.LeftElbowDir.z >= 0f || l124.RightElbowDir.z >= 0f)
-                    throw new Exception($"Selftest #96: Mode 124 Spider IK elbow poles not inverted upward (L={l124.LeftElbowDir.z:F2}, R={l124.RightElbowDir.z:F2})");
+                    throw new Exception($"Selftest #96: Mode 124 Spider lower IK elbow poles not inverted upward (L={l124.LeftElbowDir.z:F2}, R={l124.RightElbowDir.z:F2})");
+                if (!u124.UseForwardKneeIK || u124.LeftElbowDir.z >= 0f || u124.RightElbowDir.z >= 0f)
+                    throw new Exception($"Selftest #96: Mode 124 Spider upper IK elbow poles not inverted upward (L={u124.LeftElbowDir.z:F2}, R={u124.RightElbowDir.z:F2})");
+                if (l124.RHandPos.z <= 0.15f || l124.LHandPos.z <= 0.15f)
+                    throw new Exception($"Selftest #96: Mode 124 Spider back legs not reaching down into floor (L.z={l124.LHandPos.z:F2}, R.z={l124.RHandPos.z:F2})");
 
-                // Turn right suddenly (yaw 0° -> 90°) and confirm rear leg yaw lags on tick 1 then catches up
-                sp124.forward = new V3(1f, 0f, 0f);
+                // Turn right suddenly (yaw 0° -> 60°) with zero translation: torsos stay welded 1:1 while limbs step individually, then settle flat
+                Q4 flipZSp = RigMath.FromUnityEulerDeg(0f, 0f, 180f);
+                sp124.forward = new V3((float)Math.Sin(60.0 * Math.PI / 180.0), 0f, (float)Math.Cos(60.0 * Math.PI / 180.0));
+                sp124.walkSimSpeed = 0f;
                 sp124Coord.Update(spBots, sp124, sp124.bodyPos, sp124.forward, 60.516, 0.016f, requireJoined: false);
                 sp124Coord.TryGetPose(0, out var uTurn1);
                 sp124Coord.TryGetPose(1, out var lTurn1);
                 float yawGap1 = Math.Abs(uTurn1.Yaw - lTurn1.Yaw);
-                if (yawGap1 < 5f)
-                    throw new Exception($"Selftest #96: Mode 124 rear spider legs did not lag behind turn (uYaw={uTurn1.Yaw:F1}, lYaw={lTurn1.Yaw:F1})");
-                for (int i = 0; i < 55; i++)
+                Q4 expLegTurn1 = RigMath.Normalize(RigMath.Mul(RigMath.Normalize(uTurn1.BodyRot), flipZSp));
+                float weldDot1 = Math.Abs(lTurn1.BodyRot.x * expLegTurn1.x + lTurn1.BodyRot.y * expLegTurn1.y + lTurn1.BodyRot.z * expLegTurn1.z + lTurn1.BodyRot.w * expLegTurn1.w);
+                if (yawGap1 > 0.5f || weldDot1 < 0.999f)
+                    throw new Exception($"Selftest #96: Mode 124 spider torsos did not stay welded 1:1 during turn (yawGap={yawGap1:F2}, dot={weldDot1:F4})");
+                bool sawFrontLift = false, sawBackLift = false;
+                for (int i = 0; i < 65; i++)
+                {
                     sp124Coord.Update(spBots, sp124, sp124.bodyPos, sp124.forward, 60.532 + i * 0.016, 0.016f, requireJoined: false);
+                    sp124Coord.TryGetPose(0, out var uStep);
+                    sp124Coord.TryGetPose(1, out var lStep);
+                    float fL = ToWorld(uStep, uStep.LHandPos).y - sp124.liveGroundY;
+                    float fR = ToWorld(uStep, uStep.RHandPos).y - sp124.liveGroundY;
+                    float bL = ToWorld(lStep, lStep.RHandPos).y - sp124.liveGroundY;
+                    float bR = ToWorld(lStep, lStep.LHandPos).y - sp124.liveGroundY;
+                    if (fL > 0.08f || fR > 0.08f) sawFrontLift = true;
+                    if (bL > 0.08f || bR > 0.08f) sawBackLift = true;
+                }
+                if (!sawFrontLift || !sawBackLift)
+                    throw new Exception($"Selftest #96: Mode 124 turn-in-place did not step limbs individually (front={sawFrontLift}, back={sawBackLift})");
+                // Extra stationary settle frames so all 4 feet level out cleanly flat on the floor
+                for (int i = 0; i < 45; i++)
+                    sp124Coord.Update(spBots, sp124, sp124.bodyPos, sp124.forward, 61.572 + i * 0.016, 0.016f, requireJoined: false);
                 sp124Coord.TryGetPose(0, out var uTurnEnd);
                 sp124Coord.TryGetPose(1, out var lTurnEnd);
                 float yawGapEnd = Math.Abs(uTurnEnd.Yaw - lTurnEnd.Yaw);
-                if (yawGapEnd > 3f)
-                    throw new Exception($"Selftest #96: Mode 124 rear spider legs failed to catch up after turn (uYaw={uTurnEnd.Yaw:F1}, lYaw={lTurnEnd.Yaw:F1})");
+                if (yawGapEnd > 0.5f)
+                    throw new Exception($"Selftest #96: Mode 124 spider torsos drifted after turn (uYaw={uTurnEnd.Yaw:F1}, lYaw={lTurnEnd.Yaw:F1})");
+                float maxSettleH = Math.Max(
+                    Math.Max(ToWorld(uTurnEnd, uTurnEnd.LHandPos).y - sp124.liveGroundY, ToWorld(uTurnEnd, uTurnEnd.RHandPos).y - sp124.liveGroundY),
+                    Math.Max(ToWorld(lTurnEnd, lTurnEnd.RHandPos).y - sp124.liveGroundY, ToWorld(lTurnEnd, lTurnEnd.LHandPos).y - sp124.liveGroundY));
+                if (maxSettleH > 0.14f)
+                    throw new Exception($"Selftest #96: Mode 124 spider feet failed to settle flat after stopping (maxH={maxSettleH:F3})");
 
-                // Upright Mode 124 Idle & Walk: confirm long/low hanging arms and visible walk swing + positive IK poles
+                // Fast forward walk (6.0 m/s): rear legs must stay compact within reach (never stretching loose behind)
+                static float Dist3Sp(V3 a, V3 b)
+                {
+                    float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+                    return (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                }
+                V3 runPos = sp124.bodyPos;
+                V3 runFwd = sp124.forward;
+                float maxRearStretch = 0f;
+                for (int i = 0; i < 40; i++)
+                {
+                    runPos = new V3(runPos.x + runFwd.x * (5.2f * 0.016f), runPos.y, runPos.z + runFwd.z * (5.2f * 0.016f));
+                    sp124.bodyPos = runPos;
+                    sp124.walkSimSpeed = 1.0f;
+                    sp124Coord.Update(spBots, sp124, sp124.bodyPos, runFwd, 62.3 + i * 0.016, 0.016f, requireJoined: false);
+                    sp124Coord.TryGetPose(1, out var lRun);
+                    float dBL = Dist3Sp(lRun.Pos, ToWorld(lRun, lRun.RHandPos));
+                    float dBR = Dist3Sp(lRun.Pos, ToWorld(lRun, lRun.LHandPos));
+                    maxRearStretch = Math.Max(maxRearStretch, Math.Max(dBL, dBR));
+                }
+                if (maxRearStretch > 0.82f)
+                    throw new Exception($"Selftest #96: Spider rear legs stretched too far behind while running (maxDist={maxRearStretch:F3}m)");
+
+                // Fast forward Spider sprint (8.2 m/s, dt=0.03s): rear legs must stay forward beside hips (behindDist <= 0.40m, dist <= 0.78m)
+                float maxSprintBehind = 0f;
+                float maxSprintStretch = 0f;
+                for (int i = 0; i < 25; i++)
+                {
+                    runPos = new V3(runPos.x + runFwd.x * (8.2f * 0.03f), runPos.y, runPos.z + runFwd.z * (8.2f * 0.03f));
+                    sp124.bodyPos = runPos;
+                    sp124.walkSimSpeed = 1.0f;
+                    sp124Coord.Update(spBots, sp124, sp124.bodyPos, runFwd, 63.0 + i * 0.03, 0.03f, requireJoined: false);
+                    sp124Coord.TryGetPose(1, out var lSprint);
+                    V3 wBL = ToWorld(lSprint, lSprint.RHandPos);
+                    V3 wBR = ToWorld(lSprint, lSprint.LHandPos);
+                    float bBL = (lSprint.Pos.x - wBL.x) * runFwd.x + (lSprint.Pos.z - wBL.z) * runFwd.z;
+                    float bBR = (lSprint.Pos.x - wBR.x) * runFwd.x + (lSprint.Pos.z - wBR.z) * runFwd.z;
+                    maxSprintBehind = Math.Max(maxSprintBehind, Math.Max(bBL, bBR));
+                    maxSprintStretch = Math.Max(maxSprintStretch, Math.Max(Dist3Sp(lSprint.Pos, wBL), Dist3Sp(lSprint.Pos, wBR)));
+                }
+                if (maxSprintBehind > 0.40f || maxSprintStretch > 0.78f)
+                    throw new Exception($"Selftest #96: Spider rear legs trailed/pushed backward during 8.2 m/s sprint (maxBehind={maxSprintBehind:F3}m, maxDist={maxSprintStretch:F3}m)");
+
+                // Sideways Crab-Spider Scuttle (4.4 m/s lateral strafe, dt=0.02s): front & rear step cleanly within reach
+                V3 runRight = new V3(runFwd.z, 0f, -runFwd.x);
+                bool crabSawFrontLift = false, crabSawRearLift = false;
+                float crabMaxFront = 0f, crabMaxRear = 0f;
+                for (int i = 0; i < 25; i++)
+                {
+                    runPos = new V3(runPos.x + runRight.x * (4.4f * 0.02f), runPos.y, runPos.z + runRight.z * (4.4f * 0.02f));
+                    sp124.bodyPos = runPos;
+                    sp124.walkSimSpeed = 0.65f;
+                    sp124Coord.Update(spBots, sp124, sp124.bodyPos, runFwd, 63.8 + i * 0.02, 0.02f, requireJoined: false);
+                    sp124Coord.TryGetPose(0, out var uCrab);
+                    sp124Coord.TryGetPose(1, out var lCrab);
+                    V3 cFL = ToWorld(uCrab, uCrab.LHandPos), cFR = ToWorld(uCrab, uCrab.RHandPos);
+                    V3 cBL = ToWorld(lCrab, lCrab.RHandPos), cBR = ToWorld(lCrab, lCrab.LHandPos);
+                    if (cFL.y - sp124.liveGroundY > 0.08f || cFR.y - sp124.liveGroundY > 0.08f) crabSawFrontLift = true;
+                    if (cBL.y - sp124.liveGroundY > 0.08f || cBR.y - sp124.liveGroundY > 0.08f) crabSawRearLift = true;
+                    crabMaxFront = Math.Max(crabMaxFront, Math.Max(Dist3Sp(uCrab.Pos, cFL), Dist3Sp(uCrab.Pos, cFR)));
+                    crabMaxRear = Math.Max(crabMaxRear, Math.Max(Dist3Sp(lCrab.Pos, cBL), Dist3Sp(lCrab.Pos, cBR)));
+                }
+                if (!crabSawFrontLift || !crabSawRearLift || crabMaxFront > 0.905f || crabMaxRear > 0.78f)
+                    throw new Exception($"Selftest #96: Crab-Spider scuttle failed (fLift={crabSawFrontLift}, rLift={crabSawRearLift}, maxF={crabMaxFront:F3}m, maxR={crabMaxRear:F3}m)");
+
+                // Upright Mode 124 Idle & Walk: slightly spaced arms with subtle bend + backward upper IK poles, unlocked for gestures
                 var wk124 = new BotState
                 {
                     mode = 124,
@@ -10015,21 +10109,31 @@ public static class Program
                     legIkLeftElbowDir = new V3(0f, 0f, 1f),
                     legIkRightElbowDir = new V3(0f, 0f, 1f)
                 };
-                sp124Coord.Update(spBots, wk124, wk124.bodyPos, wk124.forward, 62.0, 0.016f, requireJoined: false);
+                sp124Coord.Update(spBots, wk124, wk124.bodyPos, wk124.forward, 63.5, 0.016f, requireJoined: false);
                 sp124Coord.TryGetPose(0, out var idleU);
                 sp124Coord.TryGetPose(1, out var idleL);
-                if (idleU.LHandPos.y > -0.66f || idleU.RHandPos.y > -0.66f)
-                    throw new Exception($"Selftest #96: Mode 124 Idle arms not long/low (L.y={idleU.LHandPos.y:F2}, R.y={idleU.RHandPos.y:F2})");
+                if (idleU.LHandPos.y > -0.66f || idleU.LHandPos.y < -0.74f || idleU.RHandPos.y > -0.66f || idleU.RHandPos.y < -0.74f ||
+                    Math.Abs(idleU.LHandPos.x) < 0.34f || Math.Abs(idleU.LHandPos.x) > 0.42f ||
+                    Math.Abs(idleU.RHandPos.x) < 0.34f || Math.Abs(idleU.RHandPos.x) > 0.42f)
+                    throw new Exception($"Selftest #96: Mode 124 Idle arms not spaced/bent as expected (L=({idleU.LHandPos.x:F2},{idleU.LHandPos.y:F2}), R=({idleU.RHandPos.x:F2},{idleU.RHandPos.y:F2}))");
+                if (!idleU.UseForwardKneeIK || idleU.LeftElbowDir.z >= 0f || idleU.RightElbowDir.z >= 0f)
+                    throw new Exception($"Selftest #96: Mode 124 Idle upper IK poles should lock backward (use={idleU.UseForwardKneeIK}, L={idleU.LeftElbowDir.z:F2})");
                 if (idleL.LeftElbowDir.z <= 0f || idleL.RightElbowDir.z <= 0f)
-                    throw new Exception($"Selftest #96: Upright Mode 124 IK elbow poles should remain positive (L={idleL.LeftElbowDir.z:F2})");
+                    throw new Exception($"Selftest #96: Upright Mode 124 lower IK elbow poles should remain positive (L={idleL.LeftElbowDir.z:F2})");
 
                 wk124.walkSimState = 2; // Walk
                 wk124.walkSimSpeed = 1.0f;
                 wk124.walkSimPhase = 0.0f; // cos(0)=1 -> max arm swing separation
-                sp124Coord.Update(spBots, wk124, wk124.bodyPos, wk124.forward, 62.1, 0.016f, requireJoined: false);
+                sp124Coord.Update(spBots, wk124, wk124.bodyPos, wk124.forward, 63.6, 0.016f, requireJoined: false);
                 sp124Coord.TryGetPose(0, out var walkU);
-                if (walkU.LHandPos.y > -0.62f || Math.Abs(walkU.LHandPos.z - walkU.RHandPos.z) < 0.18f)
-                    throw new Exception($"Selftest #96: Mode 124 Walk arms lack low hang/swing (L.y={walkU.LHandPos.y:F2}, dZ={Math.Abs(walkU.LHandPos.z - walkU.RHandPos.z):F2})");
+                if (walkU.LHandPos.y > -0.58f || walkU.LHandPos.y < -0.72f || Math.Abs(walkU.LHandPos.z - walkU.RHandPos.z) < 0.18f || !walkU.UseForwardKneeIK)
+                    throw new Exception($"Selftest #96: Mode 124 Walk arms lack spaced subtle-bend pendulum/IK (L.y={walkU.LHandPos.y:F2}, dZ={Math.Abs(walkU.LHandPos.z - walkU.RHandPos.z):F2}, ik={walkU.UseForwardKneeIK})");
+
+                wk124.walkSimGesture = 1; // Wave -> upper IK must unlock!
+                sp124Coord.Update(spBots, wk124, wk124.bodyPos, wk124.forward, 63.7, 0.016f, requireJoined: false);
+                sp124Coord.TryGetPose(0, out var waveU);
+                if (waveU.UseForwardKneeIK)
+                    throw new Exception("Selftest #96: Mode 124 gesture did not unlock upper UseForwardKneeIK");
 
                 // Mode 78 (Bipedal Monke)
                 var sp78 = new BotState
@@ -10195,6 +10299,10 @@ public static class Program
                     poseValid = true,
                     bodyPos = new V3(0f, 11.14f, 1.56f),
                     forward = new V3(0f, 0f, 1f),
+                    hasLiveVel = true,
+                    liveVelX = 0f,
+                    liveVelY = 4.5f,
+                    liveVelZ = 5.0f,
                     hasLiveGroundY = true,
                     liveGroundY = 10.6f,
                     hasLegIkData = true,
@@ -10224,6 +10332,10 @@ public static class Program
                 float errBR = Dist3(SurfToWorld(wl, wl.LHandPos), wcWall.spiderBR); // bot LHand = world Back-Right
                 if (errFL > 0.08f || errFR > 0.08f || errBL > 0.08f || errBR > 0.08f)
                     throw new Exception($"Selftest #98: Wall-transition limb mismatch (FL={errFL:F3}, FR={errFR:F3}, BL={errBL:F3}, BR={errBR:F3})");
+                if (Dist3(wu.Pos, wcWall.bodyPos) > 0.005f)
+                    throw new Exception($"Selftest #98: Spider wall-climb applied rideLead stretch to upperPos (err={Dist3(wu.Pos, wcWall.bodyPos):F3})");
+                if (!wu.UseForwardKneeIK || wu.LeftElbowDir.z >= 0f || !wl.UseForwardKneeIK || wl.LeftElbowDir.z >= 0f)
+                    throw new Exception("Selftest #98: Spider wall-climb must lock both upper and lower IK poles outward");
 
                 // Stage B: Upside-down ceiling crawl (all 4 feet above body at y=14.96, body at y=14.46, no ground clamp)
                 Q4 ceilUpRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(104f, 0f, 180f));
@@ -10313,6 +10425,39 @@ public static class Program
                 if (Dist3(SurfToWorld(u120Surf, u120Surf.RHandPos), wcUneven.spiderBL) > 0.06f ||
                     Dist3(SurfToWorld(u120Surf, u120Surf.LHandPos), wcUneven.spiderBR) > 0.06f)
                     throw new Exception("Selftest #98: Uneven-ground Mode 120 per-foot contact error > 0.06m");
+
+                // Verify spider skitter footstep gating (role match, dedup, >= 0.11s rate-limit)
+                var skBotTop = new Bot { Slot = 0, Nickname = "SkTop" };
+                var skBotLow = new Bot { Slot = 1, Nickname = "SkLow" };
+                var skState = new BotState { walkSimState = 14, spiderSkitterSeq = 1, spiderSkitterIsFront = true, spiderSkitterIsLeft = true };
+                if (!skBotTop.ShouldEmitSpiderSkitterTap(skState, 90.0, isLowerLimbRole: false))
+                    throw new Exception("Selftest #98: Front spider skitter tap should fire on upper bot");
+                if (skBotLow.ShouldEmitSpiderSkitterTap(skState, 90.0, isLowerLimbRole: true))
+                    throw new Exception("Selftest #98: Front spider skitter tap must NOT fire on lower bot");
+                skState.spiderSkitterIsFront = false;
+                if (!skBotLow.ShouldEmitSpiderSkitterTap(skState, 90.0, isLowerLimbRole: true))
+                    throw new Exception("Selftest #98: Rear spider skitter tap should fire on lower bot");
+                if (skBotTop.ShouldEmitSpiderSkitterTap(skState, 90.0, isLowerLimbRole: false))
+                    throw new Exception("Selftest #98: Rear spider skitter tap must NOT fire on upper bot");
+
+                // Verify smooth spider <-> standing transition (head pitch & IK pole handoff at 26 deg midpoint)
+                wcUneven.mode = 124;
+                wcUneven.walkSimPitchDeg = 18f;
+                wcCoord.Update(wcBots, wcUneven, wcUneven.bodyPos, wcUneven.forward, 80.4, 0.016f, requireJoined: false);
+                wcCoord.TryGetPose(0, out var trMidU);
+                wcCoord.TryGetPose(1, out var trMidL);
+                Q4 expMidHead = RigMath.FromUnityEulerDeg(-16.2f, 0f, 0f);
+                float midHDot = Math.Abs(trMidU.HeadRot.x * expMidHead.x + trMidU.HeadRot.y * expMidHead.y + trMidU.HeadRot.z * expMidHead.z + trMidU.HeadRot.w * expMidHead.w);
+                if (trMidL.LeftElbowDir.z <= 0f || midHDot < 0.999f)
+                    throw new Exception($"Selftest #98: Mid-transition (18 deg) expected forward IK & -16.2 deg head (L.z={trMidL.LeftElbowDir.z:F2}, hDot={midHDot:F4})");
+                wcUneven.walkSimPitchDeg = 76f;
+                wcCoord.Update(wcBots, wcUneven, wcUneven.bodyPos, wcUneven.forward, 80.5, 0.016f, requireJoined: false);
+                wcCoord.TryGetPose(0, out var trFullU);
+                wcCoord.TryGetPose(1, out var trFullL);
+                Q4 expFullHead = RigMath.FromUnityEulerDeg(-68f, 0f, 0f);
+                float fullHDot = Math.Abs(trFullU.HeadRot.x * expFullHead.x + trFullU.HeadRot.y * expFullHead.y + trFullU.HeadRot.z * expFullHead.z + trFullU.HeadRot.w * expFullHead.w);
+                if (trFullL.LeftElbowDir.z >= 0f || fullHDot < 0.999f)
+                    throw new Exception($"Selftest #98: Full spider (76 deg) expected upward IK & -68 deg head (L.z={trFullL.LeftElbowDir.z:F2}, hDot={fullHDot:F4})");
 
                 Console.WriteLine("[PASS] Spider Wall-Climb, Upside-Down Ceiling & Uneven-Ground Surface IK (Modes 120, 124) verified.");
             }

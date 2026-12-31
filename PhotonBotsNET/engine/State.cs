@@ -252,6 +252,9 @@ public sealed class BotState
     public V3 spiderNormFR { get; set; } = new(0f, 1f, 0f);
     public V3 spiderNormBL { get; set; } = new(0f, 1f, 0f);
     public V3 spiderNormBR { get; set; } = new(0f, 1f, 0f);
+    public int spiderSkitterSeq { get; set; }
+    public bool spiderSkitterIsLeft { get; set; }
+    public bool spiderSkitterIsFront { get; set; }
     public float liveVelX { get; set; }
     public float liveVelY { get; set; }
     public float liveVelZ { get; set; }

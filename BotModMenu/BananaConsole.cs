@@ -1724,6 +1724,8 @@ namespace YellowBotMenu
             JwVolume = cfg.JwVolume <= 0.01f ? 0.9f : Mathf.Clamp(cfg.JwVolume, 0.05f, 1.5f);
             JwStageDistance = cfg.JwStageDistance <= 1f ? 52f : Mathf.Clamp(cfg.JwStageDistance, 10f, 150f);
             JwScale = cfg.JwScale <= 1f ? 22f : Mathf.Clamp(cfg.JwScale, 1f, 80f);
+            NoliStarSilent = cfg.NoliStarSilent;
+            DualConsoleCompatEnabled = cfg.DualConsoleCompatEnabled;
             appliedSavedAdminMods = false;
         }
 
@@ -1787,6 +1789,9 @@ namespace YellowBotMenu
             cfg.JwVolume = Mathf.Clamp(JwVolume, 0.05f, 1.5f);
             cfg.JwStageDistance = Mathf.Clamp(JwStageDistance, 10f, 150f);
             cfg.JwScale = Mathf.Clamp(JwScale, 1f, 80f);
+            cfg.NoliStarEnabled = NoliStarEnabled;
+            cfg.NoliStarSilent = NoliStarSilent;
+            cfg.DualConsoleCompatEnabled = DualConsoleCompatEnabled;
         }
 
         public void SetAdminBadgeIcon(int idx)

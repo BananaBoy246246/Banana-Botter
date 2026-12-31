@@ -26,7 +26,13 @@ namespace YellowBotMenu
         private static bool configDirty;
         private static float configDirtySince = -10f;
         private float nextConfigAutoCheckAt = 1.5f;
+        private float nextUiErrLogAt = 0f;
+        private float nextSaveLogAt = 0f;
+        private int lastLoggedKeybindCount = -1;
         private string lastSavedConfigSnapshot = "";
+
+        internal static void LogInfo(string msg) { try { activeInstance?.Logger.LogInfo(msg); } catch { } }
+        internal static void LogError(string msg) { try { activeInstance?.Logger.LogError(msg); } catch { } }
 
         public static void MarkConfigDirty()
         {
@@ -48,6 +54,7 @@ namespace YellowBotMenu
             try { config = MenuConfig.Load(baseDir) ?? new MenuConfig(); } catch (Exception ex) { Logger.LogError($"MenuConfig.Load failed: {ex}"); config = new MenuConfig(); }
             try { BananaKeybinds.LoadFromConfig(config); } catch (Exception ex) { Logger.LogError($"BananaKeybinds.LoadFromConfig failed: {ex}"); }
             try { BananaLegsWalkSim.LoadFromConfig(config); } catch (Exception ex) { Logger.LogError($"BananaLegsWalkSim.LoadFromConfig failed: {ex}"); }
+            try { BananaPlayerModel.HideLocalHeadInFirstPerson = config.HideLocalHeadInFirstPerson; } catch { }
             try { console = BananaConsole.EnsureInitialized(config, baseDir); } catch (Exception ex) { Logger.LogError($"BananaConsole init failed: {ex}"); }
             try { ExternalConsoleBridge.EnsureConsoleUStarted(); } catch (Exception ex) { Logger.LogError($"EnsureConsoleUStarted failed: {ex}"); }
             try { AdminCosmetx.EnsurePatched(); } catch (Exception ex) { Logger.LogError($"AdminCosmetx.EnsurePatched failed: {ex}"); }
@@ -134,8 +141,16 @@ namespace YellowBotMenu
                 catch (Exception ex) { Logger.LogError($"ToggleVrMenu failed: {ex}"); }
             }
 
-            try { menuUi?.Tick(); } catch { }
-            bool textInputActive = BananaKeybinds.IsCapturing || (menuUi != null && (menuUi.IsKeyboardOpen || menuUi.IsSearchFocused)) || BananaEmoteWheel.IsSearchFocused;
+            try { menuUi?.Tick(); }
+            catch (Exception ex)
+            {
+                if (Time.realtimeSinceStartup >= nextUiErrLogAt)
+                {
+                    nextUiErrLogAt = Time.realtimeSinceStartup + 2f;
+                    Logger.LogError($"menuUi.Tick failed: {ex}");
+                }
+            }
+            bool textInputActive = BananaKeybinds.IsCapturing || (menuUi != null && (menuUi.IsKeyboardOpen || menuUi.IsSearchFocused)) || BananaEmoteWheel.IsSearchFocused || (bridge != null && bridge.IsQuickRoomJoinTyping);
             bool pcMenuOpen = menuUi != null && menuUi.IsOpen && menuUi.IsPcMode;
             try { BananaEmoteWheel.Tick(bridge, console, config, textInputActive, pcMenuOpen); } catch { }
             bool wheelOpen = BananaEmoteWheel.IsOpen;
@@ -175,6 +190,8 @@ namespace YellowBotMenu
             try { console?.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"console.WriteToConfig failed: {ex}"); }
             try { BananaLegsWalkSim.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"BananaLegsWalkSim.WriteToConfig failed: {ex}"); }
             try { BananaKeybinds.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"BananaKeybinds.WriteToConfig failed: {ex}"); }
+            try { config.NullAgentVoiceInput = BananaNullAgentBridge.VoiceInputEnabled; } catch (Exception ex) { Logger.LogError($"NullAgent write failed: {ex}"); }
+            try { config.HideLocalHeadInFirstPerson = BananaPlayerModel.HideLocalHeadInFirstPerson; } catch (Exception ex) { Logger.LogError($"PlayerModel write failed: {ex}"); }
         }
 
         private string CaptureConfigSnapshot()
@@ -193,7 +210,14 @@ namespace YellowBotMenu
                 if (!string.IsNullOrEmpty(snap) && !string.Equals(snap, lastSavedConfigSnapshot, StringComparison.Ordinal))
                 {
                     if (config.Save(baseDir))
+                    {
                         lastSavedConfigSnapshot = snap;
+                        LogSaveSummaryIfNeeded();
+                    }
+                    else
+                    {
+                        Logger.LogError("AutoSaveConfigIfChanged: MenuConfig.Save returned false!");
+                    }
                 }
             }
             catch (Exception ex)
@@ -225,6 +249,11 @@ namespace YellowBotMenu
                 {
                     lastSavedConfigSnapshot = JsonUtility.ToJson(config, false);
                     configDirty = false;
+                    LogSaveSummaryIfNeeded();
+                }
+                else
+                {
+                    Logger.LogError("SaveAllConfig: MenuConfig.Save returned false!");
                 }
                 return ok;
             }
@@ -232,6 +261,19 @@ namespace YellowBotMenu
             {
                 Logger.LogError($"SaveAllConfig failed: {ex}");
                 return false;
+            }
+        }
+
+        private void LogSaveSummaryIfNeeded()
+        {
+            if (config == null) return;
+            int kbCount = config.CustomKeybinds != null ? config.CustomKeybinds.Count : 0;
+            float now = Time.realtimeSinceStartup;
+            if (kbCount != lastLoggedKeybindCount || now >= nextSaveLogAt)
+            {
+                lastLoggedKeybindCount = kbCount;
+                nextSaveLogAt = now + 0.5f;
+                Logger.LogInfo($"Saved config (CustomKeybinds={kbCount}, BotMode={config.BotMode}, WalkSim={config.WalkSimLegsEnabled}, BotLegs={config.BotLegsWalkSimEnabled})");
             }
         }
 

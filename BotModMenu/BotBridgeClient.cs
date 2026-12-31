@@ -5660,6 +5660,8 @@ namespace YellowBotMenu
             CustomProjectileColor = new Color(Mathf.Clamp01(cfg.ProjectileColorR), Mathf.Clamp01(cfg.ProjectileColorG), Mathf.Clamp01(cfg.ProjectileColorB), 1f);
             EmoteVolume = Mathf.Clamp(cfg.EmoteVolume <= 0 ? 5 : cfg.EmoteVolume, 1, 10);
             EmoteAudio = cfg.EmoteAudio;
+            LocalPlayerEmote = cfg.LocalPlayerEmote;
+            EmoteMedleyLoop = cfg.EmoteMedleyLoop;
             RadarEnabled = cfg.RadarEnabled;
             RadarRangeIdx = Mathf.Clamp(cfg.RadarRangeIdx, 0, RadarRangeLabels.Length - 1);
             AiListenEnabled = cfg.AiListenEnabled;
@@ -5757,6 +5759,7 @@ namespace YellowBotMenu
 
             // custom Visual Mods Suite
             VisualArrayListEnabled = cfg.VisualArrayListEnabled;
+            QuickRoomJoinHudEnabled = cfg.QuickRoomJoinHud;
             VisualArrayListLowercase = cfg.VisualArrayListLowercase;
             VisualArrayListRightSide = cfg.VisualArrayListRightSide;
             VisualWatermarkEnabled = cfg.VisualWatermarkEnabled;
@@ -6027,6 +6030,8 @@ namespace YellowBotMenu
             cfg.ProjectileColorB = CustomProjectileColor.b;
             cfg.EmoteVolume = Mathf.Clamp(EmoteVolume, 1, 10);
             cfg.EmoteAudio = EmoteAudio;
+            cfg.LocalPlayerEmote = LocalPlayerEmote;
+            cfg.EmoteMedleyLoop = EmoteMedleyLoop;
             cfg.RadarEnabled = RadarEnabled;
             cfg.RadarRangeIdx = Mathf.Clamp(RadarRangeIdx, 0, RadarRangeLabels.Length - 1);
             cfg.VisualizerMode = Mathf.Clamp(VisualizerMode, 0, 2);
@@ -6097,6 +6102,7 @@ namespace YellowBotMenu
 
             // custom Visual Mods Suite
             cfg.VisualArrayListEnabled = VisualArrayListEnabled;
+            cfg.QuickRoomJoinHud = QuickRoomJoinHudEnabled;
             cfg.VisualArrayListLowercase = VisualArrayListLowercase;
             cfg.VisualArrayListRightSide = VisualArrayListRightSide;
             cfg.VisualWatermarkEnabled = VisualWatermarkEnabled;
@@ -8417,6 +8423,7 @@ namespace YellowBotMenu
             TickEmoteMedley();
             TickTrainShrinkSystems();
             TickLocalVanillaFx();
+            try { EnsureVisualModsOverlay(); } catch { }
 
             if (menuFeatureExecutor != null)
             {
@@ -8618,7 +8625,7 @@ namespace YellowBotMenu
                 Vector3 nbr = BananaLegsWalkSim.SpiderNormBR;
                 line += string.Format(
                     System.Globalization.CultureInfo.InvariantCulture,
-                    ",\"hs\":1,\"sux\":{0:F4},\"suy\":{1:F4},\"suz\":{2:F4},\"suw\":{3:F4},\"slx\":{4:F4},\"sly\":{5:F4},\"slz\":{6:F4},\"slw\":{7:F4},\"snx\":{8:F3},\"sny\":{9:F3},\"snz\":{10:F3},\"sbnx\":{11:F3},\"sbny\":{12:F3},\"sbnz\":{13:F3},\"sflx\":{14:F3},\"sfly\":{15:F3},\"sflz\":{16:F3},\"sfrx\":{17:F3},\"sfry\":{18:F3},\"sfrz\":{19:F3},\"sblx\":{20:F3},\"sbly\":{21:F3},\"sblz\":{22:F3},\"sbrx\":{23:F3},\"sbry\":{24:F3},\"sbrz\":{25:F3},\"snflx\":{26:F3},\"snfly\":{27:F3},\"snflz\":{28:F3},\"snfrx\":{29:F3},\"snfry\":{30:F3},\"snfrz\":{31:F3},\"snblx\":{32:F3},\"snbly\":{33:F3},\"snblz\":{34:F3},\"snbrx\":{35:F3},\"snbry\":{36:F3},\"snbrz\":{37:F3}",
+                    ",\"hs\":1,\"sux\":{0:F4},\"suy\":{1:F4},\"suz\":{2:F4},\"suw\":{3:F4},\"slx\":{4:F4},\"sly\":{5:F4},\"slz\":{6:F4},\"slw\":{7:F4},\"snx\":{8:F3},\"sny\":{9:F3},\"snz\":{10:F3},\"sbnx\":{11:F3},\"sbny\":{12:F3},\"sbnz\":{13:F3},\"sflx\":{14:F3},\"sfly\":{15:F3},\"sflz\":{16:F3},\"sfrx\":{17:F3},\"sfry\":{18:F3},\"sfrz\":{19:F3},\"sblx\":{20:F3},\"sbly\":{21:F3},\"sblz\":{22:F3},\"sbrx\":{23:F3},\"sbry\":{24:F3},\"sbrz\":{25:F3},\"snflx\":{26:F3},\"snfly\":{27:F3},\"snflz\":{28:F3},\"snfrx\":{29:F3},\"snfry\":{30:F3},\"snfrz\":{31:F3},\"snblx\":{32:F3},\"snbly\":{33:F3},\"snblz\":{34:F3},\"snbrx\":{35:F3},\"snbry\":{36:F3},\"snbrz\":{37:F3},\"sk\":{38},\"skl\":{39},\"skf\":{40}",
                     su.x, su.y, su.z, su.w,
                     sl.x, sl.y, sl.z, sl.w,
                     sn.x, sn.y, sn.z,
@@ -8630,11 +8637,19 @@ namespace YellowBotMenu
                     nfl.x, nfl.y, nfl.z,
                     nfr.x, nfr.y, nfr.z,
                     nbl.x, nbl.y, nbl.z,
-                    nbr.x, nbr.y, nbr.z) + "}\n";
+                    nbr.x, nbr.y, nbr.z,
+                    BananaLegsWalkSim.SpiderSkitterSfxEnabled ? BananaLegsWalkSim.SpiderSkitterSeq : 0,
+                    BananaLegsWalkSim.SpiderSkitterIsLeft ? 1 : 0,
+                    BananaLegsWalkSim.SpiderSkitterIsFront ? 1 : 0) + "}\n";
             }
             else
             {
-                line += ",\"hs\":0}\n";
+                line += string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    ",\"hs\":0,\"sk\":{0},\"skl\":{1},\"skf\":{2}}}\n",
+                    (BananaLegsWalkSim.SpiderSkitterSfxEnabled && BananaLegsWalkSim.CurrentAnimState == BananaLegsWalkSim.WalkSimAnimState.Spider) ? BananaLegsWalkSim.SpiderSkitterSeq : 0,
+                    BananaLegsWalkSim.SpiderSkitterIsLeft ? 1 : 0,
+                    BananaLegsWalkSim.SpiderSkitterIsFront ? 1 : 0);
             }
 
             EnsureSendThreadStarted();

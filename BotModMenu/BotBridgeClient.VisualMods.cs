@@ -20,6 +20,20 @@ namespace YellowBotMenu
         public bool VisualArrayListEnabled;
         public bool VisualArrayListLowercase = true;
         public bool VisualArrayListRightSide = false;
+        public bool QuickRoomJoinHudEnabled = true;
+        public bool IsQuickRoomJoinTyping { get; private set; }
+        public string QuickRoomJoinInput = "";
+        public bool QuickRoomJoinExistingOnly = true;
+        private bool quickRoomJoinCollapsed;
+        private string quickRoomJoinStatus = "";
+        private float quickRoomJoinStatusUntil = -10f;
+        private Color quickRoomJoinStatusColor = Color.white;
+        private bool quickRoomJoinHasCustomColor;
+        private short quickRoomJoinLastErrCode;
+        private string quickRoomJoinLastErrMsg = "";
+        private bool quickRoomJoinSawFull;
+        private bool quickRoomJoinSawClosed;
+        private Coroutine quickRoomJoinRoutine;
         public bool VisualWatermarkEnabled;
         public bool VisualChamsEnabled;
         public int VisualChamsColorMode;
@@ -151,14 +165,46 @@ namespace YellowBotMenu
             }
         }
 
-        private sealed class BananaVisualModsOverlay : MonoBehaviour
+        private sealed class BananaVisualModsOverlay : MonoBehaviour, IMatchmakingCallbacks
         {
             public BotBridgeClient Owner;
 
+            private void OnEnable()
+            {
+                try { PhotonNetwork.AddCallbackTarget(this); } catch { }
+            }
+
+            private void OnDisable()
+            {
+                try { PhotonNetwork.RemoveCallbackTarget(this); } catch { }
+            }
+
+            private void OnDestroy()
+            {
+                try { PhotonNetwork.RemoveCallbackTarget(this); } catch { }
+            }
+
+            public void OnJoinRoomFailed(short returnCode, string message)
+            {
+                Owner?.OnQuickRoomJoinFailed(returnCode, message);
+            }
+
+            public void OnFriendListUpdate(List<FriendInfo> friendList) { }
+            public void OnCreatedRoom() { }
+            public void OnCreateRoomFailed(short returnCode, string message) { }
+            public void OnJoinedRoom() { }
+            public void OnJoinRandomFailed(short returnCode, string message) { }
+            public void OnPreLeavingRoom() { }
+            public void OnLeftRoom() { }
+
             private void OnGUI()
             {
-                if (Owner == null || Event.current == null || Event.current.type != EventType.Repaint) return;
-                Owner.DrawVisualModsOnGui();
+                if (Owner == null || Event.current == null) return;
+                GUI.depth = -500;
+                if (!BananaEmoteWheel.IsOpen)
+                    Owner.DrawQuickRoomJoinHudOnGui();
+                if (Event.current.type == EventType.Repaint)
+                    Owner.DrawVisualModsOnGui();
             }
 
             private void LateUpdate()
@@ -243,7 +289,7 @@ namespace YellowBotMenu
 
         private void EnsureVisualModsOverlay()
         {
-            bool needOverlay = VisualArrayListEnabled || VisualWatermarkEnabled || VisualCornerBoxEspEnabled ||
+            bool needOverlay = QuickRoomJoinHudEnabled || VisualArrayListEnabled || VisualWatermarkEnabled || VisualCornerBoxEspEnabled ||
                                VisualCrosshairMode > 0 || VisualTargetHudEnabled || VisualMiniRadarEnabled ||
                                VisualThirdPersonCamEnabled;
             if (!needOverlay)
@@ -702,6 +748,462 @@ namespace YellowBotMenu
             DrawRectSolid(new Rect(r.xMax - thick, r.y, thick, r.height), c);
         }
 
+        private static string SanitizeQuickRoomCode(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            var sb = new System.Text.StringBuilder(16);
+            for (int i = 0; i < raw.Length && sb.Length < 16; i++)
+            {
+                char c = char.ToUpperInvariant(raw[i]);
+                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                    sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        private void SetQuickRoomStatus(string msg, float duration, Color? color = null)
+        {
+            quickRoomJoinStatus = msg ?? "";
+            quickRoomJoinStatusUntil = Time.realtimeSinceStartup + duration;
+            if (color.HasValue)
+            {
+                quickRoomJoinStatusColor = color.Value;
+                quickRoomJoinHasCustomColor = true;
+            }
+            else
+            {
+                quickRoomJoinHasCustomColor = false;
+            }
+        }
+
+        internal void OnQuickRoomJoinFailed(short returnCode, string message)
+        {
+            quickRoomJoinLastErrCode = returnCode;
+            quickRoomJoinLastErrMsg = message ?? "";
+            if (returnCode == ErrorCode.GameFull)
+                quickRoomJoinSawFull = true;
+            else if (returnCode == ErrorCode.GameClosed)
+                quickRoomJoinSawClosed = true;
+        }
+
+        private (string text, Color color) FormatQuickJoinError(string code, bool existingOnly)
+        {
+            var errRed = new Color(1f, 0.36f, 0.38f, 1f);
+            var errAmber = new Color(1f, 0.76f, 0.24f, 1f);
+            if (quickRoomJoinSawFull || quickRoomJoinLastErrCode == ErrorCode.GameFull)
+                return ($"ROOM FULL ({code})", errRed);
+            if (quickRoomJoinSawClosed || quickRoomJoinLastErrCode == ErrorCode.GameClosed)
+                return ($"ROOM CLOSED ({code})", errRed);
+            if (quickRoomJoinLastErrCode == ErrorCode.GameDoesNotExist || existingOnly)
+                return ($"NOT FOUND ({code})", errAmber);
+            if (quickRoomJoinLastErrCode == ErrorCode.MaxCcuReached)
+                return ("SERVER FULL (CCU)", errRed);
+            if (quickRoomJoinLastErrCode == ErrorCode.JoinFailedFoundActiveJoiner)
+                return ($"ALREADY JOINING ({code})", errAmber);
+            if (quickRoomJoinLastErrCode == ErrorCode.JoinFailedFoundExcludedUserId || quickRoomJoinLastErrCode == 32748)
+                return ($"BLOCKED ({code})", errRed);
+            if (!PhotonNetwork.IsConnected && (NetworkSystem.Instance == null || !NetworkSystem.Instance.IsOnline))
+                return ("OFFLINE / NO NET", errRed);
+            if (quickRoomJoinLastErrCode != 0)
+                return ($"JOIN ERR {quickRoomJoinLastErrCode}", errRed);
+            return ($"JOIN FAILED ({code})", errRed);
+        }
+
+        private void SummonBotsAfterQuickJoin()
+        {
+            manualDisconnectRequested = false;
+            Summoned = true;
+            summonSeq++;
+            if (ConnectedClientCount == 0)
+            {
+                try { StartHost(); OpenEngineGuiNow(); } catch { }
+            }
+        }
+
+        public void LeaveRoomFromQuickHud()
+        {
+            EnsureVisualModsOverlay();
+            if (quickRoomJoinRoutine != null && visualModsOverlay != null)
+            {
+                try { visualModsOverlay.StopCoroutine(quickRoomJoinRoutine); } catch { }
+                quickRoomJoinRoutine = null;
+            }
+            if (visualModsOverlay == null)
+            {
+                try { _ = NetworkSystem.Instance?.ReturnToSinglePlayer(); } catch { }
+                SetQuickRoomStatus("Left room", 3f, new Color(0.82f, 0.84f, 0.90f, 1f));
+                return;
+            }
+            quickRoomJoinRoutine = visualModsOverlay.StartCoroutine(QuickLeaveRoomCoroutine());
+        }
+
+        private System.Collections.IEnumerator QuickLeaveRoomCoroutine()
+        {
+            SetQuickRoomStatus("Leaving room...", 4f);
+            System.Threading.Tasks.Task leaveTask = null;
+            try { leaveTask = NetworkSystem.Instance?.ReturnToSinglePlayer(); } catch { }
+            float deadline = Time.realtimeSinceStartup + 4.0f;
+            while (Time.realtimeSinceStartup < deadline &&
+                   ((leaveTask != null && !leaveTask.IsCompleted) || PhotonNetwork.InRoom ||
+                    (NetworkSystem.Instance != null && NetworkSystem.Instance.InRoom)))
+            {
+                yield return new WaitForSeconds(0.10f);
+            }
+            SetQuickRoomStatus("Left room", 3f, new Color(0.82f, 0.84f, 0.90f, 1f));
+            quickRoomJoinRoutine = null;
+        }
+
+        public void JoinRoomAndFollowBots(string rawCode)
+        {
+            string code = SanitizeQuickRoomCode(rawCode);
+            if (string.IsNullOrEmpty(code))
+            {
+                SetQuickRoomStatus("Enter a room code", 2.5f, new Color(1f, 0.76f, 0.24f, 1f));
+                return;
+            }
+            QuickRoomJoinInput = code;
+            EnsureVisualModsOverlay();
+            if (visualModsOverlay == null)
+            {
+                SetQuickRoomStatus("Overlay unavailable", 3f, new Color(1f, 0.36f, 0.38f, 1f));
+                return;
+            }
+            if (quickRoomJoinRoutine != null)
+            {
+                try { visualModsOverlay.StopCoroutine(quickRoomJoinRoutine); } catch { }
+                quickRoomJoinRoutine = null;
+            }
+            quickRoomJoinRoutine = visualModsOverlay.StartCoroutine(QuickJoinRoomCoroutine(code));
+        }
+
+        private System.Collections.IEnumerator QuickJoinRoomCoroutine(string code)
+        {
+            var okGreen = new Color(0.32f, 0.94f, 0.56f, 1f);
+            var errRed = new Color(1f, 0.36f, 0.38f, 1f);
+            bool existingOnly = QuickRoomJoinExistingOnly;
+
+            if (PhotonNetwork.InRoom && PhotonNetwork.CurrentRoom != null &&
+                string.Equals(PhotonNetwork.CurrentRoom.Name, code, StringComparison.OrdinalIgnoreCase))
+            {
+                SummonBotsAfterQuickJoin();
+                int curCnt = PhotonNetwork.CurrentRoom.PlayerCount;
+                int curMax = PhotonNetwork.CurrentRoom.MaxPlayers;
+                SetQuickRoomStatus($"In {PhotonNetwork.CurrentRoom.Name} ({curCnt}/{curMax}) · Bots", 4f, okGreen);
+                quickRoomJoinRoutine = null;
+                yield break;
+            }
+
+            quickRoomJoinLastErrCode = 0;
+            quickRoomJoinLastErrMsg = "";
+            quickRoomJoinSawFull = false;
+            quickRoomJoinSawClosed = false;
+            SetQuickRoomStatus(existingOnly ? $"Finding {code}..." : $"Joining {code}...", 15f);
+
+            // Cleanly leave any current different room via NetworkSystem (never raw PhotonNetwork.Disconnect)
+            if ((NetworkSystem.Instance != null && NetworkSystem.Instance.InRoom) || PhotonNetwork.InRoom)
+            {
+                System.Threading.Tasks.Task leaveTask = null;
+                try { leaveTask = NetworkSystem.Instance?.ReturnToSinglePlayer(); } catch { }
+                float leaveDeadline = Time.realtimeSinceStartup + 4.0f;
+                while (Time.realtimeSinceStartup < leaveDeadline &&
+                       ((leaveTask != null && !leaveTask.IsCompleted) || PhotonNetwork.InRoom ||
+                        (NetworkSystem.Instance != null && NetworkSystem.Instance.InRoom)))
+                {
+                    yield return new WaitForSeconds(0.10f);
+                }
+                yield return new WaitForSeconds(0.25f);
+            }
+
+            if (existingOnly)
+            {
+                if (NetworkSystem.Instance == null)
+                {
+                    SetQuickRoomStatus("OFFLINE / NO NET", 5f, errRed);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast("NetworkSystem unavailable", 3f);
+                    quickRoomJoinRoutine = null;
+                    yield break;
+                }
+                var cfg = new RoomConfig
+                {
+                    isPublic = false,
+                    isJoinable = true,
+                    MaxPlayers = 10,
+                    createIfMissing = false,
+                    CustomProps = new ExitGames.Client.Photon.Hashtable()
+                };
+                System.Threading.Tasks.Task<NetJoinResult> joinTask = null;
+                try { joinTask = NetworkSystem.Instance.ConnectToRoom(code, cfg, -1); }
+                catch
+                {
+                    SetQuickRoomStatus($"JOIN FAILED ({code})", 5f, errRed);
+                    quickRoomJoinRoutine = null;
+                    yield break;
+                }
+
+                float joinDeadline = Time.realtimeSinceStartup + 12.0f;
+                while (Time.realtimeSinceStartup < joinDeadline && joinTask != null && !joinTask.IsCompleted)
+                    yield return new WaitForSeconds(0.10f);
+
+                NetJoinResult result = (joinTask != null && joinTask.IsCompleted && !joinTask.IsFaulted && !joinTask.IsCanceled)
+                    ? joinTask.Result
+                    : NetJoinResult.Failed_Other;
+
+                if (result == NetJoinResult.Success || result == NetJoinResult.AlreadyInRoom)
+                {
+                    SummonBotsAfterQuickJoin();
+                    string rName = PhotonNetwork.CurrentRoom?.Name ?? NetworkSystem.Instance.RoomName ?? code;
+                    int cnt = PhotonNetwork.CurrentRoom?.PlayerCount ?? NetworkSystem.Instance.RoomPlayerCount;
+                    int max = PhotonNetwork.CurrentRoom?.MaxPlayers ?? 10;
+                    SetQuickRoomStatus($"Joined {rName} ({cnt}/{max}) · Bots", 6f, okGreen);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Joined {rName} ({cnt}/{max}) — Bots following", 3.5f);
+                }
+                else if (result == NetJoinResult.Failed_Full)
+                {
+                    SetQuickRoomStatus($"ROOM FULL ({code})", 6f, errRed);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Room {code} is FULL!", 3.5f);
+                }
+                else
+                {
+                    var (errText, errCol) = FormatQuickJoinError(code, existingOnly: true);
+                    SetQuickRoomStatus(errText, 6f, errCol);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast(errText, 3.5f);
+                }
+            }
+            else
+            {
+                var pnc = GorillaNetworking.PhotonNetworkController.Instance;
+                if (pnc == null)
+                {
+                    SetQuickRoomStatus("OFFLINE / NO NET", 5f, errRed);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast("PhotonNetworkController unavailable", 3f);
+                    quickRoomJoinRoutine = null;
+                    yield break;
+                }
+                bool cbDone = false;
+                NetJoinResult cbResult = NetJoinResult.Failed_Other;
+                try
+                {
+                    pnc.AttemptToJoinSpecificRoomWithCallback(code, GorillaNetworking.JoinType.Solo, res =>
+                    {
+                        cbResult = res;
+                        cbDone = true;
+                    });
+                }
+                catch
+                {
+                    SetQuickRoomStatus($"JOIN FAILED ({code})", 5f, errRed);
+                    quickRoomJoinRoutine = null;
+                    yield break;
+                }
+
+                float joinDeadline = Time.realtimeSinceStartup + 12.0f;
+                while (Time.realtimeSinceStartup < joinDeadline && !cbDone)
+                    yield return new WaitForSeconds(0.10f);
+
+                if (!cbDone)
+                {
+                    var (errText, errCol) = FormatQuickJoinError(code, existingOnly: false);
+                    SetQuickRoomStatus(errText, 6f, errCol);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast(errText, 3.5f);
+                }
+                else if (cbResult == NetJoinResult.Success || cbResult == NetJoinResult.AlreadyInRoom)
+                {
+                    SummonBotsAfterQuickJoin();
+                    string rName = PhotonNetwork.CurrentRoom?.Name ?? NetworkSystem.Instance?.RoomName ?? code;
+                    int cnt = PhotonNetwork.CurrentRoom?.PlayerCount ?? (NetworkSystem.Instance?.RoomPlayerCount ?? 1);
+                    int max = PhotonNetwork.CurrentRoom?.MaxPlayers ?? 10;
+                    SetQuickRoomStatus($"Joined {rName} ({cnt}/{max}) · Bots", 6f, okGreen);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Joined {rName} ({cnt}/{max}) — Bots following", 3.5f);
+                }
+                else if (cbResult == NetJoinResult.FallbackCreated)
+                {
+                    SummonBotsAfterQuickJoin();
+                    string rName = PhotonNetwork.CurrentRoom?.Name ?? NetworkSystem.Instance?.RoomName ?? code;
+                    int max = PhotonNetwork.CurrentRoom?.MaxPlayers ?? 10;
+                    Color acc = config != null ? config.GetAccentColor() : HudAccent;
+                    acc.a = 1f;
+                    SetQuickRoomStatus($"Created {rName} (1/{max}) · Bots", 6f, acc);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Created new room {rName} — Bots following", 3.5f);
+                }
+                else if (cbResult == NetJoinResult.Failed_Full)
+                {
+                    SetQuickRoomStatus($"ROOM FULL ({code})", 6f, errRed);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Room {code} is FULL!", 3.5f);
+                }
+                else
+                {
+                    var (errText, errCol) = FormatQuickJoinError(code, existingOnly: false);
+                    SetQuickRoomStatus(errText, 6f, errCol);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast(errText, 3.5f);
+                }
+            }
+            quickRoomJoinRoutine = null;
+        }
+
+        private void DrawQuickRoomJoinHudOnGui()
+        {
+            if (!QuickRoomJoinHudEnabled)
+            {
+                IsQuickRoomJoinTyping = false;
+                return;
+            }
+            EnsureGuiStyles();
+            const string ctrlName = "BananaQuickRoomCodeField";
+            Color accent = config != null ? config.GetAccentColor() : HudAccent;
+            Color rawBg = config != null ? config.GetRecessedBgColor() : new Color(0.08f, 0.08f, 0.10f, 0.85f);
+            Color panelBg = new Color(rawBg.r * 0.72f, rawBg.g * 0.72f, rawBg.b * 0.76f, 0.88f);
+            Color border = new Color(accent.r, accent.g, accent.b, 0.55f);
+            Color textCol = config != null ? config.GetPrimaryTextColor() : Color.white;
+            accent.a = 1f;
+            textCol.a = 1f;
+
+            if (quickRoomJoinCollapsed)
+            {
+                Rect pill = new Rect(Screen.width - 124f, 12f, 112f, 26f);
+                DrawRectSolid(pill, panelBg);
+                DrawRectBorder(pill, 1.2f, border);
+                DrawRectSolid(new Rect(pill.x, pill.y, 3f, pill.height), accent);
+                var oldC = GUI.color;
+                GUI.color = textCol;
+                if (GUI.Button(new Rect(pill.x + 4f, pill.y, pill.width - 4f, pill.height), "ROOM JOIN +", GUIStyle.none))
+                {
+                    quickRoomJoinCollapsed = false;
+                }
+                GUI.color = oldC;
+                IsQuickRoomJoinTyping = false;
+                return;
+            }
+
+            const float w = 264f;
+            const float h = 82f;
+            Rect panel = new Rect(Screen.width - w - 12f, 12f, w, h);
+
+            Event ev = Event.current;
+            if (ev != null && ev.type == EventType.MouseDown && !panel.Contains(ev.mousePosition))
+            {
+                if (GUI.GetNameOfFocusedControl() == ctrlName)
+                    GUI.FocusControl(null);
+            }
+            if (ev != null && ev.type == EventType.KeyDown && GUI.GetNameOfFocusedControl() == ctrlName)
+            {
+                if (ev.keyCode == KeyCode.Return || ev.keyCode == KeyCode.KeypadEnter)
+                {
+                    JoinRoomAndFollowBots(QuickRoomJoinInput);
+                    GUI.FocusControl(null);
+                    ev.Use();
+                }
+                else if (ev.keyCode == KeyCode.Escape)
+                {
+                    GUI.FocusControl(null);
+                    ev.Use();
+                }
+            }
+
+            DrawRectSolid(panel, panelBg);
+            DrawRectBorder(panel, 1.2f, border);
+            DrawRectSolid(new Rect(panel.x, panel.y, w, 2.5f), accent);
+
+            // Header row: title + live room/status badge + collapse button
+            bool hasLiveStatus = Time.realtimeSinceStartup < quickRoomJoinStatusUntil && !string.IsNullOrEmpty(quickRoomJoinStatus);
+            string badge;
+            if (hasLiveStatus)
+            {
+                badge = quickRoomJoinStatus;
+            }
+            else if (PhotonNetwork.InRoom && PhotonNetwork.CurrentRoom != null)
+            {
+                badge = $"{PhotonNetwork.CurrentRoom.Name} · {EngineJoinedCount}/{BotCount}";
+            }
+            else
+            {
+                badge = $"No room · {EngineJoinedCount}/{BotCount}";
+            }
+            sHudTitleStyle.normal.textColor = textCol;
+            sHudSmallStyle.normal.textColor = new Color(textCol.r * 0.80f, textCol.g * 0.80f, textCol.b * 0.84f, 0.92f);
+            GUI.Label(new Rect(panel.x + 8f, panel.y + 5f, 68f, 18f), "ROOM JOIN", sHudSmallStyle);
+            Color prevBadgeCol = sHudSmallStyle.normal.textColor;
+            if (hasLiveStatus && quickRoomJoinHasCustomColor)
+                sHudSmallStyle.normal.textColor = quickRoomJoinStatusColor;
+            GUI.Label(new Rect(panel.x + 76f, panel.y + 5f, w - 102f, 18f), badge, sHudSmallStyle);
+            sHudSmallStyle.normal.textColor = prevBadgeCol;
+            if (GUI.Button(new Rect(panel.x + w - 24f, panel.y + 4f, 18f, 18f), "−", sHudSmallStyle))
+            {
+                quickRoomJoinCollapsed = true;
+                GUI.FocusControl(null);
+                IsQuickRoomJoinTyping = false;
+                return;
+            }
+
+            // Input + JOIN button row
+            Rect inputRect = new Rect(panel.x + 8f, panel.y + 28f, 176f, 24f);
+            DrawRectSolid(inputRect, new Color(0.03f, 0.03f, 0.05f, 0.82f));
+            DrawRectBorder(inputRect, 1f, new Color(1f, 1f, 1f, 0.16f));
+
+            var fieldStyle = new GUIStyle(GUI.skin.textField)
+            {
+                fontSize = 12,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleLeft,
+                normal = { background = null, textColor = textCol },
+                focused = { background = null, textColor = textCol },
+                hover = { background = null, textColor = textCol },
+                active = { background = null, textColor = textCol }
+            };
+            GUI.SetNextControlName(ctrlName);
+            string edited = GUI.TextField(new Rect(inputRect.x + 6f, inputRect.y + 1f, inputRect.width - 12f, inputRect.height - 2f), QuickRoomJoinInput ?? "", 16, fieldStyle);
+            QuickRoomJoinInput = SanitizeQuickRoomCode(edited);
+            if (string.IsNullOrEmpty(QuickRoomJoinInput) && GUI.GetNameOfFocusedControl() != ctrlName)
+            {
+                Color prevPh = sHudSmallStyle.normal.textColor;
+                sHudSmallStyle.normal.textColor = new Color(textCol.r, textCol.g, textCol.b, 0.42f);
+                GUI.Label(new Rect(inputRect.x + 6f, inputRect.y + 3f, inputRect.width - 12f, inputRect.height - 4f), "ROOM CODE...", sHudSmallStyle);
+                sHudSmallStyle.normal.textColor = prevPh;
+            }
+
+            Rect btnRect = new Rect(inputRect.xMax + 6f, inputRect.y, 66f, 24f);
+            DrawRectSolid(btnRect, accent);
+            var btnStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 11,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter,
+                normal = { textColor = new Color(0.05f, 0.05f, 0.07f, 1f) }
+            };
+            if (GUI.Button(btnRect, "JOIN", btnStyle))
+            {
+                JoinRoomAndFollowBots(QuickRoomJoinInput);
+                GUI.FocusControl(null);
+            }
+
+            // Footer row: Existing-Only toggle + Leave Room button
+            Rect modeRect = new Rect(panel.x + 8f, panel.y + 58f, 158f, 18f);
+            DrawRectSolid(modeRect, new Color(0.06f, 0.06f, 0.09f, 0.78f));
+            DrawRectBorder(modeRect, 1f, new Color(1f, 1f, 1f, 0.14f));
+            var footerStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 10,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter,
+                normal = { textColor = new Color(textCol.r * 0.88f, textCol.g * 0.88f, textCol.b * 0.92f, 0.96f) }
+            };
+            if (GUI.Button(modeRect, QuickRoomJoinExistingOnly ? "Mode: Existing Only" : "Mode: Join / Create", footerStyle))
+            {
+                QuickRoomJoinExistingOnly = !QuickRoomJoinExistingOnly;
+                SetQuickRoomStatus(QuickRoomJoinExistingOnly ? "Existing lobbies only" : "Join or create new", 2.5f);
+            }
+
+            Rect leaveRect = new Rect(panel.xMax - 92f, panel.y + 58f, 84f, 18f);
+            DrawRectSolid(leaveRect, new Color(0.18f, 0.08f, 0.09f, 0.78f));
+            DrawRectBorder(leaveRect, 1f, new Color(1f, 0.36f, 0.38f, 0.40f));
+            if (GUI.Button(leaveRect, "Leave Room", footerStyle))
+            {
+                LeaveRoomFromQuickHud();
+                GUI.FocusControl(null);
+            }
+
+            IsQuickRoomJoinTyping = GUI.GetNameOfFocusedControl() == ctrlName;
+        }
+
         private void DrawVisualModsOnGui()
         {
             EnsureGuiStyles();
@@ -864,7 +1366,9 @@ namespace YellowBotMenu
             const float rowPitch = 24f;
             const float barW = 4f;
             const float marginX = 12f;
-            float y = (VisualWatermarkEnabled && !VisualArrayListRightSide) ? 48f : 12f;
+            float y = VisualArrayListRightSide
+                ? (QuickRoomJoinHudEnabled ? (quickRoomJoinCollapsed ? 44f : 102f) : 12f)
+                : (VisualWatermarkEnabled ? 48f : 12f);
 
             for (int i = 0; i < measured.Count; i++)
             {

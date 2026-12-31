@@ -28,7 +28,8 @@ namespace YellowBotMenu
         WalkSimFlip = 18,
         AdminLaserHold = 19,
         AdminItemUseHold = 20,
-        WalkSimSpider = 21
+        WalkSimSpider = 21,
+        WalkSimSpiderPounce = 22
     }
 
     public static class BananaKeybinds
@@ -93,7 +94,8 @@ namespace YellowBotMenu
             new BindMeta { Action = BindAction.WalkSimFlip,        Title = "WalkSim Mid-Air 360 Flip",          Description = "Perform 360 flip while airborne",         Initial = "X", DefaultBind = "X",                 AllowUnbind = true,  AllowSoloModifier = false },
             new BindMeta { Action = BindAction.AdminLaserHold,     Title = "Admin Hand Laser (Hold)",           Description = "Hold to fire synced admin hand laser",    Initial = "L", DefaultBind = "L",                 AllowUnbind = true,  AllowSoloModifier = false },
             new BindMeta { Action = BindAction.AdminItemUseHold,   Title = "Admin Holdable / Noli Throw (Hold)",Description = "Hold to fire item or aim/throw Noli Star",Initial = "U", DefaultBind = "G",                 AllowUnbind = true,  AllowSoloModifier = false },
-            new BindMeta { Action = BindAction.WalkSimSpider,      Title = "WalkSim / Legs: Spider Mode",       Description = "Toggle spider drop & quadruped scurry",  Initial = "I", DefaultBind = "I",                 AllowUnbind = true,  AllowSoloModifier = false }
+            new BindMeta { Action = BindAction.WalkSimSpider,      Title = "WalkSim / Legs: Spider Mode",       Description = "Toggle spider drop & quadruped scurry",  Initial = "I", DefaultBind = "I",                 AllowUnbind = true,  AllowSoloModifier = false },
+            new BindMeta { Action = BindAction.WalkSimSpiderPounce, Title = "Spider Mode: Pounce / Lunge",      Description = "Crouch wind-up & lunge onto walls/ceilings", Initial = "P", DefaultBind = "LeftAlt",       AllowUnbind = true,  AllowSoloModifier = true }
         };
 
         private static readonly KeyMapEntry[] KeyMap =
@@ -302,7 +304,7 @@ namespace YellowBotMenu
                 }
             }
             if (cfg.CustomKeybinds.Count > 0)
-                Debug.Log($"[YellowBotMenu] Loaded {cfg.CustomKeybinds.Count} custom keybind(s) from config.");
+                YellowBotPlugin.LogInfo($"Loaded {cfg.CustomKeybinds.Count} custom keybind(s) from config.");
         }
 
         public static void WriteToConfig(MenuConfig cfg)
@@ -390,13 +392,16 @@ namespace YellowBotMenu
                 if (meta.AllowUnbind)
                 {
                     SetBind(act, "None");
+                    YellowBotPlugin.LogInfo($"Keybind unbound: {act}");
                     cb?.Invoke($"Unbound {meta.Title}.");
                 }
                 else
                 {
                     SetBind(act, meta.DefaultBind);
+                    YellowBotPlugin.LogInfo($"Keybind reset: {act} = {GetRawBind(act)} ({GetDisplayLabel(act)})");
                     cb?.Invoke($"Reset {meta.Title} to {GetDisplayLabel(act)} (cannot unbind).");
                 }
+                YellowBotPlugin.SaveAllConfigNow();
                 return;
             }
 
@@ -432,8 +437,9 @@ namespace YellowBotMenu
                     pendingSoloMod = Key.None;
                     suppressHotkeysUntil = Time.realtimeSinceStartup + 0.28f;
                     SetBind(act, combo);
-                    Debug.Log($"[YellowBotMenu] Keybind captured: {act} = {GetRawBind(act)} ({GetDisplayLabel(act)})");
+                    YellowBotPlugin.LogInfo($"Keybind captured: {act} = {GetRawBind(act)} ({GetDisplayLabel(act)})");
                     cb?.Invoke($"Bound {meta.Title} to {GetDisplayLabel(act)}");
+                    YellowBotPlugin.SaveAllConfigNow();
                     return;
                 }
             }
@@ -459,8 +465,9 @@ namespace YellowBotMenu
                         pendingSoloMod = Key.None;
                         suppressHotkeysUntil = Time.realtimeSinceStartup + 0.28f;
                         SetBind(act, modEntry.Token);
-                        Debug.Log($"[YellowBotMenu] Keybind captured: {act} = {GetRawBind(act)} ({GetDisplayLabel(act)})");
+                        YellowBotPlugin.LogInfo($"Keybind captured: {act} = {GetRawBind(act)} ({GetDisplayLabel(act)})");
                         cb?.Invoke($"Bound {meta.Title} to {GetDisplayLabel(act)}");
+                        YellowBotPlugin.SaveAllConfigNow();
                         return;
                     }
                 }

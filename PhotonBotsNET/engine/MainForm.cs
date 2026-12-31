@@ -156,6 +156,9 @@ public sealed class MainForm : Form
         public V3 SpiderNormFR = new(0f, 1f, 0f);
         public V3 SpiderNormBL = new(0f, 1f, 0f);
         public V3 SpiderNormBR = new(0f, 1f, 0f);
+        public int SpiderSkitterSeq;
+        public bool SpiderSkitterIsLeft;
+        public bool SpiderSkitterIsFront;
     }
     private volatile FastLegPoseOverlay latestLegPose;
     private long legPoseSeqCounter;
@@ -7360,6 +7363,9 @@ public sealed class MainForm : Form
             st.spiderNormBL = lp.SpiderNormBL;
             st.spiderNormBR = lp.SpiderNormBR;
         }
+        st.spiderSkitterSeq = lp.SpiderSkitterSeq;
+        st.spiderSkitterIsLeft = lp.SpiderSkitterIsLeft;
+        st.spiderSkitterIsFront = lp.SpiderSkitterIsFront;
     }
 
     private void SyncPuppetSplitAudio(BotState st)
@@ -7661,6 +7667,9 @@ public sealed class MainForm : Form
                     lp.SpiderNormBL = new V3(GetF(root, "snblx"), GetF(root, "snbly"), GetF(root, "snblz"));
                     lp.SpiderNormBR = new V3(GetF(root, "snbrx"), GetF(root, "snbry"), GetF(root, "snbrz"));
                 }
+                lp.SpiderSkitterSeq = GetI(root, "sk");
+                lp.SpiderSkitterIsLeft = GetB(root, "skl");
+                lp.SpiderSkitterIsFront = GetB(root, "skf");
                 latestLegPose = lp;
                 if (!lastLoggedLegPoseActive)
                 {

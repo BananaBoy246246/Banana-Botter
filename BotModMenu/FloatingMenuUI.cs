@@ -2724,6 +2724,7 @@ namespace YellowBotMenu
                         {
                             spec.OnSelectIndex?.Invoke(idx);
                             YellowBotPlugin.MarkConfigDirty();
+                            SaveAllConfig();
                             CloseDropdown();
                             RebuildFilteredList(resetScroll: false);
                         }
@@ -2905,7 +2906,7 @@ namespace YellowBotMenu
                 }
             }
 
-            if (HandleInlineDrawerClick(lp)) return;
+            if (HandleInlineDrawerClick(lp)) { SaveAllConfig(); return; }
 
             for (int i = 0; i < cardRows.Count; i++)
             {
@@ -2917,6 +2918,7 @@ namespace YellowBotMenu
                 if (item.CanFavorite && HitChildRect(row.Rect, row.StarHit, lp))
                 {
                     config.ToggleFavorite(item.Id, baseDir);
+                    SaveAllConfig();
                     RebuildFilteredList(resetScroll: false);
                     return;
                 }
@@ -2933,6 +2935,7 @@ namespace YellowBotMenu
                     RecordRecent(item.Id);
                     item.OnPrimary();
                     YellowBotPlugin.MarkConfigDirty();
+                    SaveAllConfig();
                 }
                 else if (item.DropdownFactory != null)
                 {
@@ -4272,6 +4275,35 @@ namespace YellowBotMenu
                         config.SpiderWallClimb = BananaLegsWalkSim.SpiderWallClimbEnabled;
                         SaveAllConfig();
                     },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "rig_spider_skitter_sfx",
+                    Title = "Spider Skitter Footstep SFX",
+                    Category = "Legs",
+                    Initial = "K",
+                    IsToggle = true,
+                    IsOn = () => BananaLegsWalkSim.SpiderSkitterSfxEnabled,
+                    StatusText = () => "Vanilla hand-tap skitter audio audible to lobby players",
+                    OnPrimary = () =>
+                    {
+                        BananaLegsWalkSim.SpiderSkitterSfxEnabled = !BananaLegsWalkSim.SpiderSkitterSfxEnabled;
+                        config.SpiderSkitterSfx = BananaLegsWalkSim.SpiderSkitterSfxEnabled;
+                        SaveAllConfig();
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "rig_spider_pounce_action",
+                    Title = "Spider Pounce / Lunge",
+                    Category = "Legs",
+                    Initial = "P",
+                    IsToggle = false,
+                    ActionLabel = () => "Trigger",
+                    StatusText = () => $"Hotkey: {BananaKeybinds.GetDisplayLabel(BindAction.WalkSimSpiderPounce)} (crouch wind-up & lunge)",
+                    OnPrimary = () => BananaLegsWalkSim.TriggerSpiderPounce(console),
                     CanFavorite = true
                 },
                 new FeatureItem

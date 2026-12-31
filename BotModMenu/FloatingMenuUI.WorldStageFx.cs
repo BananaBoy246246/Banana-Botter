@@ -1752,6 +1752,23 @@ namespace YellowBotMenu
             });
             list.Add(new FeatureItem
             {
+                Id = "vis_quick_room_join_hud",
+                Title = "Top-Right Room Join HUD",
+                Category = "Visuals & ESP",
+                Initial = "J",
+                IsToggle = true,
+                IsOn = () => bridge.QuickRoomJoinHudEnabled,
+                StatusText = () => "Type room code top-right -> join & bots auto-follow",
+                OnPrimary = () =>
+                {
+                    bridge.QuickRoomJoinHudEnabled = !bridge.QuickRoomJoinHudEnabled;
+                    config.QuickRoomJoinHud = bridge.QuickRoomJoinHudEnabled;
+                    SaveAllConfig();
+                },
+                CanFavorite = true
+            });
+            list.Add(new FeatureItem
+            {
                 Id = "vis_arraylist_lower",
                 Title = "ArrayList: Lowercase Mode",
                 Category = "Visuals & ESP",

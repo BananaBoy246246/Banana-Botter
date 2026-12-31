@@ -171,6 +171,8 @@ public sealed class Bot
     private double lastGtfxShowStepAt = -10.0;
     private double lastHandTapBeatboxAt = -10.0;
     private int beatboxStep;
+    private int lastSpiderSkitterSeq;
+    private double lastSpiderSkitterAt = -10.0;
     private double lastSelfInstrAt = -10.0;
     private int selfInstrStep;
     private double lastJamBandAt = -10.0;
@@ -3539,7 +3541,7 @@ public sealed class Bot
                             rideRightGrabbable = fp.RideRightGrabbable;
                             forcedYaw = fp.Yaw;
                             haveForcedYaw = true;
-                            if (fp.IsLowerLimbRole && fp.UseForwardKneeIK)
+                            if (fp.UseForwardKneeIK)
                             {
                                 copyUsingNewIK = true;
                                 targetBodyRot = fp.TargetBodyRot;
@@ -7072,6 +7074,18 @@ public sealed class Bot
         return diff <= 0.28;
     }
 
+    internal bool ShouldEmitSpiderSkitterTap(BotState s, double now, bool isLowerLimbRole)
+    {
+        if (s == null || s.walkSimState != 14 || s.spiderSkitterSeq <= 0)
+            return false;
+        if (s.spiderSkitterSeq == lastSpiderSkitterSeq)
+            return false;
+        if ((now - lastSpiderSkitterAt) < 0.11)
+            return false;
+        bool roleMatches = (s.spiderSkitterIsFront && !isLowerLimbRole) || (!s.spiderSkitterIsFront && isLowerLimbRole);
+        return roleMatches;
+    }
+
     internal static V3 ComputeStiltFanDir(int step, int slot)
     {
         float ang = (step * 0.785398f) + (slot * 0.523598f);
@@ -7701,6 +7715,25 @@ public sealed class Bot
                     else rpc[(byte)3] = "RPC_PlaySelfOnlyInstrument";
                     client.OpRaiseEvent(200, rpc, new RaiseEventOptions { Receivers = ReceiverGroup.Others }, SendOptions.SendUnreliable);
                 }
+            }
+            catch { }
+        }
+
+        // #8 Spider Skitter Footstep SFX (vanilla RPC_PlayHandTap synced to procedural limb touchdowns)
+        if (ShouldEmitSpiderSkitterTap(s, now, lastFormationLowerLimb))
+        {
+            lastSpiderSkitterSeq = s.spiderSkitterSeq;
+            lastSpiderSkitterAt = now;
+            try
+            {
+                int soundIdx = (s.surfaceMatIndices != null && s.surfaceMatIndices.Length > 0 && s.surfaceMatIndices[0] >= 0)
+                    ? s.surfaceMatIndices[0]
+                    : 0;
+                object[] parms = { soundIdx, s.spiderSkitterIsLeft, 0.09f };
+                var rpc = new Hashtable { { (byte)0, viewId }, { (byte)4, parms } };
+                if (s.playHandTapRpcIndex >= 0) rpc[(byte)5] = (byte)s.playHandTapRpcIndex;
+                else rpc[(byte)3] = "RPC_PlayHandTap";
+                client?.OpRaiseEvent(200, rpc, new RaiseEventOptions { Receivers = ReceiverGroup.Others }, SendOptions.SendUnreliable);
             }
             catch { }
         }

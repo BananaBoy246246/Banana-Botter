@@ -69,6 +69,11 @@ namespace YellowBotMenu
         public static int SpeedPresetIndex = 1;
         public static bool FootstepSfxEnabled = true;
         public static bool SpiderWallClimbEnabled = false;
+        public static bool SpiderSkitterSfxEnabled = true;
+        public static int SpiderSkitterSeq { get; private set; }
+        public static bool SpiderSkitterIsLeft { get; private set; }
+        public static bool SpiderSkitterIsFront { get; private set; }
+        public static bool IsSpiderPouncing => spiderPounceState != 0;
         public static float LegHeadPosX = 0.00f;
         public static float LegHeadPosY = -0.18f;
         public static float LegHeadPosZ = 0.02f;
@@ -389,6 +394,7 @@ namespace YellowBotMenu
             SpeedPresetIndex = Mathf.Clamp(cfg.WalkSimSpeedPresetIndex, 0, SpeedMultipliers.Length - 1);
             FootstepSfxEnabled = cfg.WalkSimFootstepSfx;
             SpiderWallClimbEnabled = cfg.SpiderWallClimb;
+            SpiderSkitterSfxEnabled = cfg.SpiderSkitterSfx;
             LegHeadPosX = Mathf.Clamp(cfg.LegHeadPosX, -0.45f, 0.45f);
             LegHeadPosY = Mathf.Clamp(cfg.LegHeadPosY, -0.45f, 0.45f);
             LegHeadPosZ = Mathf.Clamp(cfg.LegHeadPosZ, -0.45f, 0.45f);
@@ -412,6 +418,7 @@ namespace YellowBotMenu
             cfg.WalkSimSpeedPresetIndex = Mathf.Clamp(SpeedPresetIndex, 0, SpeedMultipliers.Length - 1);
             cfg.WalkSimFootstepSfx = FootstepSfxEnabled;
             cfg.SpiderWallClimb = SpiderWallClimbEnabled;
+            cfg.SpiderSkitterSfx = SpiderSkitterSfxEnabled;
             cfg.LegHeadPosX = Mathf.Clamp(LegHeadPosX, -0.45f, 0.45f);
             cfg.LegHeadPosY = Mathf.Clamp(LegHeadPosY, -0.45f, 0.45f);
             cfg.LegHeadPosZ = Mathf.Clamp(LegHeadPosZ, -0.45f, 0.45f);
@@ -505,9 +512,52 @@ namespace YellowBotMenu
         private static Vector3 spiderBackForward = Vector3.forward;
         private static Vector3 spiderSurfVelocity = Vector3.zero;
         private static float spiderDetachUntil = -10f;
-        private static bool spiderFootSmoothInit;
-        private static Vector3 smoothSpiderFL, smoothSpiderFR, smoothSpiderBL, smoothSpiderBR;
-        private static Vector3 smoothSpiderNormFL = Vector3.up, smoothSpiderNormFR = Vector3.up, smoothSpiderNormBL = Vector3.up, smoothSpiderNormBR = Vector3.up;
+        private static bool spiderWaitForNormalGround;
+        private static float nextSpiderSkitterAt = -10f;
+        private static float nextLocalSkitterRpcAt = -10f;
+        // 0 = None, 1 = WindUp, 2 = Airborne Lunge
+        private static int spiderPounceState;
+        private static float spiderPounceTimer;
+        private static float spiderPounceCooldownUntil = -10f;
+        private static Vector3 spiderPounceAimDir = Vector3.forward;
+        private static Vector3 spiderPounceVel = Vector3.zero;
+        private static float spiderTransitionBlend; // 0 = standing, 1 = full spider
+        private static Vector3 spiderExitStartNorm = Vector3.up;
+        private static bool spiderEntryTapPlayed;
+        // Procedural 4-limb world-space foot-locking state: 0=FL, 1=FR, 2=BL, 3=BR
+        private static bool spiderFootInit;
+        private static readonly Vector3[] spiderPlantedPos = new Vector3[4];
+        private static readonly Vector3[] spiderPlantedNorm = { Vector3.up, Vector3.up, Vector3.up, Vector3.up };
+        private static readonly bool[] spiderLimbStepping = new bool[4];
+        private static readonly float[] spiderStepT = new float[4];
+        private static readonly Vector3[] spiderStepStart = new Vector3[4];
+        private static readonly Vector3[] spiderStepStartNorm = { Vector3.up, Vector3.up, Vector3.up, Vector3.up };
+        private static readonly Vector3[] spiderStepTarget = new Vector3[4];
+        private static readonly Vector3[] spiderStepTargetNorm = { Vector3.up, Vector3.up, Vector3.up, Vector3.up };
+        private static readonly float[] spiderStepDur = { 0.16f, 0.16f, 0.16f, 0.16f };
+        private static readonly float[] spiderStepStartAt = { -10f, -10f, -10f, -10f };
+        private static readonly float[] spiderLastStepEndAt = { -10f, -10f, -10f, -10f };
+        private static readonly float[] spiderStepLiftMax = new float[4];
+        private static Vector3 spiderPrevUpperPos;
+        private static Vector3 spiderPrevFwd = Vector3.forward;
+        private static bool spiderHasPrevFrame;
+        private static float spiderIdleSince = -10f;
+        private static float spiderSimClock;
+        private static int spiderNextGroup;
+        private static float spiderLastGroupAt = -10f;
+        private static float spiderStalkBlend;
+        public static bool IsSpiderStalking => isSpiderMode && spiderStalkBlend > 0.35f;
+        private static float spiderSkidTimer;
+        private static float spiderSkidSpeed;
+        private static Vector3 spiderSkidDir = Vector3.forward;
+        private static float nextSpiderSkidTapAt = -10f;
+        private static float spiderFastSprintTimer;
+        private static Vector3 spiderLastFastDir = Vector3.forward;
+        private static float spiderLastFastSpeed;
+        private static bool spiderJumpCharging;
+        private static float spiderJumpChargeTime;
+        private static float spiderPendingJumpCharge;
+        private static bool spiderJumpChargeReadyPlayed;
 
         private static void ResetSpiderSurfaceState()
         {
@@ -524,11 +574,84 @@ namespace YellowBotMenu
             spiderBackForward = Vector3.forward;
             spiderSurfVelocity = Vector3.zero;
             spiderDetachUntil = -10f;
-            spiderFootSmoothInit = false;
-            smoothSpiderNormFL = Vector3.up;
-            smoothSpiderNormFR = Vector3.up;
-            smoothSpiderNormBL = Vector3.up;
-            smoothSpiderNormBR = Vector3.up;
+            spiderWaitForNormalGround = false;
+            spiderPounceState = 0;
+            spiderPounceTimer = 0f;
+            spiderPounceVel = Vector3.zero;
+            spiderTransitionBlend = 0f;
+            spiderExitStartNorm = Vector3.up;
+            spiderEntryTapPlayed = false;
+            spiderFootInit = false;
+            spiderHasPrevFrame = false;
+            spiderIdleSince = -10f;
+            spiderSimClock = 0f;
+            spiderNextGroup = 0;
+            spiderLastGroupAt = -10f;
+            spiderStalkBlend = 0f;
+            spiderSkidTimer = 0f;
+            spiderSkidSpeed = 0f;
+            spiderSkidDir = Vector3.forward;
+            nextSpiderSkidTapAt = -10f;
+            spiderFastSprintTimer = 0f;
+            spiderLastFastDir = Vector3.forward;
+            spiderLastFastSpeed = 0f;
+            spiderJumpCharging = false;
+            spiderJumpChargeTime = 0f;
+            spiderPendingJumpCharge = 0f;
+            spiderJumpChargeReadyPlayed = false;
+            for (int i = 0; i < 4; i++)
+            {
+                spiderPlantedPos[i] = Vector3.zero;
+                spiderPlantedNorm[i] = Vector3.up;
+                spiderLimbStepping[i] = false;
+                spiderStepT[i] = 0f;
+                spiderStepStart[i] = Vector3.zero;
+                spiderStepStartNorm[i] = Vector3.up;
+                spiderStepTarget[i] = Vector3.zero;
+                spiderStepTargetNorm[i] = Vector3.up;
+                spiderStepDur[i] = 0.16f;
+                spiderStepStartAt[i] = -10f;
+                spiderLastStepEndAt[i] = -10f;
+                spiderStepLiftMax[i] = 0f;
+            }
+        }
+
+        private static void EmitSpiderSkitterTap(bool isFront, bool isLeft, float localVol = 0.09f)
+        {
+            if (!SpiderSkitterSfxEnabled) return;
+            float rtNow = Time.realtimeSinceStartup;
+            if (rtNow < nextSpiderSkitterAt) return;
+            nextSpiderSkitterAt = rtNow + 0.09f;
+            SpiderSkitterSeq++;
+            SpiderSkitterIsFront = isFront;
+            SpiderSkitterIsLeft = isLeft;
+            if (FootstepSfxEnabled)
+                PlayLocalFootTap(isLeft, localVol);
+            if (!IsPuppetRideActive && isFront && rtNow >= nextLocalSkitterRpcAt)
+            {
+                nextLocalSkitterRpcAt = rtNow + 0.13f;
+                try
+                {
+                    VRRig lr = VRRig.LocalRig;
+                    var nv = lr != null ? vrRigNetViewField?.GetValue(lr) as NetworkView : null;
+                    if (nv != null)
+                        nv.SendRPC("RPC_PlayHandTap", RpcTarget.All, new object[] { 0, isLeft, 0.09f });
+                }
+                catch { }
+            }
+        }
+
+        public static void TriggerSpiderPounce(BananaConsole console = null)
+        {
+            if (!isSpiderMode || isFlying || spiderPounceState != 0) return;
+            float rtNow = Time.realtimeSinceStartup;
+            if (rtNow < spiderPounceCooldownUntil) return;
+            spiderPounceState = 1;
+            spiderPounceTimer = 0f;
+            spiderPounceCooldownUntil = rtNow + 0.65f;
+            spiderWaitForNormalGround = false;
+            EmitSpiderSkitterTap(true, true, 0.11f);
+            (console ?? ActiveConsole)?.ShowToast("Spider Pounce!", 0.9f);
         }
 
         private static Vector3 ProjectTangent(Vector3 vec, Vector3 normal, Vector3 fallback)
@@ -548,15 +671,18 @@ namespace YellowBotMenu
         {
             Vector3 surfPt = hipOrigin + idealOffsetAlongSurf;
             float liftOff = (0.04f + stepLift) * scale;
+            float maxReach = 0.82f * scale;
 
             // Ray 1 (front-legs-first wall/slope reach): catch walls or steep slopes ahead before the body rotates
-            if (isFront)
+            if (isFront && SpiderWallClimbEnabled && !spiderWaitForNormalGround)
             {
+                float frontWallReach = 0.94f * scale;
                 Vector3 reachOrigin = hipOrigin + surfNormal * (0.18f * scale);
-                Vector3 reachVec = (surfPt - hipOrigin) + surfFwd * (0.30f * scale);
+                Vector3 reachVec = (surfPt - hipOrigin) + surfFwd * (0.42f * scale);
                 if (reachVec.sqrMagnitude > 0.0001f &&
-                    Physics.Raycast(reachOrigin, reachVec.normalized, out RaycastHit frontHit, 1.20f * scale, layers, QueryTriggerInteraction.Ignore) &&
-                    Vector3.Dot(frontHit.normal, surfNormal) < 0.90f)
+                    Physics.Raycast(reachOrigin, reachVec.normalized, out RaycastHit frontHit, 1.35f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                    Vector3.Dot(frontHit.normal, surfNormal) < 0.88f &&
+                    Vector3.Distance(hipOrigin, frontHit.point) <= frontWallReach)
                 {
                     contactNorm = frontHit.normal.normalized;
                     contactPos = frontHit.point + contactNorm * liftOff;
@@ -564,36 +690,80 @@ namespace YellowBotMenu
                 }
             }
 
-            // Ray 2 (main uneven-ground / wall / ceiling contact probe)
-            if (Physics.Raycast(surfPt + surfNormal * (0.65f * scale), -surfNormal, out RaycastHit mainHit, 1.70f * scale, layers, QueryTriggerInteraction.Ignore))
+            // Ray 2 (primary uneven-ground / wall / ceiling contact probe within limb reach)
+            if (Physics.Raycast(surfPt + surfNormal * (0.55f * scale), -surfNormal, out RaycastHit mainHit, 1.25f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                Vector3.Distance(hipOrigin, mainHit.point) <= maxReach)
             {
                 contactNorm = mainHit.normal.normalized;
                 contactPos = mainHit.point + contactNorm * liftOff;
                 return;
             }
 
-            // Ray 3 (convex ledge / corner wrap fallback)
-            Vector3 wrapOrigin = surfPt - surfNormal * (0.32f * scale);
-            Vector3 backVec = hipOrigin - surfPt;
-            if (backVec.sqrMagnitude > 0.0001f &&
-                Physics.Raycast(wrapOrigin, backVec.normalized, out RaycastHit wrapHit, 1.05f * scale, layers, QueryTriggerInteraction.Ignore))
+            // Ray 2b (front convex-ledge roll probe): catch side faces cleanly when stepping over a ledge corner
+            if (isFront && SpiderWallClimbEnabled && !spiderWaitForNormalGround)
             {
-                contactNorm = wrapHit.normal.normalized;
-                contactPos = wrapHit.point + contactNorm * liftOff;
+                Vector3 edgeOrigin = surfPt + surfFwd * (0.14f * scale) - surfNormal * (0.28f * scale);
+                Vector3 edgeDir = (-surfFwd - surfNormal * 0.45f).normalized;
+                if (Physics.Raycast(edgeOrigin, edgeDir, out RaycastHit edgeHit, 0.95f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                    Vector3.Distance(hipOrigin, edgeHit.point) <= 0.92f * scale)
+                {
+                    contactNorm = edgeHit.normal.normalized;
+                    contactPos = edgeHit.point + contactNorm * liftOff;
+                    return;
+                }
+            }
+
+            // Ray 3 (inward-stepped ledge & narrow-platform probes so feet stay planted on ledges instead of floating)
+            float[] inwardFracs = { 0.65f, 0.35f };
+            for (int k = 0; k < inwardFracs.Length; k++)
+            {
+                Vector3 inPt = hipOrigin + idealOffsetAlongSurf * inwardFracs[k];
+                if (Physics.Raycast(inPt + surfNormal * (0.55f * scale), -surfNormal, out RaycastHit inHit, 1.25f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                    Vector3.Distance(hipOrigin, inHit.point) <= maxReach)
+                {
+                    contactNorm = inHit.normal.normalized;
+                    contactPos = inHit.point + contactNorm * liftOff;
+                    return;
+                }
+            }
+
+            // Ray 4 (inward SphereCast for ledge sides & thin vertical poles like candy canes)
+            float sphereRad = 0.08f * scale;
+            Vector3 lowFrom = surfPt - surfNormal * (0.18f * scale);
+            Vector3 lowTo = hipOrigin - surfNormal * (0.36f * scale);
+            Vector3 lowVec = lowTo - lowFrom;
+            if (lowVec.sqrMagnitude > 0.0001f &&
+                Physics.SphereCast(lowFrom, sphereRad, lowVec.normalized, out RaycastHit poleHitLow, 0.90f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                Vector3.Distance(hipOrigin, poleHitLow.point) <= maxReach)
+            {
+                contactNorm = poleHitLow.normal.normalized;
+                contactPos = poleHitLow.point + contactNorm * liftOff;
+                return;
+            }
+            Vector3 directVec = hipOrigin - surfPt;
+            if (directVec.sqrMagnitude > 0.0001f &&
+                Physics.SphereCast(surfPt, sphereRad, directVec.normalized, out RaycastHit poleHitDirect, 0.90f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                Vector3.Distance(hipOrigin, poleHitDirect.point) <= maxReach)
+            {
+                contactNorm = poleHitDirect.normal.normalized;
+                contactPos = poleHitDirect.point + contactNorm * liftOff;
                 return;
             }
 
-            // Mid-air fallback
+            // Mid-air fallback: tuck foot compactly beneath the body
             contactNorm = surfNormal;
-            contactPos = surfPt - surfNormal * ((0.46f - stepLift) * scale);
+            contactPos = hipOrigin + idealOffsetAlongSurf * 0.65f - surfNormal * ((0.38f - stepLift) * scale);
         }
 
         private static void UpdateSpiderSurfaceFrameAndFeet(
             Vector3 upperPos, Vector3 surfNormal, Vector3 surfFwd,
             float spPitch, float spRoll, float basePhase, float spAmp,
-            float topGap, float scale, LayerMask layers, float dt)
+            float topGap, float scale, LayerMask layers, float dt,
+            bool isAirborne = false, bool isStalking = false, float stalkBlend = 0f,
+            float skidBlend = 0f, Vector3 skidDir = default, float chargeCoil = 0f)
         {
             float clampedDt = Mathf.Clamp(dt, 0.001f, 0.08f);
+            spiderSimClock += clampedDt;
             Vector3 nFront = surfNormal.sqrMagnitude > 0.001f ? surfNormal.normalized : Vector3.up;
             Vector3 fFront = ProjectTangent(surfFwd, nFront, Vector3.forward);
             Vector3 rFront = Vector3.Cross(nFront, fFront).normalized;
@@ -601,86 +771,398 @@ namespace YellowBotMenu
             Quaternion frontSurfFrame = Quaternion.LookRotation(fFront, nFront);
             SpiderUpperBodyRot = Quaternion.Normalize(frontSurfFrame * Quaternion.Euler(spPitch, 0f, spRoll));
 
-            if (!spiderFootSmoothInit)
+            Vector3 bodyVel = Vector3.zero;
+            float yawRateDeg = 0f;
+            if (spiderHasPrevFrame)
             {
+                bodyVel = (upperPos - spiderPrevUpperPos) / clampedDt;
+                if (bodyVel.sqrMagnitude > 20f * 20f * scale * scale)
+                    bodyVel = bodyVel.normalized * (20f * scale);
+                Vector3 prevFProj = ProjectTangent(spiderPrevFwd, nFront, fFront);
+                yawRateDeg = Vector3.SignedAngle(prevFProj, fFront, nFront) / clampedDt;
+            }
+            spiderPrevUpperPos = upperPos;
+            spiderPrevFwd = fFront;
+            spiderHasPrevFrame = true;
+
+            // Lock upper & lower spider torsos 1:1 at all times — only the 4 limbs step individually!
+            SpiderBackNormal = nFront;
+            spiderBackForward = fFront;
+            Vector3 legPos = upperPos + SpiderUpperBodyRot * new Vector3(0f, -topGap, 0f);
+            Vector3 nBack = nFront;
+            Vector3 fBack = fFront;
+            Vector3 rBack = rFront;
+
+            float speed = Vector3.ProjectOnPlane(bodyVel, nFront).magnitude;
+            Vector3 planarVel = Vector3.ProjectOnPlane(bodyVel, nFront);
+            float fwdSpeed = Vector3.Dot(planarVel, fFront);
+            float latSpeed = Vector3.Dot(planarVel, rFront);
+            float absLat = Mathf.Abs(latSpeed);
+            float absFwd = Mathf.Abs(fwdSpeed);
+            float crabBlend = speed > 0.35f * scale
+                ? Mathf.Clamp01((absLat - absFwd * 0.45f) / Mathf.Max(0.4f, speed * 0.55f))
+                : 0f;
+            float fwdMove01 = Mathf.Clamp01(fwdSpeed / Mathf.Max(0.5f, 5.5f * scale));
+            float latSpreadF = (Mathf.Lerp(0.44f, 0.52f, stalkBlend) + 0.04f * crabBlend) * scale;
+            float latSpreadB = (Mathf.Lerp(0.44f, 0.52f, stalkBlend) + 0.05f * crabBlend) * scale;
+            float frontRestFwd = Mathf.Lerp(0.44f, 0.50f, stalkBlend) * scale;
+            float backRestFwd = Mathf.Lerp(Mathf.Lerp(-0.18f, 0.04f, fwdMove01), -0.08f, crabBlend) * scale - 0.04f * stalkBlend * scale;
+            float yawLead = Mathf.Clamp(yawRateDeg * 0.0035f, -0.18f, 0.18f) * scale;
+            float leadFactor = Mathf.Lerp(0.14f, 0.17f, crabBlend);
+            Vector3 frontVelLead = Vector3.ClampMagnitude(planarVel * leadFactor, Mathf.Lerp(0.32f, 0.36f, crabBlend) * scale);
+            Vector3 backVelLead = Vector3.ClampMagnitude(Vector3.ProjectOnPlane(bodyVel, nBack) * leadFactor, Mathf.Lerp(0.28f, 0.34f, crabBlend) * scale);
+
+            // Compute 4 ideal world surface targets (FL=0, FR=1, BL=2, BR=3) — coil tighter on pounce wind-up, splay during lunge
+            Vector3[] idealPos = new Vector3[4];
+            Vector3[] idealNorm = new Vector3[4];
+            Vector3[] anchors = { upperPos, upperPos, legPos, legPos };
+            Vector3[] outDirs = { -rFront, rFront, -rBack, rBack };
+            if (spiderPounceState == 2)
+            {
+                // Airborne leaping spider pose: front arms stretched forward, rear legs trailing back
+                SpiderWorldFL = upperPos + (-rFront * (0.40f * scale) + fFront * (0.55f * scale) - nFront * (0.14f * scale));
+                SpiderWorldFR = upperPos + ( rFront * (0.40f * scale) + fFront * (0.55f * scale) - nFront * (0.14f * scale));
+                SpiderWorldBL = legPos   + (-rBack  * (0.44f * scale) - fBack  * (0.38f * scale) - nBack  * (0.16f * scale));
+                SpiderWorldBR = legPos   + ( rBack  * (0.44f * scale) - fBack  * (0.38f * scale) - nBack  * (0.16f * scale));
+                SpiderNormFL = nFront; SpiderNormFR = nFront; SpiderNormBL = nBack; SpiderNormBR = nBack;
+                SpiderLowerBodyRot = Quaternion.Normalize(SpiderUpperBodyRot * Quaternion.Euler(0f, 0f, 180f));
+                SpiderSurfNormal = nFront;
+                HasSpiderSurfaceData = true;
+                return;
+            }
+            if (isAirborne && spiderPounceState == 0)
+            {
+                spiderFootInit = false;
+                SpiderWorldFL = upperPos + (-rFront * (0.42f * scale) + fFront * (0.34f * scale) - nFront * (0.14f * scale));
+                SpiderWorldFR = upperPos + ( rFront * (0.42f * scale) + fFront * (0.34f * scale) - nFront * (0.14f * scale));
+                SpiderWorldBL = legPos   + (-rBack  * (0.44f * scale) - fBack  * (0.12f * scale) - nBack  * (0.16f * scale));
+                SpiderWorldBR = legPos   + ( rBack  * (0.44f * scale) - fBack  * (0.12f * scale) - nBack  * (0.16f * scale));
+                SpiderNormFL = nFront; SpiderNormFR = nFront; SpiderNormBL = nBack; SpiderNormBR = nBack;
+                SpiderLowerBodyRot = Quaternion.Normalize(SpiderUpperBodyRot * Quaternion.Euler(0f, 0f, 180f));
+                SpiderSurfNormal = nFront;
+                HasSpiderSurfaceData = true;
+                return;
+            }
+            if (skidBlend > 0.05f && spiderPounceState == 0)
+            {
+                // Skid-Stop Brake pose: dig all 4 legs wide & forward onto the live surface with rapid scrape vibration
+                Vector3 sDir = ProjectTangent(skidDir.sqrMagnitude > 0.01f ? skidDir : fFront, nFront, fFront);
+                float vib = Mathf.Sin(spiderSimClock * 52f) * 0.015f * skidBlend * scale;
+                Vector3[] skidOffsets =
+                {
+                    -rFront * (0.54f * scale) + sDir * (0.56f * scale) + rFront * vib,
+                     rFront * (0.54f * scale) + sDir * (0.56f * scale) - rFront * vib,
+                    -rBack  * (0.52f * scale) + sDir * (0.06f * scale) - rBack  * vib,
+                     rBack  * (0.52f * scale) + sDir * (0.06f * scale) + rBack  * vib
+                };
+                RaycastSpiderLimbContact(upperPos, sDir, nFront, skidOffsets[0], 0f, scale, layers, true,  out idealPos[0], out idealNorm[0]);
+                RaycastSpiderLimbContact(upperPos, sDir, nFront, skidOffsets[1], 0f, scale, layers, true,  out idealPos[1], out idealNorm[1]);
+                RaycastSpiderLimbContact(legPos,   sDir, nBack,  skidOffsets[2], 0f, scale, layers, false, out idealPos[2], out idealNorm[2]);
+                RaycastSpiderLimbContact(legPos,   sDir, nBack,  skidOffsets[3], 0f, scale, layers, false, out idealPos[3], out idealNorm[3]);
+                float skidAlpha = 1f - Mathf.Exp(-24f * clampedDt);
+                for (int i = 0; i < 4; i++)
+                {
+                    spiderPlantedPos[i] = spiderFootInit ? Vector3.Lerp(spiderPlantedPos[i], idealPos[i], skidAlpha) : idealPos[i];
+                    spiderPlantedNorm[i] = spiderFootInit ? Vector3.Slerp(spiderPlantedNorm[i], idealNorm[i], skidAlpha).normalized : idealNorm[i];
+                    spiderLimbStepping[i] = false;
+                    spiderStepT[i] = 0f;
+                }
+                spiderFootInit = true;
+                SpiderWorldFL = spiderPlantedPos[0];
+                SpiderWorldFR = spiderPlantedPos[1];
+                SpiderWorldBL = spiderPlantedPos[2];
+                SpiderWorldBR = spiderPlantedPos[3];
+                SpiderNormFL = spiderPlantedNorm[0];
+                SpiderNormFR = spiderPlantedNorm[1];
+                SpiderNormBL = spiderPlantedNorm[2];
+                SpiderNormBR = spiderPlantedNorm[3];
                 SpiderBackNormal = nFront;
                 spiderBackForward = fFront;
+                SpiderLowerBodyRot = Quaternion.Normalize(SpiderUpperBodyRot * Quaternion.Euler(0f, 0f, 180f));
+                SpiderSurfNormal = nFront;
+                HasSpiderSurfaceData = true;
+                return;
+            }
+            float pounceCoil = spiderPounceState == 1 ? 0.72f : Mathf.Lerp(1.0f, 0.64f, chargeCoil);
+            float chargeQuiver = chargeCoil > 0.70f ? Mathf.Sin(spiderSimClock * 60f) * 0.012f * ((chargeCoil - 0.70f) / 0.30f) * scale : 0f;
+            Vector3[] baseOffsets =
+            {
+                (-rFront * latSpreadF + fFront * frontRestFwd) * pounceCoil + frontVelLead + (rFront * (yawLead + chargeQuiver)),
+                ( rFront * latSpreadF + fFront * frontRestFwd) * pounceCoil + frontVelLead + (rFront * (yawLead - chargeQuiver)),
+                (-rBack  * latSpreadB + fBack  * backRestFwd)  * pounceCoil + backVelLead  - (rBack  * (yawLead + chargeQuiver)),
+                ( rBack  * latSpreadB + fBack  * backRestFwd)  * pounceCoil + backVelLead  - (rBack  * (yawLead - chargeQuiver))
+            };
+
+            RaycastSpiderLimbContact(upperPos, fFront, nFront, baseOffsets[0], 0f, scale, layers, true,  out idealPos[0], out idealNorm[0]);
+            RaycastSpiderLimbContact(upperPos, fFront, nFront, baseOffsets[1], 0f, scale, layers, true,  out idealPos[1], out idealNorm[1]);
+            RaycastSpiderLimbContact(legPos,   fBack,  nBack,  baseOffsets[2], 0f, scale, layers, false, out idealPos[2], out idealNorm[2]);
+            RaycastSpiderLimbContact(legPos,   fBack,  nBack,  baseOffsets[3], 0f, scale, layers, false, out idealPos[3], out idealNorm[3]);
+
+            if (!spiderFootInit)
+            {
+                spiderFootInit = true;
+                for (int i = 0; i < 4; i++)
+                {
+                    spiderPlantedPos[i] = idealPos[i];
+                    spiderPlantedNorm[i] = idealNorm[i];
+                    spiderLimbStepping[i] = false;
+                    spiderStepT[i] = 0f;
+                    spiderStepStartAt[i] = -10f;
+                    spiderLastStepEndAt[i] = -10f;
+                }
             }
 
-            Vector3 legPos = upperPos + SpiderUpperBodyRot * new Vector3(0f, -topGap, 0f);
-            Vector3 nBack = SpiderBackNormal.sqrMagnitude > 0.001f ? SpiderBackNormal.normalized : nFront;
-            Vector3 fBack = ProjectTangent(spiderBackForward, nBack, fFront);
-            Vector3 rBack = Vector3.Cross(nBack, fBack).normalized;
-
-            // Metachronal 4-limb stepping wave: FL=0.00, BR=0.25, FR=0.50, BL=0.75
-            EvaluateSpiderStep(basePhase + 0.00f, spAmp, 0.22f, 0.18f, 0.18f, 0.08f, out float flFwd, out float flLift, out float flOut);
-            EvaluateSpiderStep(basePhase + 0.50f, spAmp, 0.22f, 0.18f, 0.18f, 0.08f, out float frFwd, out float frLift, out float frOut);
-            EvaluateSpiderStep(basePhase + 0.75f, spAmp, 0.22f, 0.18f, 0.19f, 0.09f, out float blFwd, out float blLift, out float blOut);
-            EvaluateSpiderStep(basePhase + 0.25f, spAmp, 0.22f, 0.18f, 0.19f, 0.09f, out float brFwd, out float brLift, out float brOut);
-
-            RaycastSpiderLimbContact(upperPos, fFront, nFront, -rFront * ((0.44f + flOut) * scale) + fFront * ((0.44f + flFwd) * scale), flLift, scale, layers, true, out Vector3 rawFL, out Vector3 rawNormFL);
-            RaycastSpiderLimbContact(upperPos, fFront, nFront,  rFront * ((0.44f + frOut) * scale) + fFront * ((0.44f + frFwd) * scale), frLift, scale, layers, true, out Vector3 rawFR, out Vector3 rawNormFR);
-            RaycastSpiderLimbContact(legPos,   fBack,  nBack,  -rBack  * ((0.44f + blOut) * scale) - fBack  * ((0.44f - blFwd) * scale), blLift, scale, layers, false, out Vector3 rawBL, out Vector3 rawNormBL);
-            RaycastSpiderLimbContact(legPos,   fBack,  nBack,   rBack  * ((0.44f + brOut) * scale) - fBack  * ((0.44f - brFwd) * scale), brLift, scale, layers, false, out Vector3 rawBR, out Vector3 rawNormBR);
-
-            if (!spiderFootSmoothInit)
+            // Track stationary idle time so stretched feet settle flat on the floor/wall/ceiling
+            bool isStationary = speed < 0.16f * scale && Mathf.Abs(yawRateDeg) < 10f;
+            if (isStationary)
             {
-                spiderFootSmoothInit = true;
-                smoothSpiderFL = rawFL; smoothSpiderFR = rawFR; smoothSpiderBL = rawBL; smoothSpiderBR = rawBR;
-                smoothSpiderNormFL = rawNormFL; smoothSpiderNormFR = rawNormFR; smoothSpiderNormBL = rawNormBL; smoothSpiderNormBR = rawNormBR;
+                if (spiderIdleSince < 0f) spiderIdleSince = spiderSimClock;
             }
             else
             {
-                float alpha = 1f - Mathf.Exp(-24f * clampedDt);
-                smoothSpiderFL = Vector3.Lerp(smoothSpiderFL, rawFL, alpha);
-                smoothSpiderFR = Vector3.Lerp(smoothSpiderFR, rawFR, alpha);
-                smoothSpiderBL = Vector3.Lerp(smoothSpiderBL, rawBL, alpha);
-                smoothSpiderBR = Vector3.Lerp(smoothSpiderBR, rawBR, alpha);
-                smoothSpiderNormFL = Vector3.Slerp(smoothSpiderNormFL, rawNormFL, alpha).normalized;
-                smoothSpiderNormFR = Vector3.Slerp(smoothSpiderNormFR, rawNormFR, alpha).normalized;
-                smoothSpiderNormBL = Vector3.Slerp(smoothSpiderNormBL, rawNormBL, alpha).normalized;
-                smoothSpiderNormBR = Vector3.Slerp(smoothSpiderNormBR, rawNormBR, alpha).normalized;
+                spiderIdleSince = -10f;
             }
+            bool settleMode = isStationary && spiderIdleSince >= 0f && (spiderSimClock - spiderIdleSince) >= 0.07f;
 
-            SpiderWorldFL = smoothSpiderFL;
-            SpiderWorldFR = smoothSpiderFR;
-            SpiderWorldBL = smoothSpiderBL;
-            SpiderWorldBR = smoothSpiderBR;
-            SpiderNormFL = smoothSpiderNormFL;
-            SpiderNormFR = smoothSpiderNormFR;
-            SpiderNormBL = smoothSpiderNormBL;
-            SpiderNormBR = smoothSpiderNormBR;
-
-            // Smoothly tilt rear normal toward front + rear contact average so rear legs stay on floor first, then follow onto walls/ceilings
-            Vector3 oldBackN = nBack;
-            Vector3 rearAvgN = (smoothSpiderNormBL + smoothSpiderNormBR);
-            rearAvgN = rearAvgN.sqrMagnitude > 0.001f ? rearAvgN.normalized : nFront;
-            Vector3 targetBackN = (nFront * 0.55f + rearAvgN * 0.45f);
-            targetBackN = targetBackN.sqrMagnitude > 0.001f ? targetBackN.normalized : nFront;
-            Vector3 newBackN = Vector3.Slerp(oldBackN, targetBackN, 1f - Mathf.Exp(-5.0f * clampedDt)).normalized;
-            Quaternion backNormalDelta = Quaternion.FromToRotation(oldBackN, newBackN);
-            Vector3 rotatedBackFwd = ProjectTangent(backNormalDelta * fBack, newBackN, fFront);
-            Vector3 desiredBackFwd = ProjectTangent(fFront, newBackN, rotatedBackFwd);
-
-            float backAlpha = 1f - Mathf.Exp(-6.5f * clampedDt);
-            Vector3 laggedBackFwd = Vector3.Slerp(rotatedBackFwd, desiredBackFwd, backAlpha).normalized;
-            float signedTurn = Vector3.SignedAngle(desiredBackFwd, laggedBackFwd, newBackN);
-            if (Mathf.Abs(signedTurn) > 42f)
+            // Advance active steps with real-spider alternating diagonal-pair timing (two-stage walk -> Shift sprint speedup)
+            float spWalkNorm = Mathf.Clamp01(speed / Mathf.Max(0.5f, 4.4f * scale));
+            float spSprintNorm = Mathf.Clamp01((speed - 4.4f * scale) / Mathf.Max(0.5f, 4.8f * scale));
+            float stepDur = spSprintNorm > 0f
+                ? Mathf.Lerp(0.175f, 0.095f, spSprintNorm)
+                : Mathf.Lerp(0.22f, 0.175f, spWalkNorm);
+            float diagDelay = stepDur * 0.26f;
+            float groupPause = spSprintNorm > 0f
+                ? Mathf.Lerp(0.022f, 0.004f, spSprintNorm)
+                : Mathf.Lerp(0.045f, 0.022f, spWalkNorm);
+            if (stalkBlend > 0.01f)
             {
-                signedTurn = Mathf.Clamp(signedTurn, -42f, 42f);
-                laggedBackFwd = (Quaternion.AngleAxis(signedTurn, newBackN) * desiredBackFwd).normalized;
+                stepDur = Mathf.Lerp(stepDur, 0.32f, stalkBlend);
+                diagDelay = stepDur * Mathf.Lerp(0.26f, 0.34f, stalkBlend);
+                groupPause = Mathf.Lerp(groupPause, 0.085f, stalkBlend);
             }
-            float normalAngle = Vector3.Angle(nFront, newBackN);
-            if (Mathf.Abs(signedTurn) > 4f || normalAngle > 4f)
+            if (crabBlend > 0.01f && stalkBlend < 0.5f)
             {
-                float stepRate = Mathf.Clamp(Mathf.Max(Mathf.Abs(signedTurn), normalAngle) / 22f, 0.6f, 2.2f);
-                spiderTurnStepPhase = (spiderTurnStepPhase + clampedDt * stepRate) % 1f;
+                stepDur *= Mathf.Lerp(1f, 0.84f, crabBlend);
+                groupPause *= Mathf.Lerp(1f, 0.55f, crabBlend);
+            }
+            float stepTrackRate = Mathf.Lerp(20f, 30f, spSprintNorm);
+            Vector3[] outPos = new Vector3[4];
+            Vector3[] outNorm = new Vector3[4];
+            float hardLeashFront = 0.90f * scale;
+            float hardLeashRear = 0.76f * scale;
+            float followSpeed = speed > 3.2f * scale ? (speed - 3.2f * scale) * 0.45f : 0f;
+            Vector3 planarDir = speed > 0.001f ? planarVel / speed : Vector3.zero;
+            for (int i = 0; i < 4; i++)
+            {
+                // Teleport-only recovery snap
+                if (Vector3.Distance(anchors[i], spiderPlantedPos[i]) > 1.35f * scale)
+                {
+                    spiderPlantedPos[i] = idealPos[i];
+                    spiderPlantedNorm[i] = idealNorm[i];
+                    spiderLimbStepping[i] = false;
+                    spiderStepT[i] = 0f;
+                }
+                // Smooth planted follow-through during fast sprinting (prevents drag without emergency spam)
+                if (followSpeed > 0f && (!spiderLimbStepping[i] || spiderStepT[i] < 0f))
+                {
+                    Vector3 adv = planarDir * (followSpeed * clampedDt);
+                    adv -= spiderPlantedNorm[i] * Vector3.Dot(adv, spiderPlantedNorm[i]);
+                    spiderPlantedPos[i] += adv;
+                }
+                if (spiderLimbStepping[i])
+                {
+                    if (spiderStepT[i] < 0f)
+                    {
+                        // Metachronal front-to-rear delay before lifting the rear diagonal limb
+                        spiderStepT[i] += clampedDt / Mathf.Max(0.085f, spiderStepDur[i]);
+                        spiderStepStart[i] = spiderPlantedPos[i];
+                        spiderStepStartNorm[i] = spiderPlantedNorm[i];
+                        spiderStepTarget[i] = Vector3.Lerp(spiderStepTarget[i], idealPos[i], 1f - Mathf.Exp(-stepTrackRate * clampedDt));
+                        spiderStepTargetNorm[i] = Vector3.Slerp(spiderStepTargetNorm[i], idealNorm[i], 1f - Mathf.Exp(-stepTrackRate * clampedDt)).normalized;
+                        outPos[i] = spiderPlantedPos[i];
+                        outNorm[i] = spiderPlantedNorm[i];
+                    }
+                    else
+                    {
+                        // Keep step target tracking live ideal surface point while stepping
+                        spiderStepTarget[i] = Vector3.Lerp(spiderStepTarget[i], idealPos[i], 1f - Mathf.Exp(-stepTrackRate * clampedDt));
+                        spiderStepTargetNorm[i] = Vector3.Slerp(spiderStepTargetNorm[i], idealNorm[i], 1f - Mathf.Exp(-stepTrackRate * clampedDt)).normalized;
+                        spiderStepT[i] += clampedDt / Mathf.Max(0.085f, spiderStepDur[i]);
+                        if (spiderStepT[i] >= 1f)
+                        {
+                            spiderPlantedPos[i] = spiderStepTarget[i];
+                            spiderPlantedNorm[i] = spiderStepTargetNorm[i];
+                            spiderLimbStepping[i] = false;
+                            spiderStepT[i] = 0f;
+                            spiderLastStepEndAt[i] = spiderSimClock;
+                            outPos[i] = spiderPlantedPos[i];
+                            outNorm[i] = spiderPlantedNorm[i];
+                            if (!settleMode && !isStalking)
+                                EmitSpiderSkitterTap(i < 2, i == 0 || i == 2, 0.09f);
+                        }
+                        else
+                        {
+                            float t = Mathf.Clamp01(spiderStepT[i]);
+                            float u = t * t * (3f - 2f * t);
+                            float tPeak = Mathf.Pow(t, 0.78f);
+                            float arc = Mathf.Pow(Mathf.Sin(tPeak * Mathf.PI), 0.75f);
+                            float splay = Mathf.Sin(t * Mathf.PI) * (0.075f * scale);
+                            Vector3 scissor = crabBlend > 0.1f
+                                ? (i < 2 ? fFront : -fBack) * (Mathf.Sin(t * Mathf.PI) * 0.04f * crabBlend * scale)
+                                : Vector3.zero;
+                            Vector3 stepN = Vector3.Slerp(spiderStepStartNorm[i], spiderStepTargetNorm[i], u).normalized;
+                            outPos[i] = Vector3.Lerp(spiderStepStart[i], spiderStepTarget[i], u) + stepN * (arc * spiderStepLiftMax[i]) + outDirs[i] * splay + scissor;
+                            outNorm[i] = stepN;
+                        }
+                    }
+                }
+                else
+                {
+                    outPos[i] = spiderPlantedPos[i];
+                    outNorm[i] = spiderPlantedNorm[i];
+                }
+                // Prevent rear feet (planted or stepping) from trailing straight behind the hips during forward walk/sprint
+                if (i >= 2)
+                {
+                    float bDist = Vector3.Dot(anchors[i] - outPos[i], fFront);
+                    float maxBehind = (spiderLimbStepping[i] && spiderStepT[i] >= 0f ? 0.34f : 0.32f) * scale;
+                    if (bDist > maxBehind)
+                    {
+                        outPos[i] += fFront * (bDist - maxBehind);
+                    }
+                }
+                // Hard foot leash keeps both planted and stepping limbs within reach during speed bursts/falls
+                float hardLeash = i < 2 ? hardLeashFront : hardLeashRear;
+                Vector3 fromAnchor = outPos[i] - anchors[i];
+                if (fromAnchor.magnitude > hardLeash)
+                {
+                    Vector3 clamped = anchors[i] + fromAnchor.normalized * hardLeash;
+                    if (!spiderLimbStepping[i] || spiderStepT[i] < 0f)
+                    {
+                        Vector3 nP = outNorm[i];
+                        float offPlane = Vector3.Dot(clamped - spiderPlantedPos[i], nP);
+                        Vector3 proj = clamped - nP * offPlane;
+                        Vector3 projFromAnchor = proj - anchors[i];
+                        if (projFromAnchor.magnitude > hardLeash)
+                            outPos[i] = clamped;
+                        else
+                            outPos[i] = proj;
+                    }
+                    else
+                    {
+                        outPos[i] = clamped;
+                    }
+                }
             }
 
-            SpiderBackNormal = newBackN;
-            spiderBackForward = laggedBackFwd;
-            Quaternion backSurfFrame = Quaternion.LookRotation(laggedBackFwd, newBackN);
-            SpiderLowerBodyRot = Quaternion.Normalize(backSurfFrame * Quaternion.Euler(spPitch, 0f, -spRoll * 0.5f) * Quaternion.Euler(0f, 0f, 180f));
+            // Trigger alternating diagonal pairs: Group 0 = (FL=0, BR=3), Group 1 = (FR=1, BL=2)
+            int prefG = spiderNextGroup;
+            int otherG = 1 - prefG;
+            int oF = otherG;
+            int oB = 3 - otherG;
+            bool allIdle = !spiderLimbStepping[0] && !spiderLimbStepping[1] && !spiderLimbStepping[2] && !spiderLimbStepping[3];
+            bool canStartGroup = settleMode
+                ? allIdle
+                : (!spiderLimbStepping[oF] && (!spiderLimbStepping[oB] || spiderStepT[oB] >= 0.85f) && (spiderSimClock - spiderLastGroupAt) >= groupPause);
+
+            if (canStartGroup)
+            {
+                float thresh = settleMode ? (0.065f * scale) : (0.24f * scale);
+                float[] errs =
+                {
+                    Vector3.Distance(spiderPlantedPos[0], idealPos[0]),
+                    Vector3.Distance(spiderPlantedPos[1], idealPos[1]),
+                    Vector3.Distance(spiderPlantedPos[2], idealPos[2]),
+                    Vector3.Distance(spiderPlantedPos[3], idealPos[3])
+                };
+                float bDist2 = Vector3.Dot(anchors[2] - spiderPlantedPos[2], fFront);
+                float bDist3 = Vector3.Dot(anchors[3] - spiderPlantedPos[3], fFront);
+                bool needG0 = errs[0] >= thresh || errs[3] >= thresh || bDist3 > 0.28f * scale;
+                bool needG1 = errs[1] >= thresh || errs[2] >= thresh || bDist2 > 0.28f * scale;
+                bool prefNeeds = prefG == 0 ? needG0 : needG1;
+                bool otherNeeds = otherG == 0 ? needG0 : needG1;
+                bool prefIdle = !spiderLimbStepping[prefG] && !spiderLimbStepping[3 - prefG];
+                bool otherIdle = !spiderLimbStepping[oF] && !spiderLimbStepping[oB];
+
+                int chosenG = -1;
+                if (prefNeeds && prefIdle) chosenG = prefG;
+                else if (otherNeeds && otherIdle && allIdle) chosenG = otherG;
+
+                if (chosenG >= 0)
+                {
+                    int fIdx = chosenG;
+                    int bIdx = 3 - chosenG;
+                    float dur = settleMode ? 0.19f : stepDur;
+                    bool stepF = !settleMode || errs[fIdx] >= thresh;
+                    bool stepB = !settleMode || errs[bIdx] >= thresh;
+                    float liftMin = Mathf.Lerp(0.14f, 0.11f, crabBlend);
+                    float liftMax = Mathf.Lerp(0.24f, 0.19f, crabBlend);
+                    if (stepF)
+                    {
+                        float distF = Vector3.Distance(spiderPlantedPos[fIdx], idealPos[fIdx]);
+                        spiderLimbStepping[fIdx] = true;
+                        spiderStepT[fIdx] = 0f;
+                        spiderStepStart[fIdx] = outPos[fIdx];
+                        spiderStepStartNorm[fIdx] = outNorm[fIdx];
+                        spiderStepTarget[fIdx] = idealPos[fIdx];
+                        spiderStepTargetNorm[fIdx] = idealNorm[fIdx];
+                        spiderStepDur[fIdx] = dur;
+                        spiderStepStartAt[fIdx] = spiderSimClock;
+                        float rawLiftF = Mathf.Clamp(liftMin + distF * 0.30f, liftMin, liftMax) * scale;
+                        spiderStepLiftMax[fIdx] = Mathf.Lerp(rawLiftF, 0.13f * scale, stalkBlend * 0.5f);
+                    }
+                    if (stepB)
+                    {
+                        float distB = Vector3.Distance(spiderPlantedPos[bIdx], idealPos[bIdx]);
+                        spiderLimbStepping[bIdx] = true;
+                        spiderStepT[bIdx] = stepF ? -(diagDelay / dur) : 0f;
+                        spiderStepStart[bIdx] = outPos[bIdx];
+                        spiderStepStartNorm[bIdx] = outNorm[bIdx];
+                        spiderStepTarget[bIdx] = idealPos[bIdx];
+                        spiderStepTargetNorm[bIdx] = idealNorm[bIdx];
+                        spiderStepDur[bIdx] = dur;
+                        spiderStepStartAt[bIdx] = spiderSimClock;
+                        float rawLiftB = Mathf.Clamp(liftMin + distB * 0.30f, liftMin, liftMax) * scale;
+                        spiderStepLiftMax[bIdx] = Mathf.Lerp(rawLiftB, 0.13f * scale, stalkBlend * 0.5f);
+                    }
+                    spiderNextGroup = 1 - chosenG;
+                    spiderLastGroupAt = spiderSimClock;
+                }
+            }
+
+            // Blend smoothly between standing rest limbs (spEase=0) and spider surface contacts (spEase=1)
+            float spEase = spiderTransitionBlend * spiderTransitionBlend * (3f - 2f * spiderTransitionBlend);
+            if (spEase < 0.999f)
+            {
+                Vector3 standFL = upperPos + SpiderUpperBodyRot * (new Vector3(-0.38f, -0.70f, 0.11f) * scale);
+                Vector3 standFR = upperPos + SpiderUpperBodyRot * (new Vector3( 0.38f, -0.70f, 0.11f) * scale);
+                Vector3 standBL = legPos   + SpiderLowerBodyRot * (new Vector3( 0.115f, 0.80f, 0.02f) * scale);
+                Vector3 standBR = legPos   + SpiderLowerBodyRot * (new Vector3(-0.115f, 0.80f, 0.02f) * scale);
+                Vector3 frontSweep = fFront * (Mathf.Sin(spEase * Mathf.PI) * 0.12f * scale);
+                outPos[0] = Vector3.Lerp(standFL, outPos[0], spEase) + frontSweep;
+                outPos[1] = Vector3.Lerp(standFR, outPos[1], spEase) + frontSweep;
+                outPos[2] = Vector3.Lerp(standBL, outPos[2], spEase);
+                outPos[3] = Vector3.Lerp(standBR, outPos[3], spEase);
+            }
+            if (isSpiderMode && !spiderEntryTapPlayed && spEase >= 0.85f)
+            {
+                spiderEntryTapPlayed = true;
+                EmitSpiderSkitterTap(true, true, 0.10f);
+            }
+
+            SpiderWorldFL = outPos[0];
+            SpiderWorldFR = outPos[1];
+            SpiderWorldBL = outPos[2];
+            SpiderWorldBR = outPos[3];
+            SpiderNormFL = outNorm[0];
+            SpiderNormFR = outNorm[1];
+            SpiderNormBL = outNorm[2];
+            SpiderNormBR = outNorm[3];
+
+            // Weld lower body rotation 1:1 to upper body (zero twist/lag between torsos)
+            SpiderBackNormal = nFront;
+            spiderBackForward = fFront;
+            SpiderLowerBodyRot = Quaternion.Normalize(SpiderUpperBodyRot * Quaternion.Euler(0f, 0f, 180f));
             SpiderSurfNormal = nFront;
             HasSpiderSurfaceData = true;
         }
@@ -691,7 +1173,13 @@ namespace YellowBotMenu
             spiderTimer = 0f;
             hasSpiderLegYaw = false;
             spiderTurnStepPhase = 0f;
-            ResetSpiderSurfaceState();
+            spiderPounceState = 0;
+            spiderPounceTimer = 0f;
+            spiderWaitForNormalGround = false;
+            spiderJumpCharging = false;
+            spiderJumpChargeTime = 0f;
+            spiderPendingJumpCharge = 0f;
+            spiderJumpChargeReadyPlayed = false;
             if (isSpiderMode)
             {
                 isSitting = false;
@@ -701,10 +1189,20 @@ namespace YellowBotMenu
                 isFlipping = false;
                 CurrentFlipPitchDeg = 0f;
                 CurrentFlipRollDeg = 0f;
+                spiderEntryTapPlayed = false;
+                // Keep spiderTransitionBlend so re-entering mid-exit reverses smoothly; only reset feet from standing
+                if (spiderTransitionBlend < 0.05f)
+                    spiderFootInit = false;
             }
             else
             {
-                ResetLocalHeadRigRotation();
+                // Capture current crawl normal and unwind smoothly 1 -> 0 instead of popping upright
+                spiderExitStartNorm = SpiderSurfNormal.sqrMagnitude > 0.001f ? SpiderSurfNormal.normalized : Vector3.up;
+                if (spiderTransitionBlend <= 0.001f)
+                {
+                    ResetSpiderSurfaceState();
+                    ResetLocalHeadRigRotation();
+                }
             }
             (console ?? ActiveConsole)?.ShowToast(isSpiderMode ? $"Spider Mode ON ({BananaKeybinds.GetDisplayLabel(BindAction.WalkSimSpider)})" : "Spider Mode OFF", 1.8f);
         }
@@ -1970,6 +2468,8 @@ namespace YellowBotMenu
             {
                 if (BananaKeybinds.IsDown(BindAction.WalkSimSpider))
                     ToggleSpiderMode();
+                if (isSpiderMode && BananaKeybinds.IsDown(BindAction.WalkSimSpiderPounce))
+                    TriggerSpiderPounce();
             }
             else if (!spiderContext && isSpiderMode)
             {
@@ -2048,11 +2548,22 @@ namespace YellowBotMenu
             {
                 TickWalkSim(suppressKeyboard, unlockMouse, now);
             }
-            else if (isSpiderMode)
+            else if (isSpiderMode || spiderTransitionBlend > 0.001f)
             {
                 float sDt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f);
                 spiderTimer += sDt;
-                float sPitch = Mathf.Lerp(0f, 76f, Mathf.Clamp01(spiderTimer / 0.16f));
+                spiderTransitionBlend = Mathf.MoveTowards(spiderTransitionBlend, isSpiderMode ? 1f : 0f, sDt / (isSpiderMode ? 0.28f : 0.26f));
+                if (!isSpiderMode && spiderTransitionBlend <= 0.001f)
+                {
+                    ResetSpiderSurfaceState();
+                    ResetLocalHeadRigRotation();
+                    CurrentBodyPitchDeg = 0f;
+                    CurrentBodyRollDeg = 0f;
+                    CurrentAnimState = WalkSimAnimState.Off;
+                    return;
+                }
+                float spEase = spiderTransitionBlend * spiderTransitionBlend * (3f - 2f * spiderTransitionBlend);
+                float sPitch = 76f * spEase;
                 float yawDelta = 0f;
                 VRRig lr = VRRig.LocalRig;
                 Vector3 lf = Vector3.forward;
@@ -2062,22 +2573,23 @@ namespace YellowBotMenu
                     UpdateSpiderLegYawLag(Mathf.Atan2(lf.x, lf.z) * Mathf.Rad2Deg, sDt, out yawDelta);
                 }
                 CurrentBodyPitchDeg = sPitch;
-                CurrentBodyRollDeg = spiderTimer >= 0.16f
-                    ? (Mathf.Sin(CurrentWalkPhase * Mathf.PI * 2f) * 5.5f + Mathf.Clamp(yawDelta * 0.14f, -6f, 6f))
+                CurrentBodyRollDeg = spEase >= 0.85f
+                    ? (Mathf.Sin(CurrentWalkPhase * Mathf.PI * 2f) * 5.5f * spEase + Mathf.Clamp(yawDelta * 0.14f, -6f, 6f) * spEase)
                     : 0f;
                 CurrentWalkPhase = (CurrentWalkPhase + sDt * 1.9f) % 1f;
                 CurrentWalkCycleSpeed = 1.9f;
-                CurrentHorizSpeedNorm = spiderTimer >= 0.16f ? 0.85f : 0.35f;
+                CurrentHorizSpeedNorm = 0.85f * spEase;
                 CurrentAnimState = WalkSimAnimState.Spider;
 
-                if (SpiderWallClimbEnabled && lr != null)
+                if (lr != null)
                 {
                     var pl = GTPlayer.Instance;
                     float sc = pl != null ? Mathf.Max(0.25f, pl.scale) : 1f;
                     LayerMask lm = pl != null ? pl.locomotionEnabledLayers : (LayerMask)(~0);
                     float gap = Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f) * sc;
-                    UpdateSpiderSurfaceFrameAndFeet(lr.transform.position, Vector3.up, lf, sPitch, CurrentBodyRollDeg,
-                        CurrentWalkPhase + spiderTurnStepPhase, 0.85f, gap, sc, lm, sDt);
+                    Vector3 spOrigin = IsPuppetRideActive ? GetPuppetPilotPosition() : lr.transform.position;
+                    UpdateSpiderSurfaceFrameAndFeet(spOrigin, Vector3.up, lf, sPitch, CurrentBodyRollDeg,
+                        CurrentWalkPhase + spiderTurnStepPhase, 0.85f * spEase, gap, sc, lm, sDt);
                 }
                 else
                 {
@@ -2170,8 +2682,16 @@ namespace YellowBotMenu
                 }
                 catch { prevVrJumpBtn = false; }
             }
-            if (jumpPressed)
-                jumpBufferUntil = now + 0.14f;
+            bool jumpHeld = false;
+            if (!suppressKeyboard)
+            {
+                if (kb != null && kb.spaceKey.isPressed) jumpHeld = true;
+                try { if (Input.GetKey(KeyCode.Space)) jumpHeld = true; } catch { }
+                try { if (ControllerInputPoller.instance != null && ControllerInputPoller.instance.rightControllerPrimaryButton) jumpHeld = true; } catch { }
+            }
+            if ((!isSpiderMode || isFlying || spiderPounceState != 0) &&
+                (jumpPressed || (jumpHeld && isGrounded && now >= nextJumpAt)))
+                jumpBufferUntil = now + 0.16f;
 
             // Gesture & pose hotkeys (suppressed when typing, menu/wheel open, Alt or Ctrl held)
             if (hotkeyOk)
@@ -2341,7 +2861,7 @@ namespace YellowBotMenu
 
             // Baseball Slide trigger: Left Shift + Left Ctrl while moving fast
             float curHorizSpeed = horizVelocity.magnitude;
-            if (!isSliding && isGrounded && !isFlying && keyShift && keyCtrl && now >= slideCooldownUntil && (hasMoveInput || curHorizSpeed >= 2.2f * speedMult))
+            if (!isSliding && isGrounded && !isFlying && !isSpiderMode && keyShift && keyCtrl && now >= slideCooldownUntil && (hasMoveInput || curHorizSpeed >= 2.2f * speedMult))
             {
                 isSliding = true;
                 slideTimer = 1.15f;
@@ -2352,18 +2872,100 @@ namespace YellowBotMenu
                 if (FootstepSfxEnabled) PlayLocalFootTap(slideLeftLead, 0.25f);
             }
 
-            // Buffered Jump with Coyote Time + Slide-Jump boost
+            // Advance smoothstep spider transition blend (entering 0.28s, exiting 0.26s)
+            if (isSpiderMode && !isFlying)
+                spiderTransitionBlend = Mathf.MoveTowards(spiderTransitionBlend, 1f, dt / 0.28f);
+            else if (spiderTransitionBlend > 0f)
+                spiderTransitionBlend = Mathf.MoveTowards(spiderTransitionBlend, 0f, dt / 0.26f);
+            bool spiderExiting = !isSpiderMode && spiderTransitionBlend > 0.001f;
+            bool spiderActive = isSpiderMode || spiderExiting;
+            float spEaseNow = spiderTransitionBlend * spiderTransitionBlend * (3f - 2f * spiderTransitionBlend);
+            bool spiderStalking = isSpiderMode && !isFlying && keyCtrl && !keyShift && spiderPounceState == 0;
+            spiderStalkBlend = Mathf.Lerp(spiderStalkBlend, spiderStalking ? 1f : 0f, 1f - Mathf.Exp(-12f * dt));
+            // Charged Jumping-Spider Super-Leap: tap Space for normal hop, hold Space to coil tight and launch high
+            if (isSpiderMode && !isFlying && spiderPounceState == 0)
+            {
+                bool canChargeHere = isGrounded || (now - lastGroundedAt) <= 0.18f ||
+                                     (SpiderWallClimbEnabled && SpiderSurfNormal.sqrMagnitude > 0.001f && SpiderSurfNormal.y < 0.72f);
+                if (!spiderJumpCharging)
+                {
+                    if (jumpPressed)
+                    {
+                        if (canChargeHere)
+                        {
+                            spiderJumpCharging = true;
+                            spiderJumpChargeTime = 0f;
+                            spiderPendingJumpCharge = 0f;
+                            spiderJumpChargeReadyPlayed = false;
+                        }
+                        else
+                        {
+                            jumpBufferUntil = now + 0.16f;
+                            spiderPendingJumpCharge = 0f;
+                        }
+                    }
+                }
+                else if (jumpHeld && canChargeHere)
+                {
+                    spiderJumpChargeTime += dt;
+                    float chNow = Mathf.Clamp01((spiderJumpChargeTime - 0.14f) / 0.51f);
+                    if (chNow >= 0.85f && !spiderJumpChargeReadyPlayed)
+                    {
+                        spiderJumpChargeReadyPlayed = true;
+                        if (!spiderStalking)
+                            EmitSpiderSkitterTap(true, false, 0.08f);
+                    }
+                }
+                else
+                {
+                    spiderPendingJumpCharge = Mathf.Clamp01((spiderJumpChargeTime - 0.14f) / 0.51f);
+                    spiderJumpCharging = false;
+                    spiderJumpChargeTime = 0f;
+                    spiderJumpChargeReadyPlayed = false;
+                    jumpBufferUntil = now + 0.16f;
+                }
+            }
+            else if (spiderJumpCharging)
+            {
+                spiderJumpCharging = false;
+                spiderJumpChargeTime = 0f;
+                spiderPendingJumpCharge = 0f;
+                spiderJumpChargeReadyPlayed = false;
+            }
+            float spiderChargeCoil = spiderJumpCharging ? Mathf.Clamp01((spiderJumpChargeTime - 0.10f) / 0.55f) : 0f;
+            if (!spiderActive && HasSpiderSurfaceData)
+            {
+                ResetSpiderSurfaceState();
+                ResetLocalHeadRigRotation();
+            }
+
+            // Buffered Jump with Coyote Time + Slide-Jump boost (Spider Wall-Climb handles Space directly below)
+            bool spiderClimbHandlesJump = spiderActive && SpiderWallClimbEnabled && !isFlying;
             bool canCoyoteJump = (now - lastGroundedAt) <= 0.15f;
-            if (now <= jumpBufferUntil && now >= nextJumpAt && (isGrounded || canCoyoteJump || isFlying || isSliding))
+            if (!spiderClimbHandlesJump && now <= jumpBufferUntil && now >= nextJumpAt && (isGrounded || canCoyoteJump || isFlying || isSliding))
             {
                 jumpBufferUntil = -10f;
                 nextJumpAt = now + 0.28f;
                 jumpLockoutUntil = now + 0.14f;
                 jumpTakeoffAt = now;
                 landingSquashTimer = 0f;
-                verticalVelocity = (keyCtrl && !isSliding ? 8.3f : 7.8f) * scale;
+                float chFloor = isSpiderMode ? spiderPendingJumpCharge : 0f;
+                spiderPendingJumpCharge = 0f;
+                verticalVelocity = (isSpiderMode ? Mathf.Lerp(7.8f, 15.2f, chFloor) : (keyCtrl && !isSliding ? 8.3f : 7.8f)) * scale;
                 isGrounded = false;
                 isFlying = false;
+                if (isSpiderMode)
+                {
+                    if (chFloor >= 0.15f)
+                    {
+                        Vector3 boostDir = hasMoveInput ? inputDir : fwd;
+                        horizVelocity += boostDir * (Mathf.Lerp(0f, 3.8f, chFloor) * scale);
+                        if (!spiderStalking)
+                            EmitSpiderSkitterTap(true, true, 0.14f);
+                    }
+                    rb.transform.position += Vector3.up * (0.08f * scale);
+                    spiderFootInit = false;
+                }
                 if (isSliding)
                 {
                     isSliding = false;
@@ -2376,7 +2978,7 @@ namespace YellowBotMenu
             // Mid-air 360° flip (X key while airborne, or second Space tap within 0.36s of jump takeoff)
             bool xFlipPressed = hotkeyOk && BananaKeybinds.IsDown(BindAction.WalkSimFlip);
             bool airDoubleSpace = jumpPressed && !isGrounded && !isFlying && (now - jumpTakeoffAt) >= 0.08f && (now - jumpTakeoffAt) <= 0.36f;
-            if (!isFlipping && !isGrounded && !isFlying && (xFlipPressed || airDoubleSpace))
+            if (!isFlipping && !isGrounded && !isFlying && !spiderClimbHandlesJump && (xFlipPressed || airDoubleSpace))
             {
                 isFlipping = true;
                 flipTimer = 0f;
@@ -2468,14 +3070,59 @@ namespace YellowBotMenu
                     slideCooldownUntil = now + 0.42f;
                 }
             }
-            else if (isSpiderMode)
+            else if (spiderActive)
             {
-                float spPitch = Mathf.Lerp(0f, 76f, Mathf.Clamp01(spiderTimer / 0.16f));
                 float curYaw = Mathf.Atan2(fwd.x, fwd.z) * Mathf.Rad2Deg;
                 UpdateSpiderLegYawLag(curYaw, dt, out float spYawDelta);
-                if (hasMoveInput)
+                if (isGrounded && keyShift && horizVelocity.magnitude >= 6.8f * speedMult * scale)
                 {
-                    float spSpd = (keyShift ? 11.2f : 7.4f) * speedMult * scale;
+                    spiderFastSprintTimer = 0.22f;
+                    spiderLastFastDir = horizVelocity.normalized;
+                    spiderLastFastSpeed = horizVelocity.magnitude;
+                }
+                else
+                {
+                    spiderFastSprintTimer = Mathf.Max(0f, spiderFastSprintTimer - dt);
+                }
+
+                bool brakeTriggerF = isGrounded && spiderSkidTimer <= 0f && spiderFastSprintTimer > 0f && !spiderStalking &&
+                                     (!hasMoveInput || Vector3.Dot(inputDir, spiderLastFastDir) < -0.50f || keyCtrl);
+                if (brakeTriggerF)
+                {
+                    spiderSkidTimer = 0.36f;
+                    spiderSkidDir = spiderLastFastDir;
+                    spiderSkidSpeed = spiderLastFastSpeed;
+                    spiderFastSprintTimer = 0f;
+                    nextSpiderSkidTapAt = now;
+                }
+
+                if (spiderSkidTimer > 0f)
+                {
+                    if (!isGrounded || (keyShift && hasMoveInput && Vector3.Dot(inputDir, spiderSkidDir) > 0.5f))
+                    {
+                        spiderSkidTimer = 0f;
+                        spiderFootInit = false;
+                    }
+                    else
+                    {
+                        spiderSkidSpeed = Mathf.Max(0f, spiderSkidSpeed - 21.5f * scale * dt);
+                        horizVelocity = spiderSkidDir * spiderSkidSpeed;
+                        spiderSkidTimer -= dt;
+                        if (now >= nextSpiderSkidTapAt && spiderSkidSpeed > 1.2f * scale)
+                        {
+                            nextSpiderSkidTapAt = now + 0.09f;
+                            EmitSpiderSkitterTap(true, (Time.frameCount & 1) == 0, 0.11f);
+                        }
+                        if (spiderSkidTimer <= 0f || spiderSkidSpeed < 0.7f * scale)
+                        {
+                            spiderSkidTimer = 0f;
+                            spiderFootInit = false;
+                        }
+                    }
+                }
+                else if (hasMoveInput)
+                {
+                    float spSpd = (keyShift ? 9.2f : (spiderStalking ? 1.8f : 4.4f)) * Mathf.Lerp(1f, 0.28f, spiderChargeCoil) * speedMult * scale;
                     Vector3 desired = inputDir * spSpd;
                     float accel = isGrounded ? 18f : 9f;
                     horizVelocity = Vector3.Lerp(horizVelocity, desired, 1f - Mathf.Exp(-accel * dt));
@@ -2484,10 +3131,14 @@ namespace YellowBotMenu
                 {
                     horizVelocity = Vector3.Lerp(horizVelocity, Vector3.zero, 1f - Mathf.Exp(-14f * dt));
                 }
+                float skidBlendF = Mathf.Clamp01(spiderSkidTimer / 0.36f);
+                float spPitch = (Mathf.Lerp(76f, 82f, spiderStalkBlend) - 12f * skidBlendF + 8f * spiderChargeCoil) * spEaseNow;
                 float spMoveAmp = Mathf.Clamp01(Mathf.Max(hasMoveInput || horizVelocity.magnitude > 0.2f * scale ? 1f : 0f, Mathf.Abs(spYawDelta) / 24f));
                 targetBodyPitchDeg = spPitch;
-                targetBodyRollDeg = spiderTimer >= 0.16f
-                    ? (Mathf.Sin(walkPhase * Mathf.PI * 2f) * 5.5f * spMoveAmp + Mathf.Clamp(spYawDelta * 0.14f, -6f, 6f))
+                float strafeMoveX = Vector3.Dot(inputDir, right);
+                float crabLean = (Mathf.Abs(strafeMoveX) > 0.2f ? -strafeMoveX * 7.5f : 0f) * spEaseNow;
+                targetBodyRollDeg = spEaseNow >= 0.85f && skidBlendF < 0.05f
+                    ? (Mathf.Sin(walkPhase * Mathf.PI * 2f) * (spiderStalking ? 2.5f : 5.5f) * spMoveAmp * spEaseNow + Mathf.Clamp(spYawDelta * 0.14f, -6f, 6f) * spEaseNow + crabLean)
                     : 0f;
             }
             else if (hasMoveInput)
@@ -2541,27 +3192,251 @@ namespace YellowBotMenu
                 }
             }
 
-            bool useSpiderWallClimb = isSpiderMode && SpiderWallClimbEnabled && !isFlying;
-            if (!useSpiderWallClimb && HasSpiderSurfaceData)
+            bool useSpiderWallClimb = spiderActive && SpiderWallClimbEnabled && !isFlying;
+            if ((!spiderActive || isFlying) && HasSpiderSurfaceData)
                 ResetSpiderSurfaceState();
+
+            if (useSpiderWallClimb && spiderPounceState != 0 && now <= jumpBufferUntil && now >= nextJumpAt)
+            {
+                spiderPounceState = 0;
+                spiderPounceTimer = 0f;
+            }
+            if (isSpiderMode && !isFlying && spiderPounceState != 0)
+            {
+                Vector3 curPosW = rb.transform.position;
+                Vector3 bodyOffP = bodyPos - curPosW;
+                Vector3 curNormP = SpiderSurfNormal.sqrMagnitude > 0.001f ? SpiderSurfNormal.normalized : Vector3.up;
+                spiderPounceTimer += dt;
+                float pHeight = spiderPounceState == 1 ? (0.34f * scale) : (0.54f * scale);
+                float pPitch = spiderPounceState == 1 ? 84f : 76f;
+
+                if (spiderPounceState == 1)
+                {
+                    spiderSurfVelocity = Vector3.Lerp(spiderSurfVelocity, Vector3.zero, 1f - Mathf.Exp(-18f * dt));
+                    horizVelocity = Vector3.zero;
+                    verticalVelocity = 0f;
+                    if (useSpiderWallClimb && Physics.Raycast(bodyPos + curNormP * (0.35f * scale), -curNormP, out RaycastHit coilHit, 1.3f * scale, layers, QueryTriggerInteraction.Ignore))
+                    {
+                        Vector3 snapC = coilHit.point + curNormP * pHeight;
+                        bodyPos = Vector3.Lerp(bodyPos, snapC, 1f - Mathf.Exp(-18f * dt));
+                        rb.transform.position = bodyPos - bodyOffP;
+                    }
+                    else if (hitGround)
+                    {
+                        Vector3 snapC = new Vector3(bodyPos.x, groundHit.point.y + pHeight, bodyPos.z);
+                        bodyPos = Vector3.Lerp(bodyPos, snapC, 1f - Mathf.Exp(-18f * dt));
+                        rb.transform.position = bodyPos - bodyOffP;
+                    }
+                    if (spiderPounceTimer >= 0.14f)
+                    {
+                        spiderPounceState = 2;
+                        spiderPounceTimer = 0f;
+                        isGrounded = false;
+                        spiderWaitForNormalGround = false;
+                        spiderPounceAimDir = (refTf != null && refTf.forward.sqrMagnitude > 0.01f) ? refTf.forward.normalized : fwd;
+                        spiderPounceVel = spiderPounceAimDir * (13.2f * scale) + Vector3.up * (3.2f * scale) + (useSpiderWallClimb ? curNormP * (2.4f * scale) : Vector3.zero);
+                        spiderSurfVelocity = spiderPounceVel;
+                        verticalVelocity = spiderPounceVel.y;
+                        EmitSpiderSkitterTap(true, false, 0.12f);
+                    }
+                }
+                else
+                {
+                    spiderPounceVel.y = Mathf.Max(-26f * scale, spiderPounceVel.y - 16.5f * scale * dt);
+                    Vector3 pDelta = spiderPounceVel * dt;
+                    float pDist = pDelta.magnitude;
+                    bool stuck = false;
+                    RaycastHit pHit = default;
+                    if (spiderPounceTimer >= 0.05f && pDist > 0.001f &&
+                        Physics.SphereCast(bodyPos, 0.22f * scale, pDelta / pDist, out pHit, pDist + 0.10f * scale, layers, QueryTriggerInteraction.Ignore))
+                    {
+                        if (useSpiderWallClimb || pHit.normal.y >= 0.70f)
+                        {
+                            stuck = true;
+                        }
+                        else
+                        {
+                            spiderPounceVel = Vector3.ProjectOnPlane(spiderPounceVel, pHit.normal);
+                            pDelta = spiderPounceVel * dt;
+                        }
+                    }
+                    if (!stuck && spiderPounceTimer >= 0.05f && spiderPounceVel.y <= 0f &&
+                        Physics.Raycast(bodyPos + Vector3.up * (0.35f * scale), Vector3.down, out RaycastHit pFloor, 0.85f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                        pFloor.normal.y >= 0.70f)
+                    {
+                        pHit = pFloor;
+                        stuck = true;
+                    }
+
+                    if (stuck)
+                    {
+                        Vector3 newN = pHit.normal.normalized;
+                        SpiderSurfNormal = newN;
+                        SpiderBackNormal = newN;
+                        curNormP = newN;
+                        spiderSurfForward = ProjectTangent(spiderPounceAimDir, newN, fwd);
+                        spiderBackForward = spiderSurfForward;
+                        bodyPos = pHit.point + newN * (0.54f * scale);
+                        rb.transform.position = bodyPos - bodyOffP;
+                        spiderSurfVelocity = Vector3.zero;
+                        horizVelocity = Vector3.zero;
+                        verticalVelocity = 0f;
+                        isGrounded = true;
+                        lastGroundedAt = now;
+                        spiderWaitForNormalGround = false;
+                        spiderFootInit = false;
+                        spiderPounceState = 0;
+                        spiderPounceTimer = 0f;
+                        EmitSpiderSkitterTap(true, true, 0.14f);
+                        nextSpiderSkitterAt = -10f;
+                        EmitSpiderSkitterTap(false, false, 0.12f);
+                    }
+                    else
+                    {
+                        bodyPos += pDelta;
+                        rb.transform.position = bodyPos - bodyOffP;
+                        spiderSurfVelocity = spiderPounceVel;
+                        horizVelocity = new Vector3(spiderPounceVel.x, 0f, spiderPounceVel.z);
+                        verticalVelocity = spiderPounceVel.y;
+                        spiderSurfForward = ProjectTangent(spiderPounceAimDir, curNormP, fwd);
+                        if (spiderPounceTimer >= 1.10f)
+                        {
+                            spiderPounceState = 0;
+                            spiderPounceTimer = 0f;
+                        }
+                    }
+                }
+
+                CurrentBodyPitchDeg = pPitch;
+                CurrentBodyRollDeg = 0f;
+                CurrentAnimState = WalkSimAnimState.Spider;
+                currentHeightOffset = pHeight;
+                rb.linearVelocity = Vector3.zero;
+                Vector3 pOrigin = IsPuppetRideActive ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
+                float pGap = Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f) * scale;
+                UpdateSpiderSurfaceFrameAndFeet(pOrigin, curNormP, spiderSurfForward, CurrentBodyPitchDeg, CurrentBodyRollDeg,
+                    walkPhase + spiderTurnStepPhase, 0.8f, pGap, scale, layers, dt);
+                if (usingBotLegs)
+                    AnimateUpperArmsForBotLegs(refTf, spiderSurfForward, Vector3.Cross(curNormP, spiderSurfForward).normalized, scale, false, false, false, dt, now);
+                else
+                    AnimateFeet(refTf, spiderSurfForward, Vector3.Cross(curNormP, spiderSurfForward).normalized, layers, scale, false, false, false, dt, now);
+                return;
+            }
 
             if (useSpiderWallClimb)
             {
-                float spPitch = Mathf.Lerp(0f, 76f, Mathf.Clamp01(spiderTimer / 0.16f));
-                float spHeight = Mathf.Lerp(standHeight, 0.54f * scale, Mathf.Clamp01(spiderTimer / 0.18f));
+                float spPitch = Mathf.Lerp(76f, 82f, spiderStalkBlend) * spEaseNow;
+                float spHeight = Mathf.Lerp(standHeight, Mathf.Lerp(0.54f, 0.37f, spiderStalkBlend) * scale, spEaseNow);
                 Vector3 curPosW = rb.transform.position;
                 Vector3 bodyOff = bodyPos - curPosW;
 
-                // Jump detaches cleanly from walls, slopes, and ceilings
-                if (now <= jumpBufferUntil && now >= nextJumpAt && (isGrounded || (now - lastGroundedAt) <= 0.15f))
+                // Smoothly unwind from wall/ceiling back to upright standing when exiting Spider Mode
+                if (spiderExiting)
                 {
+                    if (now <= jumpBufferUntil && now >= nextJumpAt)
+                    {
+                        spiderTransitionBlend = 0f;
+                        ResetSpiderSurfaceState();
+                        ResetLocalHeadRigRotation();
+                    }
+                    else
+                    {
+                        Vector3 exitNorm = Vector3.Slerp(Vector3.up, spiderExitStartNorm, spEaseNow).normalized;
+                        Vector3 exitFwd = ProjectTangent(fwd, exitNorm, Vector3.forward);
+                        Vector3 nextExitPos = bodyPos;
+                        if (spiderExitStartNorm.y < 0.70f)
+                        {
+                            Vector3 pushH = new Vector3(spiderExitStartNorm.x, 0f, spiderExitStartNorm.z);
+                            if (pushH.sqrMagnitude > 0.01f)
+                                nextExitPos += pushH.normalized * (0.65f * scale * dt);
+                        }
+                        if (hitGround && spEaseNow < 0.75f)
+                        {
+                            float targetY = groundHit.point.y + spHeight;
+                            nextExitPos.y = Mathf.Lerp(nextExitPos.y, targetY, 1f - Mathf.Exp(-14f * dt));
+                        }
+                        else if (spiderExitStartNorm.y < 0.35f && spEaseNow < 0.50f)
+                        {
+                            verticalVelocity = Mathf.Max(-20f * scale, verticalVelocity - 16f * scale * dt);
+                            nextExitPos.y += verticalVelocity * dt;
+                        }
+                        rb.transform.position = nextExitPos - bodyOff;
+                        bodyPos = nextExitPos;
+                        CurrentBodyPitchDeg = spPitch;
+                        CurrentBodyRollDeg = 0f;
+                        CurrentAnimState = WalkSimAnimState.Spider;
+                        currentHeightOffset = spHeight;
+                        rb.linearVelocity = Vector3.zero;
+                        Vector3 exitOrigin = IsPuppetRideActive ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
+                        float exitGap = Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f) * scale;
+                        UpdateSpiderSurfaceFrameAndFeet(exitOrigin, exitNorm, exitFwd, CurrentBodyPitchDeg, 0f,
+                            walkPhase + spiderTurnStepPhase, 0f, exitGap, scale, layers, dt);
+                        if (usingBotLegs)
+                            AnimateUpperArmsForBotLegs(refTf, exitFwd, Vector3.Cross(exitNorm, exitFwd).normalized, scale, false, false, false, dt, now);
+                        else
+                            AnimateFeet(refTf, exitFwd, Vector3.Cross(exitNorm, exitFwd).normalized, layers, scale, false, false, false, dt, now);
+                        return;
+                    }
+                }
+
+                // Jump preserves your launch surface rotation and smoothly blends onto the next surface (walls, trees, ramps, ceilings, floors)
+                if (now <= jumpBufferUntil && now >= nextJumpAt &&
+                    (isGrounded || (now - lastGroundedAt) <= 0.18f || (SpiderSurfNormal.sqrMagnitude > 0.001f && SpiderSurfNormal.y < 0.72f)))
+                {
+                    Vector3 prevNorm = SpiderSurfNormal.sqrMagnitude > 0.001f ? SpiderSurfNormal.normalized : Vector3.up;
+                    float ch = spiderPendingJumpCharge;
+                    spiderPendingJumpCharge = 0f;
+                    // Keep exact launch surface orientation & forward tangent on takeoff
+                    SpiderSurfNormal = prevNorm;
+                    SpiderBackNormal = prevNorm;
+                    spiderBackForward = spiderSurfForward;
+                    spiderFootInit = false;
                     jumpBufferUntil = -10f;
-                    nextJumpAt = now + 0.28f;
-                    spiderDetachUntil = now + 0.30f;
+                    nextJumpAt = now + 0.30f;
+                    jumpLockoutUntil = now + 0.14f;
+                    spiderWaitForNormalGround = true;
                     isGrounded = false;
-                    spiderSurfVelocity += SpiderSurfNormal * (6.2f * scale) + Vector3.up * (2.8f * scale);
+                    Vector3 wallPush = Vector3.zero;
+                    if (prevNorm.y < 0.72f)
+                    {
+                        spiderDetachUntil = now + Mathf.Lerp(0.18f, 0.22f, ch);
+                        if ((hasMoveInput || ch >= 0.20f) && Vector3.Dot(refTf.forward, prevNorm) > 0.15f)
+                        {
+                            // Wall-to-wall / wall-to-ceiling aimed leap (charge boosts range & height)
+                            spiderSurfVelocity = refTf.forward.normalized * (Mathf.Lerp(6.8f, 13.5f, ch) * scale)
+                                               + Vector3.up * (Mathf.Lerp(4.4f, 8.2f, ch) * scale)
+                                               + prevNorm * (Mathf.Lerp(2.0f, 2.8f, ch) * scale);
+                            wallPush = prevNorm;
+                        }
+                        else
+                        {
+                            wallPush = new Vector3(prevNorm.x, 0f, prevNorm.z);
+                            if (wallPush.sqrMagnitude > 0.01f)
+                                wallPush = wallPush.normalized * (Mathf.Lerp(3.8f, 5.4f, ch) * scale);
+                            float jumpVy = prevNorm.y < -0.35f ? (-1.5f * scale) : (Mathf.Lerp(7.6f, 14.5f, ch) * scale);
+                            spiderSurfVelocity = new Vector3(spiderSurfVelocity.x * 0.45f, 0f, spiderSurfVelocity.z * 0.45f) + wallPush + Vector3.up * jumpVy;
+                        }
+                    }
+                    else
+                    {
+                        float jumpVy = Mathf.Lerp(8.2f, 15.6f, ch) * scale;
+                        spiderDetachUntil = now + Mathf.Lerp(0.12f, 0.18f, ch);
+                        float targetH = (ch >= 0.20f ? Mathf.Lerp(5.8f, 9.2f, ch) : (keyShift ? 8.2f : 5.6f)) * speedMult * scale;
+                        Vector3 launchHoriz = hasMoveInput
+                            ? Vector3.Lerp(new Vector3(spiderSurfVelocity.x, 0f, spiderSurfVelocity.z), inputDir * targetH, 0.65f)
+                            : (ch >= 0.20f && refTf.forward.y < 0.75f
+                                ? fwd * (Mathf.Lerp(0f, 4.5f, ch) * scale)
+                                : new Vector3(spiderSurfVelocity.x * 0.90f, 0f, spiderSurfVelocity.z * 0.90f));
+                        spiderSurfVelocity = new Vector3(launchHoriz.x, jumpVy, launchHoriz.z);
+                    }
                     verticalVelocity = spiderSurfVelocity.y;
-                    if (FootstepSfxEnabled) PlayLocalFootTap(true, 0.24f);
+                    Vector3 clearOff = Vector3.up * (0.08f * scale) + (wallPush.sqrMagnitude > 0.01f ? wallPush.normalized * (0.08f * scale) : Vector3.zero);
+                    bodyPos += clearOff;
+                    rb.transform.position = bodyPos - bodyOff;
+                    if (ch >= 0.20f && !spiderStalking)
+                        EmitSpiderSkitterTap(true, true, 0.14f);
+                    else if (FootstepSfxEnabled)
+                        PlayLocalFootTap(true, 0.24f);
                 }
 
                 float moveZ = Vector3.Dot(inputDir, fwd);
@@ -2570,7 +3445,7 @@ namespace YellowBotMenu
 
                 // Project look direction onto current crawl surface; if staring straight at a wall, climb UP it when pressing W
                 Vector3 surfFwdIn = Vector3.ProjectOnPlane(refTf.forward, curNorm);
-                if (surfFwdIn.sqrMagnitude < 0.09f)
+                if (surfFwdIn.sqrMagnitude < (Mathf.Abs(curNorm.y) < 0.5f ? 0.16f : 0.09f))
                     surfFwdIn = Vector3.ProjectOnPlane(Vector3.up, curNorm);
                 surfFwdIn = ProjectTangent(surfFwdIn, curNorm, spiderSurfForward);
                 Vector3 surfRightIn = Vector3.Cross(curNorm, surfFwdIn).normalized;
@@ -2579,25 +3454,49 @@ namespace YellowBotMenu
                 bool hasCrawlInput = desiredCrawlDir.sqrMagnitude > 0.002f;
                 if (hasCrawlInput) desiredCrawlDir.Normalize();
 
-                if (now >= spiderDetachUntil)
+                if (now >= spiderDetachUntil && !spiderWaitForNormalGround)
                 {
                     Vector3 probeDir = hasCrawlInput ? desiredCrawlDir : ProjectTangent(spiderSurfForward, curNorm, surfFwdIn);
                     bool wallMatched = false;
+                    RaycastHit fwdHit = default;
 
-                    // 1) Forward wall / steep slope / ceiling transition probe
+                    // Compute 4-foot average normal so the torso follows where the legs have already stepped
+                    Vector3 footAvgNorm = curNorm;
+                    bool frontOnNewSurf = false;
+                    if (HasSpiderSurfaceData)
+                    {
+                        Vector3 sumN = SpiderNormFL + SpiderNormFR + SpiderNormBL + SpiderNormBR;
+                        if (sumN.sqrMagnitude > 0.001f)
+                            footAvgNorm = sumN.normalized;
+                        frontOnNewSurf = Vector3.Angle(curNorm, SpiderNormFL) > 18f || Vector3.Angle(curNorm, SpiderNormFR) > 18f;
+                    }
+
+                    // 1) Forward wall / steep slope / ceiling transition probe (legs-first, smooth torso follow-through)
                     if (hasCrawlInput)
                     {
-                        bool fHit = Physics.SphereCast(bodyPos, 0.18f * scale, probeDir, out RaycastHit fwdHit, 0.95f * scale, layers, QueryTriggerInteraction.Ignore);
+                        bool fHit = Physics.SphereCast(bodyPos, 0.18f * scale, probeDir, out fwdHit, 1.10f * scale, layers, QueryTriggerInteraction.Ignore);
                         if (!fHit)
-                            fHit = Physics.Raycast(bodyPos, probeDir, out fwdHit, 0.95f * scale, layers, QueryTriggerInteraction.Ignore);
-                        if (fHit && fwdHit.distance <= 0.68f * scale)
+                            fHit = Physics.Raycast(bodyPos, probeDir, out fwdHit, 1.10f * scale, layers, QueryTriggerInteraction.Ignore);
+                        if (fHit && fwdHit.distance <= spHeight + 0.16f * scale && Vector3.Angle(curNorm, fwdHit.normal) > 22f)
                         {
-                            Vector3 newN = Vector3.Slerp(curNorm, fwdHit.normal.normalized, 1f - Mathf.Exp(-11f * dt)).normalized;
+                            Vector3 wallTargetN = fwdHit.normal.normalized;
+                            if (fwdHit.distance > spHeight + 0.04f * scale)
+                                wallTargetN = Vector3.Slerp(footAvgNorm, wallTargetN, 0.55f).normalized;
+                            Vector3 newN = Vector3.Slerp(curNorm, wallTargetN, 1f - Mathf.Exp(-8.0f * dt)).normalized;
                             Quaternion rotN = Quaternion.FromToRotation(curNorm, newN);
                             spiderSurfForward = ProjectTangent(rotN * spiderSurfForward, newN, rotN * surfFwdIn);
                             spiderSurfVelocity = rotN * spiderSurfVelocity;
                             curNorm = newN;
                             wallMatched = true;
+                        }
+                        else if (frontOnNewSurf)
+                        {
+                            // Front legs already stepped onto the wall/slope — begin tilting torso smoothly to follow them
+                            Vector3 newN = Vector3.Slerp(curNorm, footAvgNorm, 1f - Mathf.Exp(-5.5f * dt)).normalized;
+                            Quaternion rotN = Quaternion.FromToRotation(curNorm, newN);
+                            spiderSurfForward = ProjectTangent(rotN * spiderSurfForward, newN, rotN * surfFwdIn);
+                            spiderSurfVelocity = rotN * spiderSurfVelocity;
+                            curNorm = newN;
                         }
                     }
 
@@ -2607,7 +3506,7 @@ namespace YellowBotMenu
                         uHit = Physics.SphereCast(bodyPos + curNorm * (0.35f * scale), 0.16f * scale, -curNorm, out underHit, 1.50f * scale, layers, QueryTriggerInteraction.Ignore);
 
                     // 3) Convex edge-wrap probe when stepping over a ledge or corner
-                    if (!uHit && hasCrawlInput)
+                    if (!uHit && hasCrawlInput && !wallMatched)
                     {
                         Vector3 wrapOrigin = bodyPos + desiredCrawlDir * (0.38f * scale) - curNorm * (0.55f * scale);
                         uHit = Physics.Raycast(wrapOrigin, -desiredCrawlDir, out underHit, 1.15f * scale, layers, QueryTriggerInteraction.Ignore);
@@ -2618,25 +3517,84 @@ namespace YellowBotMenu
                         isGrounded = true;
                         lastGroundedAt = now;
                         verticalVelocity = 0f;
-                        if (uHit)
+                        // Smoothly blend torso normal with under-surface + 4-foot average (never fight a wall climb)
+                        if (uHit && !wallMatched)
                         {
-                            Vector3 newN = Vector3.Slerp(curNorm, underHit.normal.normalized, 1f - Mathf.Exp(-10f * dt)).normalized;
+                            Vector3 underTargetN = HasSpiderSurfaceData
+                                ? Vector3.Slerp(underHit.normal.normalized, footAvgNorm, 0.30f).normalized
+                                : underHit.normal.normalized;
+                            Vector3 newN = Vector3.Slerp(curNorm, underTargetN, 1f - Mathf.Exp(-8.5f * dt)).normalized;
                             Quaternion rotN = Quaternion.FromToRotation(curNorm, newN);
                             spiderSurfForward = ProjectTangent(rotN * spiderSurfForward, newN, rotN * surfFwdIn);
                             spiderSurfVelocity = rotN * spiderSurfVelocity;
                             curNorm = newN;
                         }
 
-                        surfFwdIn = ProjectTangent(refTf.forward.sqrMagnitude > 0.01f && Vector3.ProjectOnPlane(refTf.forward, curNorm).sqrMagnitude >= 0.09f ? refTf.forward : Vector3.up, curNorm, spiderSurfForward);
+                        surfFwdIn = ProjectTangent(refTf.forward.sqrMagnitude > 0.01f && Vector3.ProjectOnPlane(refTf.forward, curNorm).sqrMagnitude >= (Mathf.Abs(curNorm.y) < 0.5f ? 0.16f : 0.09f) ? refTf.forward : Vector3.up, curNorm, spiderSurfForward);
                         surfRightIn = Vector3.Cross(curNorm, surfFwdIn).normalized;
                         desiredCrawlDir = surfFwdIn * moveZ + surfRightIn * moveX;
-                        if (desiredCrawlDir.sqrMagnitude > 0.002f)
+                        bool hasDesCrawl = desiredCrawlDir.sqrMagnitude > 0.002f;
+                        if (hasDesCrawl) desiredCrawlDir.Normalize();
+
+                        // Track recent Shift-sprint momentum for Skid-Stop Brake
+                        if (keyShift && spiderSurfVelocity.magnitude >= 6.8f * speedMult * scale)
                         {
-                            desiredCrawlDir.Normalize();
-                            float spSpd = (keyShift ? 10.6f : 7.0f) * speedMult * scale;
+                            spiderFastSprintTimer = 0.22f;
+                            spiderLastFastDir = spiderSurfVelocity.normalized;
+                            spiderLastFastSpeed = spiderSurfVelocity.magnitude;
+                        }
+                        else
+                        {
+                            spiderFastSprintTimer = Mathf.Max(0f, spiderFastSprintTimer - dt);
+                        }
+                        bool brakeTriggerW = spiderSkidTimer <= 0f && spiderFastSprintTimer > 0f && !spiderStalking &&
+                                             (!hasDesCrawl || Vector3.Dot(desiredCrawlDir, spiderLastFastDir) < -0.50f || keyCtrl);
+                        if (brakeTriggerW)
+                        {
+                            spiderSkidTimer = 0.36f;
+                            spiderSkidDir = ProjectTangent(spiderLastFastDir, curNorm, spiderSurfForward);
+                            spiderSkidSpeed = spiderLastFastSpeed;
+                            spiderFastSprintTimer = 0f;
+                            nextSpiderSkidTapAt = now;
+                        }
+
+                        if (spiderSkidTimer > 0f)
+                        {
+                            if (keyShift && hasDesCrawl && Vector3.Dot(desiredCrawlDir, spiderSkidDir) > 0.5f)
+                            {
+                                spiderSkidTimer = 0f;
+                                spiderFootInit = false;
+                            }
+                            else
+                            {
+                                spiderSkidSpeed = Mathf.Max(0f, spiderSkidSpeed - 21.5f * scale * dt);
+                                spiderSkidDir = ProjectTangent(spiderSkidDir, curNorm, spiderSurfForward);
+                                spiderSurfVelocity = spiderSkidDir * spiderSkidSpeed;
+                                spiderSurfForward = ProjectTangent(spiderSurfForward, curNorm, surfFwdIn);
+                                spiderSkidTimer -= dt;
+                                if (now >= nextSpiderSkidTapAt && spiderSkidSpeed > 1.2f * scale)
+                                {
+                                    nextSpiderSkidTapAt = now + 0.09f;
+                                    EmitSpiderSkitterTap(true, (Time.frameCount & 1) == 0, 0.11f);
+                                }
+                                if (spiderSkidTimer <= 0f || spiderSkidSpeed < 0.7f * scale)
+                                {
+                                    spiderSkidTimer = 0f;
+                                    spiderFootInit = false;
+                                }
+                            }
+                        }
+                        else if (hasDesCrawl)
+                        {
+                            float spSpd = (keyShift ? 9.2f : (spiderStalking ? 1.8f : 4.4f)) * Mathf.Lerp(1f, 0.28f, spiderChargeCoil) * speedMult * scale;
                             Vector3 targetVel = desiredCrawlDir * spSpd;
                             spiderSurfVelocity = Vector3.Lerp(spiderSurfVelocity, targetVel, 1f - Mathf.Exp(-16f * dt));
-                            spiderSurfForward = Vector3.Slerp(ProjectTangent(spiderSurfForward, curNorm, surfFwdIn), desiredCrawlDir, 1f - Mathf.Exp(-9f * dt)).normalized;
+                            float absMoveX = Mathf.Abs(moveX);
+                            float absMoveZ = Mathf.Abs(moveZ);
+                            bool crabStrafe = absMoveX > 0.25f && absMoveX >= absMoveZ * 0.85f;
+                            bool backingUp = moveZ < -0.25f && absMoveZ > absMoveX;
+                            Vector3 targetSurfFwd = (crabStrafe || backingUp) ? surfFwdIn : desiredCrawlDir;
+                            spiderSurfForward = Vector3.Slerp(ProjectTangent(spiderSurfForward, curNorm, surfFwdIn), targetSurfFwd, 1f - Mathf.Exp(-9f * dt)).normalized;
                         }
                         else
                         {
@@ -2655,10 +3613,26 @@ namespace YellowBotMenu
                         }
 
                         Vector3 targetBodyPos = bodyPos + moveDelta;
-                        if (uHit)
+                        if (wallMatched)
+                        {
+                            // Gentle clearance pushout instead of harshly snapping the rig sideways onto the wall
+                            Vector3 wNorm = fwdHit.normal.normalized;
+                            float wallClear = Vector3.Dot(targetBodyPos - fwdHit.point, wNorm);
+                            if (wallClear < spHeight)
+                            {
+                                Vector3 pushTarget = targetBodyPos + wNorm * (spHeight - wallClear);
+                                targetBodyPos = Vector3.Lerp(targetBodyPos, pushTarget, 1f - Mathf.Exp(-10f * dt));
+                            }
+                            else if (uHit)
+                            {
+                                Vector3 cornerTarget = underHit.point + curNorm * spHeight + moveDelta;
+                                targetBodyPos = Vector3.Lerp(targetBodyPos, cornerTarget, 1f - Mathf.Exp(-9f * dt));
+                            }
+                        }
+                        else if (uHit)
                         {
                             Vector3 snapBodyPos = underHit.point + curNorm * spHeight + moveDelta;
-                            targetBodyPos = Vector3.Lerp(targetBodyPos, snapBodyPos, 1f - Mathf.Exp(-18f * dt));
+                            targetBodyPos = Vector3.Lerp(targetBodyPos, snapBodyPos, 1f - Mathf.Exp(-12f * dt));
                         }
                         rb.transform.position = targetBodyPos - bodyOff;
                         bodyPos = targetBodyPos;
@@ -2678,13 +3652,147 @@ namespace YellowBotMenu
                 }
                 else
                 {
-                    // Detached jump arc
+                    // Airborne jump arc: hold launch rotation, predictively pre-align to upcoming surface, and seamlessly blend on landing
                     isGrounded = false;
+                    Vector3 airTargetHoriz = inputDir * ((keyShift ? 8.2f : 5.6f) * speedMult * scale);
+                    Vector3 curHoriz = new Vector3(spiderSurfVelocity.x, 0f, spiderSurfVelocity.z);
+                    curHoriz = Vector3.Lerp(curHoriz, airTargetHoriz, 1f - Mathf.Exp(-6.5f * dt));
+                    spiderSurfVelocity.x = curHoriz.x;
+                    spiderSurfVelocity.z = curHoriz.z;
                     spiderSurfVelocity.y = Mathf.Max(-26f * scale, spiderSurfVelocity.y - 18.5f * scale * dt);
                     verticalVelocity = spiderSurfVelocity.y;
-                    curNorm = Vector3.Slerp(curNorm, Vector3.up, 1f - Mathf.Exp(-6f * dt)).normalized;
-                    spiderSurfForward = ProjectTangent(spiderSurfForward, curNorm, fwd);
-                    Vector3 nextAirBody = bodyPos + spiderSurfVelocity * dt;
+
+                    Vector3 airDelta = spiderSurfVelocity * dt;
+                    Vector3 nextAirBody = bodyPos + airDelta;
+                    bool latchedAny = false;
+                    RaycastHit jumpHit = default;
+
+                    if (now >= spiderDetachUntil)
+                    {
+                        float airDist = airDelta.magnitude;
+                        // 1) 3D flight-path SphereCast catches walls, trees, ramps, ledges, ceilings, and floors
+                        if (airDist > 0.001f &&
+                            Physics.SphereCast(bodyPos, 0.24f * scale, airDelta / airDist, out jumpHit, airDist + 0.14f * scale, layers, QueryTriggerInteraction.Ignore))
+                        {
+                            latchedAny = true;
+                        }
+                        // 2) Directional WASD wall/tree probe
+                        if (!latchedAny && hasMoveInput &&
+                            Physics.SphereCast(bodyPos, 0.22f * scale, inputDir, out jumpHit, 0.52f * scale, layers, QueryTriggerInteraction.Ignore))
+                        {
+                            latchedAny = true;
+                        }
+                        // 3) Overhead ceiling probe while ascending
+                        if (!latchedAny && spiderSurfVelocity.y > 0f &&
+                            Physics.SphereCast(bodyPos, 0.22f * scale, Vector3.up, out jumpHit, 0.52f * scale, layers, QueryTriggerInteraction.Ignore))
+                        {
+                            latchedAny = true;
+                        }
+                        // 4) Downward ground/slope probe while descending or hovering near floor
+                        if (!latchedAny && spiderSurfVelocity.y <= 0.1f &&
+                            Physics.Raycast(bodyPos + Vector3.up * (0.4f * scale), Vector3.down, out jumpHit, spHeight + 0.85f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                            nextAirBody.y <= jumpHit.point.y + spHeight + 0.15f * scale)
+                        {
+                            latchedAny = true;
+                        }
+
+                        // Predictive look-ahead rotation alignment when approaching the next surface
+                        if (!latchedAny)
+                        {
+                            bool hasPred = false;
+                            RaycastHit predHit = default;
+                            if (airDist > 0.001f &&
+                                Physics.SphereCast(bodyPos, 0.24f * scale, airDelta / airDist, out predHit, Mathf.Max(airDist + 1.8f * scale, 2.4f * scale), layers, QueryTriggerInteraction.Ignore))
+                            {
+                                hasPred = true;
+                            }
+                            if (!hasPred && hasMoveInput &&
+                                Physics.SphereCast(bodyPos, 0.22f * scale, inputDir, out predHit, 1.8f * scale, layers, QueryTriggerInteraction.Ignore))
+                            {
+                                hasPred = true;
+                            }
+                            if (!hasPred && spiderSurfVelocity.y > 0f &&
+                                Physics.SphereCast(bodyPos, 0.22f * scale, Vector3.up, out predHit, 1.8f * scale, layers, QueryTriggerInteraction.Ignore))
+                            {
+                                hasPred = true;
+                            }
+                            if (!hasPred && spiderSurfVelocity.y <= 0.1f &&
+                                Physics.Raycast(bodyPos + Vector3.up * (0.4f * scale), Vector3.down, out predHit, spHeight + 2.4f * scale, layers, QueryTriggerInteraction.Ignore))
+                            {
+                                hasPred = true;
+                            }
+
+                            if (hasPred)
+                            {
+                                Vector3 targetN = predHit.normal.normalized;
+                                float closeness = 1f - Mathf.Clamp01(predHit.distance / (2.4f * scale));
+                                float alignRate = Mathf.Lerp(6.5f, 22f, closeness);
+                                Vector3 newN = Vector3.Slerp(curNorm, targetN, 1f - Mathf.Exp(-alignRate * dt)).normalized;
+                                Quaternion rotDelta = Quaternion.FromToRotation(curNorm, newN);
+                                Vector3 aimDir = hasMoveInput ? inputDir : (refTf != null && refTf.forward.sqrMagnitude > 0.01f ? refTf.forward : fwd);
+                                Vector3 rotFwd = ProjectTangent(rotDelta * spiderSurfForward, newN, aimDir);
+                                Vector3 targetFwd = ProjectTangent(aimDir, newN, rotFwd);
+                                spiderSurfForward = Vector3.Slerp(rotFwd, targetFwd, 1f - Mathf.Exp(-alignRate * 0.7f * dt)).normalized;
+                                curNorm = newN;
+                            }
+                            else if (now >= spiderDetachUntil + 0.35f && spiderSurfVelocity.y < -4.0f * scale)
+                            {
+                                // Only gently drift upright during a long open-air drop
+                                Vector3 newN = Vector3.Slerp(curNorm, Vector3.up, 1f - Mathf.Exp(-2.5f * dt)).normalized;
+                                Quaternion rotDelta = Quaternion.FromToRotation(curNorm, newN);
+                                spiderSurfForward = ProjectTangent(rotDelta * spiderSurfForward, newN, fwd);
+                                curNorm = newN;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // During brief takeoff clearance window, prevent clipping through adjacent walls
+                        Vector3 horizDeltaAir = new Vector3(airDelta.x, 0f, airDelta.z);
+                        float horizDistAir = horizDeltaAir.magnitude;
+                        if (horizDistAir > 0.001f &&
+                            Physics.SphereCast(bodyPos, 0.20f * scale, horizDeltaAir / horizDistAir, out RaycastHit airWallHit, horizDistAir + 0.04f * scale, layers, QueryTriggerInteraction.Ignore))
+                        {
+                            horizDeltaAir = Vector3.ProjectOnPlane(horizDeltaAir, airWallHit.normal);
+                            airDelta.x = horizDeltaAir.x;
+                            airDelta.z = horizDeltaAir.z;
+                            nextAirBody = bodyPos + airDelta;
+                        }
+                    }
+
+                    if (latchedAny)
+                    {
+                        Vector3 hitN = jumpHit.normal.normalized;
+                        float remAng = Vector3.Angle(curNorm, hitN);
+                        Vector3 landN = remAng <= 14f ? hitN : Vector3.Slerp(curNorm, hitN, remAng > 40f ? 0.45f : 0.35f).normalized;
+                        Quaternion landRot = Quaternion.FromToRotation(curNorm, landN);
+                        Vector3 aimFwd = hasMoveInput ? inputDir : (refTf != null && refTf.forward.sqrMagnitude > 0.01f ? refTf.forward : fwd);
+                        Vector3 carriedFwd = ProjectTangent(landRot * spiderSurfForward, landN, aimFwd);
+                        spiderSurfForward = Vector3.Slerp(carriedFwd, ProjectTangent(aimFwd, landN, carriedFwd), 0.35f).normalized;
+                        curNorm = landN;
+                        SpiderSurfNormal = landN;
+                        SpiderBackNormal = landN;
+                        spiderBackForward = spiderSurfForward;
+                        Vector3 targetLandPos = jumpHit.point + hitN * spHeight;
+                        nextAirBody = Vector3.Lerp(nextAirBody, targetLandPos, 0.50f);
+                        float minClear = Vector3.Dot(nextAirBody - jumpHit.point, hitN);
+                        if (minClear < spHeight * 0.65f)
+                            nextAirBody += hitN * (spHeight * 0.65f - minClear);
+                        spiderSurfVelocity = Vector3.ProjectOnPlane(spiderSurfVelocity, hitN) * 0.45f;
+                        verticalVelocity = 0f;
+                        isGrounded = true;
+                        lastGroundedAt = now;
+                        spiderWaitForNormalGround = false;
+                        spiderFootInit = false;
+                        if (!spiderStalking)
+                            EmitSpiderSkitterTap(true, true, 0.12f);
+                    }
+                    else
+                    {
+                        SpiderSurfNormal = curNorm;
+                        SpiderBackNormal = curNorm;
+                        spiderBackForward = spiderSurfForward;
+                    }
                     rb.transform.position = nextAirBody - bodyOff;
                     bodyPos = nextAirBody;
                 }
@@ -2692,7 +3800,7 @@ namespace YellowBotMenu
                 float crawlSpd = spiderSurfVelocity.magnitude;
                 bool spMoving = hasCrawlInput || crawlSpd > 0.20f * scale;
                 float spRatio = Mathf.Clamp(crawlSpd / Mathf.Max(0.2f, 4.8f * speedMult * scale), 0f, 2.2f);
-                float spCycleSpd = spMoving && isGrounded ? Mathf.Clamp(1.6f + spRatio * 1.9f, 1.6f, 3.6f) : 0f;
+                float spCycleSpd = spMoving && isGrounded ? Mathf.Clamp(1.5f + spRatio * 2.1f, 1.5f, 5.2f) : 0f;
                 if (spCycleSpd > 0f)
                     walkPhase = (walkPhase + spCycleSpd * dt) % 1f;
                 CurrentWalkCycleSpeed = spCycleSpd;
@@ -2704,19 +3812,28 @@ namespace YellowBotMenu
                 prevHorizVelocity = horizVelocity;
                 IsDecelerating = !hasCrawlInput && crawlSpd > 0.2f;
                 idleBreathPhase = (idleBreathPhase + dt * 1.4f) % (Mathf.PI * 2f);
-                currentHeightOffset = spHeight;
+                if (!isGrounded && spiderSkidTimer > 0f)
+                {
+                    spiderSkidTimer = 0f;
+                    spiderFootInit = false;
+                }
+                float skidBlendW = Mathf.Clamp01(spiderSkidTimer / 0.36f);
+                float spHeightEff = spHeight - (0.11f * skidBlendW + 0.20f * spiderChargeCoil) * spEaseNow * scale;
+                float spPitchEff = spPitch + (-12f * skidBlendW + 8f * spiderChargeCoil) * spEaseNow;
+                currentHeightOffset = spHeightEff;
 
                 float backAng = Vector3.Angle(spiderSurfForward, spiderBackForward);
                 float spAmp = Mathf.Clamp01(Mathf.Max(spMoving ? Mathf.Clamp(CurrentHorizSpeedNorm * 1.15f, 0.35f, 1.25f) : 0f, backAng / 24f));
-                CurrentBodyPitchDeg = Mathf.Lerp(CurrentBodyPitchDeg, spPitch, 1f - Mathf.Exp(-12f * dt));
-                CurrentBodyRollDeg = Mathf.Lerp(CurrentBodyRollDeg, Mathf.Sin(walkPhase * Mathf.PI * 2f) * 5.0f * spAmp, 1f - Mathf.Exp(-12f * dt));
+                CurrentBodyPitchDeg = Mathf.Lerp(CurrentBodyPitchDeg, spPitchEff, 1f - Mathf.Exp(-12f * dt));
+                float crabLeanW = (Mathf.Abs(moveX) > 0.2f ? -moveX * 7.5f : 0f) * spEaseNow;
+                CurrentBodyRollDeg = Mathf.Lerp(CurrentBodyRollDeg, skidBlendW > 0.05f ? 0f : (Mathf.Sin(walkPhase * Mathf.PI * 2f) * (spiderStalking ? 2.5f : 5.0f) * spAmp + crabLeanW), 1f - Mathf.Exp(-12f * dt));
                 CurrentAnimState = WalkSimAnimState.Spider;
 
                 rb.linearVelocity = Vector3.zero;
-                Vector3 rigPosNow = VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos;
+                Vector3 spiderOriginNow = IsPuppetRideActive ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
                 float topGapNow = Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f) * scale;
-                UpdateSpiderSurfaceFrameAndFeet(rigPosNow, curNorm, spiderSurfForward, CurrentBodyPitchDeg, CurrentBodyRollDeg,
-                    walkPhase + spiderTurnStepPhase, spAmp, topGapNow, scale, layers, dt);
+                UpdateSpiderSurfaceFrameAndFeet(spiderOriginNow, curNorm, spiderSurfForward, CurrentBodyPitchDeg, CurrentBodyRollDeg,
+                    walkPhase + spiderTurnStepPhase, spAmp, topGapNow, scale, layers, dt, isAirborne: !isGrounded, isStalking: spiderStalking, stalkBlend: spiderStalkBlend, skidBlend: skidBlendW, skidDir: spiderSkidDir, chargeCoil: spiderChargeCoil);
 
                 if (usingBotLegs)
                     AnimateUpperArmsForBotLegs(refTf, spiderSurfForward, Vector3.Cross(curNorm, spiderSurfForward).normalized, scale, spMoving, keyShift, false, dt, now);
@@ -2759,7 +3876,7 @@ namespace YellowBotMenu
                 float strideRef = (sprinting ? 1.24f : (crouching ? 0.52f : 0.78f)) * scale;
                 float speedRatio = Mathf.Clamp(horizSpeed / Mathf.Max(0.2f, 4.8f * speedMult * scale), 0f, 2.2f);
                 activeCycleSpeed = isSpiderMode
-                    ? Mathf.Clamp(1.6f + speedRatio * 1.9f, 1.6f, 3.6f)
+                    ? Mathf.Clamp(1.5f + speedRatio * 2.1f, 1.5f, 5.2f)
                     : (usingBotLegs
                         ? Mathf.Clamp(0.65f + speedRatio * 1.05f, 0.65f, 2.55f)
                         : Mathf.Clamp(horizSpeed / Mathf.Max(0.4f, strideRef * 1.45f), 0.65f, 3.8f));
@@ -2799,8 +3916,9 @@ namespace YellowBotMenu
                 ? Mathf.Abs(Mathf.Sin(walkPhase * Mathf.PI * 2f)) * (sprinting ? 0.045f : 0.025f) * scale
                 : 0f;
 
-            float spiderHeight = Mathf.Lerp(standHeight, 0.54f * scale, Mathf.Clamp01(spiderTimer / 0.18f));
-            float targetHeight = (isSpiderMode ? spiderHeight : (isLyingDown ? lieHeight : (isSitting ? sitHeight : (isSliding ? slideHeight : (crouching ? crouchHeight : standHeight))))) - squashDip + bobY;
+            float skidBlendNow = Mathf.Clamp01(spiderSkidTimer / 0.36f);
+            float spiderHeight = Mathf.Lerp(standHeight, (Mathf.Lerp(0.54f, 0.37f, spiderStalkBlend) - 0.11f * skidBlendNow - 0.20f * spiderChargeCoil) * scale, spEaseNow);
+            float targetHeight = (spiderActive ? spiderHeight : (isLyingDown ? lieHeight : (isSitting ? sitHeight : (isSliding ? slideHeight : (crouching ? crouchHeight : standHeight))))) - squashDip + bobY;
             currentHeightOffset = Mathf.Lerp(currentHeightOffset, targetHeight, 1f - Mathf.Exp(-14f * dt));
 
             bool wasGrounded = isGrounded;
@@ -2850,7 +3968,7 @@ namespace YellowBotMenu
                 CurrentAnimState = WalkSimAnimState.Flip;
             else if (isLyingDown)
                 CurrentAnimState = WalkSimAnimState.LieDown;
-            else if (isSpiderMode)
+            else if (spiderActive)
                 CurrentAnimState = WalkSimAnimState.Spider;
             else if (isSitting)
                 CurrentAnimState = WalkSimAnimState.Sit;
@@ -2870,6 +3988,15 @@ namespace YellowBotMenu
                 CurrentAnimState = WalkSimAnimState.Walk;
             else
                 CurrentAnimState = WalkSimAnimState.Idle;
+
+            if (CurrentAnimState == WalkSimAnimState.Spider && !isFlying)
+            {
+                Vector3 spiderOriginNow = IsPuppetRideActive ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
+                float topGapNow = Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f) * scale;
+                float spAmpNow = moving ? Mathf.Clamp(CurrentHorizSpeedNorm * 1.15f, 0.35f, 1.25f) : 0f;
+                UpdateSpiderSurfaceFrameAndFeet(spiderOriginNow, Vector3.up, fwd, CurrentBodyPitchDeg, CurrentBodyRollDeg,
+                    walkPhase + spiderTurnStepPhase, spAmpNow, topGapNow, scale, layers, dt, isAirborne: !isGrounded, isStalking: spiderStalking, stalkBlend: spiderStalkBlend, skidBlend: skidBlendNow, skidDir: spiderSkidDir, chargeCoil: spiderChargeCoil);
+            }
 
             if (usingBotLegs)
             {
@@ -3117,10 +4244,13 @@ namespace YellowBotMenu
                         {
                             float sLat = Mathf.Clamp01((Mathf.Abs(CurrentMoveDirX) - 0.15f) / 0.70f);
                             float pump = Mathf.Cos(phaseRad) * oppSign * Mathf.Clamp(CurrentHorizSpeedNorm * 1.25f, 0.10f, 1.30f) * dirRev * (1f - sLat * 0.75f);
-                            float lift = Mathf.Abs(pump) * 0.08f + Mathf.Abs(Mathf.Sin(phaseRad)) * 0.03f * sLat;
+                            float sw = pump * 0.30f;
+                            float latLift = Mathf.Abs(Mathf.Sin(phaseRad)) * 0.025f * sLat;
+                            float armRad = 0.66f;
+                            float armY = Mathf.Sqrt(Mathf.Max(0.30f, armRad * armRad - sw * sw)) - latLift;
                             desired = origin
-                                + (right * (sideSign * (0.23f + 0.07f * sLat)) + fwd * (0.05f + pump * 0.30f) + Vector3.down * (0.68f - lift)) * scale;
-                            fingerDir = (Vector3.down * 0.78f + fwd * (0.22f + pump * 0.55f)).normalized;
+                                + (right * (sideSign * (0.38f + 0.05f * sLat)) + fwd * (0.12f + sw) + Vector3.down * armY) * scale;
+                            fingerDir = (Vector3.down * 0.90f + fwd * (0.28f + sw * 1.4f)).normalized;
                             palmDir = inwardPalm;
                             break;
                         }
@@ -3128,18 +4258,21 @@ namespace YellowBotMenu
                         {
                             float wLat = Mathf.Clamp01((Mathf.Abs(CurrentMoveDirX) - 0.15f) / 0.70f);
                             float swing = Mathf.Cos(phaseRad) * oppSign * Mathf.Clamp(CurrentHorizSpeedNorm * 1.25f, 0.10f, 1.30f) * dirRev * (1f - wLat * 0.75f);
-                            float lift = Mathf.Abs(swing) * 0.06f + Mathf.Abs(Mathf.Sin(phaseRad)) * 0.025f * wLat;
+                            float sw = swing * 0.24f;
+                            float latLift = Mathf.Abs(Mathf.Sin(phaseRad)) * 0.02f * wLat;
+                            float armRad = 0.69f;
+                            float armY = Mathf.Sqrt(Mathf.Max(0.32f, armRad * armRad - sw * sw)) - latLift;
                             desired = origin
-                                + (right * (sideSign * (0.22f + 0.07f * wLat)) + fwd * (0.04f + swing * 0.24f) + Vector3.down * (0.72f - lift)) * scale;
-                            fingerDir = (Vector3.down * 0.80f + fwd * (0.20f + swing * 0.45f)).normalized;
+                                + (right * (sideSign * (0.38f + 0.05f * wLat)) + fwd * (0.10f + sw) + Vector3.down * armY) * scale;
+                            fingerDir = (Vector3.down * 0.90f + fwd * (0.28f + sw * 1.4f)).normalized;
                             palmDir = inwardPalm;
                             break;
                         }
                     default: // Idle
                         {
                             desired = origin
-                                + (right * (sideSign * 0.22f) + fwd * 0.04f + Vector3.down * 0.74f) * scale;
-                            fingerDir = (Vector3.down * 0.90f + fwd * 0.10f).normalized;
+                                + (right * (sideSign * 0.38f) + fwd * 0.11f + Vector3.down * 0.70f) * scale;
+                            fingerDir = (Vector3.down * 0.94f + fwd * 0.34f).normalized;
                             palmDir = inwardPalm;
                             break;
                         }
@@ -3211,7 +4344,10 @@ namespace YellowBotMenu
                     continue;
                 }
 
-                limb.Position = limb.Placed ? Vector3.Lerp(limb.Position, desired, 1f - Mathf.Exp(-18f * dt)) : desired;
+                if (CurrentAnimState == WalkSimAnimState.Spider && !isGrounded)
+                    limb.Position = desired;
+                else
+                    limb.Position = limb.Placed ? Vector3.Lerp(limb.Position, desired, 1f - Mathf.Exp(-18f * dt)) : desired;
                 limb.Placed = true;
                 ApplyHandPose(limb, limb.Position, fingerDir, palmDir);
             }
@@ -3315,6 +4451,9 @@ namespace YellowBotMenu
                     var floor = RaycastFootFloor(targetWorld, limb, layers, scale);
                     float yOff = isLead ? 0.05f * scale : 0.04f * scale;
                     Vector3 desired = new Vector3(floor.point.x, floor.point.y + yOff, floor.point.z);
+                    if (CurrentAnimState == WalkSimAnimState.Spider && !isGrounded)
+                    limb.Position = desired;
+                else
                     limb.Position = limb.Placed ? Vector3.Lerp(limb.Position, desired, 1f - Mathf.Exp(-18f * dt)) : desired;
                     limb.Placed = true;
                     limb.Planted = false;
@@ -4120,8 +5259,8 @@ namespace YellowBotMenu
                                 legPos = userPos + upperSpRotS * new Vector3(0f, -topGap, fwdBias);
                                 Quaternion invLegRotS = Quaternion.Inverse(legBodyRot);
                                 // Under Rz(180°), bot.rightHand (legBotRPos) is world Back-Left; bot.leftHand (legBotLPos) is world Back-Right
-                                legBotRPos = Vector3.ClampMagnitude(invLegRotS * (SpiderWorldBL - legPos) / rigSc, 0.84f);
-                                legBotLPos = Vector3.ClampMagnitude(invLegRotS * (SpiderWorldBR - legPos) / rigSc, 0.84f);
+                                legBotRPos = Vector3.ClampMagnitude(invLegRotS * (SpiderWorldBL - legPos) / rigSc, 0.94f);
+                                legBotLPos = Vector3.ClampMagnitude(invLegRotS * (SpiderWorldBR - legPos) / rigSc, 0.94f);
                                 Vector3 backFwdS = ProjectTangent(spiderBackForward, SpiderBackNormal, fwd);
                                 Vector3 backRightS = Vector3.Cross(SpiderBackNormal, backFwdS).normalized;
                                 Vector3 blTan = Vector3.ProjectOnPlane(-backFwdS * 0.55f - backRightS * 0.78f, SpiderNormBL);
@@ -4153,8 +5292,8 @@ namespace YellowBotMenu
                             worldBR.y = groundY + (0.04f + brLift) * rigSc;
                             Quaternion invLegRot = Quaternion.Inverse(legBodyRot);
                             // Under Rz(180°), bot.rightHand (legBotRPos) is world LEFT leg, bot.leftHand (legBotLPos) is world RIGHT leg
-                            legBotRPos = Vector3.ClampMagnitude(invLegRot * (worldBL - legPos) / rigSc, 0.84f);
-                            legBotLPos = Vector3.ClampMagnitude(invLegRot * (worldBR - legPos) / rigSc, 0.84f);
+                            legBotRPos = Vector3.ClampMagnitude(invLegRot * (worldBL - legPos) / rigSc, 0.94f);
+                            legBotLPos = Vector3.ClampMagnitude(invLegRot * (worldBR - legPos) / rigSc, 0.94f);
                             Vector3 blFinger = (-legFwd * 0.55f - legRight * 0.78f + Vector3.down * 0.28f).normalized;
                             Vector3 brFinger = (-legFwd * 0.55f + legRight * 0.78f + Vector3.down * 0.28f).normalized;
                             legBotRRot = ComputeHandLocalRotFromWorld(legBodyRot, -legFwd, legRight, false, blFinger, Vector3.down);

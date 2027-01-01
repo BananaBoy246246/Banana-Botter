@@ -208,38 +208,6 @@ namespace YellowBotMenu
             return false;
         }
 
-        internal List<NullAgentLib.MenuEntry> BuildNullAgentMenuEntries()
-        {
-            var list = new List<NullAgentLib.MenuEntry>(160);
-            try
-            {
-                var collected = CollectAllRemoteFeatures();
-                for (int i = 0; i < collected.Count; i++)
-                {
-                    FeatureItem it = collected[i].Item;
-                    if (it == null || string.IsNullOrEmpty(it.Id)) continue;
-                    if (it.Id.StartsWith("ai_null_", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (it.OnPrimary == null) continue;
-                    string cleanTitle = StripRichTags(it.Title ?? it.Id);
-                    if (string.IsNullOrWhiteSpace(cleanTitle)) continue;
-                    FeatureItem captured = it;
-                    list.Add(new NullAgentLib.MenuEntry
-                    {
-                        Name = cleanTitle,
-                        Known = captured.IsToggle,
-                        State = captured.IsToggle && captured.IsOn != null ? captured.IsOn : null,
-                        Toggle = () =>
-                        {
-                            captured.OnPrimary?.Invoke();
-                            SaveAllConfig();
-                        }
-                    });
-                }
-            }
-            catch { }
-            return list;
-        }
-
         internal void SetModeFromAgent(int modeId)
         {
             SetMode(modeId);

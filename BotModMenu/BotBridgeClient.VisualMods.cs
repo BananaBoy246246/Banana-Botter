@@ -58,6 +58,7 @@ namespace YellowBotMenu
         private readonly Dictionary<VRRig, TrailPairEntry> activeHandTrails = new Dictionary<VRRig, TrailPairEntry>();
         private readonly List<SparkleBurstEntry> activeSparkles = new List<SparkleBurstEntry>(24);
         private float lastVisualModsScanAt = -10f;
+        private float lastPlayerColorSyncAt = -10f;
         private float lastSparkleCheckAt = -10f;
 
         private GameObject visualModsOverlayGo;
@@ -85,6 +86,299 @@ namespace YellowBotMenu
         private static GUIStyle sHudTitleStyle;
         private static GUIStyle sHudSmallStyle;
         private static GUIStyle sHudArrayStyle;
+        private static GUIStyle sQrTitleStyle;
+        private static GUIStyle sQrMetaStyle;
+        private static GUIStyle sQrFieldStyle;
+        private static GUIStyle sQrPlaceholderStyle;
+        private static GUIStyle sQrBtnStyle;
+        private static GUIStyle sQrSegStyle;
+        private static GUIStyle sQrKeycapStyle;
+        private static GUIStyle sQrPillNameStyle;
+        private static GUIStyle sQrPillMetaStyle;
+        private static GUIStyle sQrFillR12;
+        private static GUIStyle sQrBorderR12;
+        private static GUIStyle sQrFillR8;
+        private static GUIStyle sQrBorderR8;
+        private static GUIStyle sQrFillR6;
+        private static GUIStyle sQrBorderR6;
+        private static GUIStyle sQrFillR4;
+        private static GUIStyle sQrBorderR4;
+        private static Texture2D sQrDotTex;
+        private static readonly GUIContent sQrEmptyContent = new GUIContent("");
+
+        // Neutral dark-graphite palette + toned semantics
+        private static readonly Color QrPanelBg = new Color(0.078f, 0.078f, 0.086f, 0.94f);
+        private static readonly Color QrRaisedBg = new Color(0.114f, 0.114f, 0.125f, 0.96f);
+        private static readonly Color QrActiveBg = new Color(0.165f, 0.165f, 0.180f, 1.00f);
+        private static readonly Color QrRecessedBg = new Color(0.055f, 0.055f, 0.063f, 0.98f);
+        private static readonly Color QrHairline = new Color(0.929f, 0.929f, 0.949f, 0.08f);
+        private static readonly Color QrHairlineHover = new Color(0.929f, 0.929f, 0.949f, 0.15f);
+        private static readonly Color QrHairlineActive = new Color(0.929f, 0.929f, 0.949f, 0.12f);
+        private static readonly Color QrTopHighlight = new Color(1.00f, 1.00f, 1.00f, 0.05f);
+        private static readonly Color QrTextPrimary = new Color(0.929f, 0.929f, 0.937f, 1.00f);
+        private static readonly Color QrTextSecondary = new Color(0.631f, 0.631f, 0.651f, 1.00f);
+        private static readonly Color QrTextMuted = new Color(0.494f, 0.494f, 0.522f, 1.00f);
+        private static readonly Color QrBrandFallback = new Color(0.949f, 0.780f, 0.180f, 1.00f);
+        private static readonly Color QrGreen = new Color(0.298f, 0.765f, 0.541f, 1.00f);
+        private static readonly Color QrAmber = new Color(0.898f, 0.663f, 0.235f, 1.00f);
+        private static readonly Color QrRed = new Color(0.898f, 0.282f, 0.302f, 1.00f);
+        private static readonly Color QrLeaveHoverBg = new Color(0.220f, 0.094f, 0.102f, 0.96f);
+        private static readonly Color QrLeaveHoverBorder = new Color(0.898f, 0.282f, 0.302f, 0.38f);
+        private static readonly Color QrLeaveHoverText = new Color(0.949f, 0.549f, 0.561f, 1.00f);
+
+        private static Texture2D CreateRoundedRectTex(int size, int radius, bool borderOnly)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear,
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            float half = size * 0.5f;
+            float r = Mathf.Max(1f, radius - 0.5f);
+            float innerHalf = half - r;
+            var pixels = new Color[size * size];
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float px = Mathf.Abs(x + 0.5f - half) - innerHalf;
+                    float py = Mathf.Abs(y + 0.5f - half) - innerHalf;
+                    float ox = Mathf.Max(px, 0f);
+                    float oy = Mathf.Max(py, 0f);
+                    float dist = Mathf.Sqrt(ox * ox + oy * oy) + Mathf.Min(Mathf.Max(px, py), 0f) - r;
+                    float alpha = borderOnly
+                        ? Mathf.Clamp01(1f - Mathf.Abs(dist + 0.5f))
+                        : Mathf.Clamp01(0.5f - dist);
+                    pixels[y * size + x] = new Color(1f, 1f, 1f, alpha);
+                }
+            }
+            tex.SetPixels(pixels);
+            tex.Apply(false, true);
+            return tex;
+        }
+
+        private static Texture2D CreateCircleDotTex(int size)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear,
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            float half = size * 0.5f;
+            float r = half - 1f;
+            var pixels = new Color[size * size];
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = x + 0.5f - half;
+                    float dy = y + 0.5f - half;
+                    float dist = Mathf.Sqrt(dx * dx + dy * dy) - r;
+                    pixels[y * size + x] = new Color(1f, 1f, 1f, Mathf.Clamp01(0.5f - dist));
+                }
+            }
+            tex.SetPixels(pixels);
+            tex.Apply(false, true);
+            return tex;
+        }
+
+        private static GUIStyle MakeNineSliceStyle(int radius, bool borderOnly)
+        {
+            int size = radius * 2 + 8;
+            var tex = CreateRoundedRectTex(size, radius, borderOnly);
+            return new GUIStyle
+            {
+                border = new RectOffset(radius, radius, radius, radius),
+                padding = new RectOffset(0, 0, 0, 0),
+                margin = new RectOffset(0, 0, 0, 0),
+                overflow = new RectOffset(0, 0, 0, 0),
+                normal = { background = tex }
+            };
+        }
+
+        private static void EnsureQuickRoomResources()
+        {
+            if (sQrFillR12 == null)
+            {
+                sQrFillR12 = MakeNineSliceStyle(12, false);
+                sQrBorderR12 = MakeNineSliceStyle(12, true);
+                sQrFillR8 = MakeNineSliceStyle(8, false);
+                sQrBorderR8 = MakeNineSliceStyle(8, true);
+                sQrFillR6 = MakeNineSliceStyle(6, false);
+                sQrBorderR6 = MakeNineSliceStyle(6, true);
+                sQrFillR4 = MakeNineSliceStyle(4, false);
+                sQrBorderR4 = MakeNineSliceStyle(4, true);
+                sQrDotTex = CreateCircleDotTex(16);
+            }
+            if (sQrTitleStyle == null)
+            {
+                sQrTitleStyle = new GUIStyle(GUI.skin.label)
+                {
+                    fontSize = 12,
+                    fontStyle = FontStyle.Normal,
+                    alignment = TextAnchor.MiddleLeft,
+                    padding = new RectOffset(0, 0, 0, 0),
+                    margin = new RectOffset(0, 0, 0, 0),
+                    wordWrap = false,
+                    clipping = TextClipping.Clip,
+                    normal = { textColor = QrTextPrimary }
+                };
+            }
+            if (sQrMetaStyle == null)
+            {
+                sQrMetaStyle = new GUIStyle(GUI.skin.label)
+                {
+                    fontSize = 12,
+                    fontStyle = FontStyle.Normal,
+                    alignment = TextAnchor.MiddleRight,
+                    padding = new RectOffset(0, 0, 0, 0),
+                    margin = new RectOffset(0, 0, 0, 0),
+                    wordWrap = false,
+                    clipping = TextClipping.Clip,
+                    normal = { textColor = QrTextSecondary }
+                };
+            }
+            if (sQrFieldStyle == null)
+            {
+                sQrFieldStyle = new GUIStyle(GUI.skin.textField)
+                {
+                    fontSize = 13,
+                    fontStyle = FontStyle.Bold,
+                    alignment = TextAnchor.MiddleLeft,
+                    padding = new RectOffset(0, 0, 0, 0),
+                    margin = new RectOffset(0, 0, 0, 0),
+                    wordWrap = false,
+                    normal = { background = null, textColor = QrTextPrimary },
+                    focused = { background = null, textColor = QrTextPrimary },
+                    hover = { background = null, textColor = QrTextPrimary },
+                    active = { background = null, textColor = QrTextPrimary }
+                };
+            }
+            if (sQrPlaceholderStyle == null)
+            {
+                sQrPlaceholderStyle = new GUIStyle(GUI.skin.label)
+                {
+                    fontSize = 12,
+                    fontStyle = FontStyle.Normal,
+                    alignment = TextAnchor.MiddleLeft,
+                    padding = new RectOffset(0, 0, 0, 0),
+                    margin = new RectOffset(0, 0, 0, 0),
+                    wordWrap = false,
+                    normal = { textColor = QrTextMuted }
+                };
+            }
+            if (sQrBtnStyle == null)
+            {
+                sQrBtnStyle = new GUIStyle(GUI.skin.label)
+                {
+                    fontSize = 12,
+                    fontStyle = FontStyle.Bold,
+                    alignment = TextAnchor.MiddleCenter,
+                    padding = new RectOffset(0, 0, 0, 0),
+                    margin = new RectOffset(0, 0, 0, 0),
+                    wordWrap = false
+                };
+            }
+            if (sQrSegStyle == null)
+            {
+                sQrSegStyle = new GUIStyle(GUI.skin.label)
+                {
+                    fontSize = 11,
+                    fontStyle = FontStyle.Normal,
+                    alignment = TextAnchor.MiddleCenter,
+                    padding = new RectOffset(0, 0, 0, 0),
+                    margin = new RectOffset(0, 0, 0, 0),
+                    wordWrap = false
+                };
+            }
+            if (sQrKeycapStyle == null)
+            {
+                sQrKeycapStyle = new GUIStyle(GUI.skin.label)
+                {
+                    fontSize = 10,
+                    fontStyle = FontStyle.Normal,
+                    alignment = TextAnchor.MiddleCenter,
+                    padding = new RectOffset(0, 0, 0, 0),
+                    margin = new RectOffset(0, 0, 0, 0),
+                    normal = { textColor = QrTextMuted }
+                };
+            }
+            if (sQrPillNameStyle == null)
+            {
+                sQrPillNameStyle = new GUIStyle(GUI.skin.label)
+                {
+                    fontSize = 12,
+                    fontStyle = FontStyle.Normal,
+                    alignment = TextAnchor.MiddleLeft,
+                    padding = new RectOffset(0, 0, 0, 0),
+                    margin = new RectOffset(0, 0, 0, 0),
+                    wordWrap = false,
+                    normal = { textColor = QrTextPrimary }
+                };
+            }
+            if (sQrPillMetaStyle == null)
+            {
+                sQrPillMetaStyle = new GUIStyle(GUI.skin.label)
+                {
+                    fontSize = 11,
+                    fontStyle = FontStyle.Normal,
+                    alignment = TextAnchor.MiddleRight,
+                    padding = new RectOffset(0, 0, 0, 0),
+                    margin = new RectOffset(0, 0, 0, 0),
+                    wordWrap = false,
+                    normal = { textColor = QrTextMuted }
+                };
+            }
+        }
+
+        private static GUIStyle ResolveQrStyle(int radius, bool borderOnly)
+        {
+            if (radius >= 12) return borderOnly ? sQrBorderR12 : sQrFillR12;
+            if (radius >= 8) return borderOnly ? sQrBorderR8 : sQrFillR8;
+            if (radius >= 6) return borderOnly ? sQrBorderR6 : sQrFillR6;
+            return borderOnly ? sQrBorderR4 : sQrFillR4;
+        }
+
+        private static void DrawQrRoundedFill(Rect r, int radius, Color c)
+        {
+            if (Event.current == null || Event.current.type != EventType.Repaint) return;
+            GUIStyle st = ResolveQrStyle(radius, false);
+            if (st == null) return;
+            Color prev = GUI.color;
+            GUI.color = c;
+            st.Draw(r, false, false, false, false);
+            GUI.color = prev;
+        }
+
+        private static void DrawQrRoundedBorder(Rect r, int radius, Color c)
+        {
+            if (Event.current == null || Event.current.type != EventType.Repaint) return;
+            GUIStyle st = ResolveQrStyle(radius, true);
+            if (st == null) return;
+            Color prev = GUI.color;
+            GUI.color = c;
+            st.Draw(r, false, false, false, false);
+            GUI.color = prev;
+        }
+
+        private static void DrawQrDot(Rect r, Color c)
+        {
+            if (Event.current == null || Event.current.type != EventType.Repaint || sQrDotTex == null) return;
+            Color prev = GUI.color;
+            GUI.color = c;
+            GUI.DrawTexture(r, sQrDotTex, ScaleMode.StretchToFill, true);
+            GUI.color = prev;
+        }
+
+        private static Color GetContrastTextColor(Color bg)
+        {
+            float lum = 0.2126f * bg.r + 0.7152f * bg.g + 0.0722f * bg.b;
+            return lum > 0.48f
+                ? new Color(0.067f, 0.067f, 0.075f, 1f)
+                : new Color(0.957f, 0.957f, 0.965f, 1f);
+        }
         private static readonly Color HudBg = new Color(0.059f, 0.043f, 0.102f, 0.86f);
         private static readonly Color HudBorder = new Color(0.45f, 0.33f, 0.72f, 0.65f);
         private static readonly Color HudAccent = new Color(0.718f, 0.580f, 0.957f, 1f);
@@ -202,7 +496,10 @@ namespace YellowBotMenu
                 if (Owner == null || Event.current == null) return;
                 GUI.depth = -500;
                 if (!BananaEmoteWheel.IsOpen)
+                {
                     Owner.DrawQuickRoomJoinHudOnGui();
+                    AiLoggingGui.DrawOnGui(Owner);
+                }
                 if (Event.current.type == EventType.Repaint)
                     Owner.DrawVisualModsOnGui();
             }
@@ -251,6 +548,68 @@ namespace YellowBotMenu
                 UnityEngine.Object.Destroy(visualModsOverlayGo);
                 visualModsOverlayGo = null;
                 visualModsOverlay = null;
+            }
+        }
+
+        private static bool ColorsDiffer(Color a, Color b) =>
+            Mathf.Abs(a.r - b.r) > 0.015f || Mathf.Abs(a.g - b.g) > 0.015f || Mathf.Abs(a.b - b.b) > 0.015f;
+
+        private static Color ReadMatColorSafe(Material m, Color fallback)
+        {
+            if (m == null) return fallback;
+            if (m.HasProperty("_BaseColor")) return m.GetColor("_BaseColor");
+            if (m.HasProperty("_Color")) return m.color;
+            return fallback;
+        }
+
+        private void SyncAllPlayerColorCodes(float now)
+        {
+            if (now - lastPlayerColorSyncAt < 0.30f) return;
+            lastPlayerColorSyncAt = now;
+            if (!PhotonNetwork.InRoom && VRRig.LocalRig == null) return;
+
+            UnityEngine.Object[] objs = WsFindObjects("VRRig", 1.25f);
+            for (int i = 0; i < objs.Length; i++)
+            {
+                var rig = objs[i] as VRRig;
+                if (rig == null || !rig.gameObject.activeInHierarchy) continue;
+                try
+                {
+                    if (!rig.isLocal && !rig.colorInitialized) continue;
+                    Color raw = rig.playerColor;
+                    if (float.IsNaN(raw.r) || float.IsNaN(raw.g) || float.IsNaN(raw.b) ||
+                        float.IsInfinity(raw.r) || float.IsInfinity(raw.g) || float.IsInfinity(raw.b))
+                        continue;
+
+                    Color c = new Color(Mathf.Clamp01(raw.r), Mathf.Clamp01(raw.g), Mathf.Clamp01(raw.b), 1f);
+                    var br = rig.bodyRenderer;
+                    if (br == null) continue;
+
+                    Material defInst = rig.myDefaultSkinMaterialInstance ?? br.myDefaultSkinMaterialInstance;
+                    if (defInst != null && ColorsDiffer(ReadMatColorSafe(defInst, c), c))
+                    {
+                        br.UpdateColor(c);
+                    }
+
+                    bool wearingNormalFur = rig.setMatIndex == 0 &&
+                        rig.CurrentCosmeticSkin == null &&
+                        rig.CurrentModeSkin == null &&
+                        rig.TemporaryEffectSkin == null;
+                    if (wearingNormalFur)
+                    {
+                        Material curShared = rig.mainSkin != null ? rig.mainSkin.sharedMaterial : null;
+                        if (defInst != null && curShared != defInst)
+                        {
+                            br.SetMaterialIndex(0);
+                            br.UpdateColor(c);
+                        }
+                        else if (curShared != null && ColorsDiffer(ReadMatColorSafe(curShared, c), c))
+                        {
+                            br.UpdateColor(c);
+                        }
+                    }
+                }
+                catch { }
             }
         }
 
@@ -313,6 +672,7 @@ namespace YellowBotMenu
         private void TickVisualMods(float now)
         {
             EnsureVisualModsOverlay();
+            SyncAllPlayerColorCodes(now);
             ApplyWorldVisuals(now);
             ApplyPcFov();
 
@@ -788,25 +1148,23 @@ namespace YellowBotMenu
 
         private (string text, Color color) FormatQuickJoinError(string code, bool existingOnly)
         {
-            var errRed = new Color(1f, 0.36f, 0.38f, 1f);
-            var errAmber = new Color(1f, 0.76f, 0.24f, 1f);
             if (quickRoomJoinSawFull || quickRoomJoinLastErrCode == ErrorCode.GameFull)
-                return ($"ROOM FULL ({code})", errRed);
+                return ($"Room full · {code}", QrRed);
             if (quickRoomJoinSawClosed || quickRoomJoinLastErrCode == ErrorCode.GameClosed)
-                return ($"ROOM CLOSED ({code})", errRed);
+                return ($"Room closed · {code}", QrRed);
             if (quickRoomJoinLastErrCode == ErrorCode.GameDoesNotExist || existingOnly)
-                return ($"NOT FOUND ({code})", errAmber);
+                return ($"Not found · {code}", QrAmber);
             if (quickRoomJoinLastErrCode == ErrorCode.MaxCcuReached)
-                return ("SERVER FULL (CCU)", errRed);
+                return ("Server full", QrRed);
             if (quickRoomJoinLastErrCode == ErrorCode.JoinFailedFoundActiveJoiner)
-                return ($"ALREADY JOINING ({code})", errAmber);
+                return ("Already joining", QrAmber);
             if (quickRoomJoinLastErrCode == ErrorCode.JoinFailedFoundExcludedUserId || quickRoomJoinLastErrCode == 32748)
-                return ($"BLOCKED ({code})", errRed);
+                return ($"Blocked · {code}", QrRed);
             if (!PhotonNetwork.IsConnected && (NetworkSystem.Instance == null || !NetworkSystem.Instance.IsOnline))
-                return ("OFFLINE / NO NET", errRed);
+                return ("Offline", QrRed);
             if (quickRoomJoinLastErrCode != 0)
-                return ($"JOIN ERR {quickRoomJoinLastErrCode}", errRed);
-            return ($"JOIN FAILED ({code})", errRed);
+                return ($"Join error {quickRoomJoinLastErrCode}", QrRed);
+            return ("Join failed", QrRed);
         }
 
         private void SummonBotsAfterQuickJoin()
@@ -831,7 +1189,7 @@ namespace YellowBotMenu
             if (visualModsOverlay == null)
             {
                 try { _ = NetworkSystem.Instance?.ReturnToSinglePlayer(); } catch { }
-                SetQuickRoomStatus("Left room", 3f, new Color(0.82f, 0.84f, 0.90f, 1f));
+                SetQuickRoomStatus("Left room", 3f, QrTextSecondary);
                 return;
             }
             quickRoomJoinRoutine = visualModsOverlay.StartCoroutine(QuickLeaveRoomCoroutine());
@@ -839,7 +1197,7 @@ namespace YellowBotMenu
 
         private System.Collections.IEnumerator QuickLeaveRoomCoroutine()
         {
-            SetQuickRoomStatus("Leaving room...", 4f);
+            SetQuickRoomStatus("Leaving", 4f, QrAmber);
             System.Threading.Tasks.Task leaveTask = null;
             try { leaveTask = NetworkSystem.Instance?.ReturnToSinglePlayer(); } catch { }
             float deadline = Time.realtimeSinceStartup + 4.0f;
@@ -849,7 +1207,7 @@ namespace YellowBotMenu
             {
                 yield return new WaitForSeconds(0.10f);
             }
-            SetQuickRoomStatus("Left room", 3f, new Color(0.82f, 0.84f, 0.90f, 1f));
+            SetQuickRoomStatus("Left room", 3f, QrTextSecondary);
             quickRoomJoinRoutine = null;
         }
 
@@ -858,14 +1216,14 @@ namespace YellowBotMenu
             string code = SanitizeQuickRoomCode(rawCode);
             if (string.IsNullOrEmpty(code))
             {
-                SetQuickRoomStatus("Enter a room code", 2.5f, new Color(1f, 0.76f, 0.24f, 1f));
+                SetQuickRoomStatus("Enter a room code", 2.5f, QrAmber);
                 return;
             }
             QuickRoomJoinInput = code;
             EnsureVisualModsOverlay();
             if (visualModsOverlay == null)
             {
-                SetQuickRoomStatus("Overlay unavailable", 3f, new Color(1f, 0.36f, 0.38f, 1f));
+                SetQuickRoomStatus("Overlay unavailable", 3f, QrRed);
                 return;
             }
             if (quickRoomJoinRoutine != null)
@@ -878,8 +1236,6 @@ namespace YellowBotMenu
 
         private System.Collections.IEnumerator QuickJoinRoomCoroutine(string code)
         {
-            var okGreen = new Color(0.32f, 0.94f, 0.56f, 1f);
-            var errRed = new Color(1f, 0.36f, 0.38f, 1f);
             bool existingOnly = QuickRoomJoinExistingOnly;
 
             if (PhotonNetwork.InRoom && PhotonNetwork.CurrentRoom != null &&
@@ -888,7 +1244,7 @@ namespace YellowBotMenu
                 SummonBotsAfterQuickJoin();
                 int curCnt = PhotonNetwork.CurrentRoom.PlayerCount;
                 int curMax = PhotonNetwork.CurrentRoom.MaxPlayers;
-                SetQuickRoomStatus($"In {PhotonNetwork.CurrentRoom.Name} ({curCnt}/{curMax}) · Bots", 4f, okGreen);
+                SetQuickRoomStatus($"In {PhotonNetwork.CurrentRoom.Name} · {curCnt}/{curMax}", 4f, QrGreen);
                 quickRoomJoinRoutine = null;
                 yield break;
             }
@@ -897,7 +1253,7 @@ namespace YellowBotMenu
             quickRoomJoinLastErrMsg = "";
             quickRoomJoinSawFull = false;
             quickRoomJoinSawClosed = false;
-            SetQuickRoomStatus(existingOnly ? $"Finding {code}..." : $"Joining {code}...", 15f);
+            SetQuickRoomStatus(existingOnly ? $"Finding {code}" : $"Joining {code}", 15f, QrAmber);
 
             // Cleanly leave any current different room via NetworkSystem (never raw PhotonNetwork.Disconnect)
             if ((NetworkSystem.Instance != null && NetworkSystem.Instance.InRoom) || PhotonNetwork.InRoom)
@@ -918,7 +1274,7 @@ namespace YellowBotMenu
             {
                 if (NetworkSystem.Instance == null)
                 {
-                    SetQuickRoomStatus("OFFLINE / NO NET", 5f, errRed);
+                    SetQuickRoomStatus("Offline", 5f, QrRed);
                     BananaLegsWalkSim.ActiveConsole?.ShowToast("NetworkSystem unavailable", 3f);
                     quickRoomJoinRoutine = null;
                     yield break;
@@ -935,7 +1291,7 @@ namespace YellowBotMenu
                 try { joinTask = NetworkSystem.Instance.ConnectToRoom(code, cfg, -1); }
                 catch
                 {
-                    SetQuickRoomStatus($"JOIN FAILED ({code})", 5f, errRed);
+                    SetQuickRoomStatus("Join failed", 5f, QrRed);
                     quickRoomJoinRoutine = null;
                     yield break;
                 }
@@ -954,13 +1310,13 @@ namespace YellowBotMenu
                     string rName = PhotonNetwork.CurrentRoom?.Name ?? NetworkSystem.Instance.RoomName ?? code;
                     int cnt = PhotonNetwork.CurrentRoom?.PlayerCount ?? NetworkSystem.Instance.RoomPlayerCount;
                     int max = PhotonNetwork.CurrentRoom?.MaxPlayers ?? 10;
-                    SetQuickRoomStatus($"Joined {rName} ({cnt}/{max}) · Bots", 6f, okGreen);
-                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Joined {rName} ({cnt}/{max}) — Bots following", 3.5f);
+                    SetQuickRoomStatus($"Joined {rName} · {cnt}/{max}", 6f, QrGreen);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Joined {rName} ({cnt}/{max}) · bots following", 3.5f);
                 }
                 else if (result == NetJoinResult.Failed_Full)
                 {
-                    SetQuickRoomStatus($"ROOM FULL ({code})", 6f, errRed);
-                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Room {code} is FULL!", 3.5f);
+                    SetQuickRoomStatus($"Room full · {code}", 6f, QrRed);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Room {code} is full", 3.5f);
                 }
                 else
                 {
@@ -974,7 +1330,7 @@ namespace YellowBotMenu
                 var pnc = GorillaNetworking.PhotonNetworkController.Instance;
                 if (pnc == null)
                 {
-                    SetQuickRoomStatus("OFFLINE / NO NET", 5f, errRed);
+                    SetQuickRoomStatus("Offline", 5f, QrRed);
                     BananaLegsWalkSim.ActiveConsole?.ShowToast("PhotonNetworkController unavailable", 3f);
                     quickRoomJoinRoutine = null;
                     yield break;
@@ -991,7 +1347,7 @@ namespace YellowBotMenu
                 }
                 catch
                 {
-                    SetQuickRoomStatus($"JOIN FAILED ({code})", 5f, errRed);
+                    SetQuickRoomStatus("Join failed", 5f, QrRed);
                     quickRoomJoinRoutine = null;
                     yield break;
                 }
@@ -1012,23 +1368,23 @@ namespace YellowBotMenu
                     string rName = PhotonNetwork.CurrentRoom?.Name ?? NetworkSystem.Instance?.RoomName ?? code;
                     int cnt = PhotonNetwork.CurrentRoom?.PlayerCount ?? (NetworkSystem.Instance?.RoomPlayerCount ?? 1);
                     int max = PhotonNetwork.CurrentRoom?.MaxPlayers ?? 10;
-                    SetQuickRoomStatus($"Joined {rName} ({cnt}/{max}) · Bots", 6f, okGreen);
-                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Joined {rName} ({cnt}/{max}) — Bots following", 3.5f);
+                    SetQuickRoomStatus($"Joined {rName} · {cnt}/{max}", 6f, QrGreen);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Joined {rName} ({cnt}/{max}) · bots following", 3.5f);
                 }
                 else if (cbResult == NetJoinResult.FallbackCreated)
                 {
                     SummonBotsAfterQuickJoin();
                     string rName = PhotonNetwork.CurrentRoom?.Name ?? NetworkSystem.Instance?.RoomName ?? code;
                     int max = PhotonNetwork.CurrentRoom?.MaxPlayers ?? 10;
-                    Color acc = config != null ? config.GetAccentColor() : HudAccent;
+                    Color acc = config != null ? config.GetAccentColor() : QrBrandFallback;
                     acc.a = 1f;
-                    SetQuickRoomStatus($"Created {rName} (1/{max}) · Bots", 6f, acc);
-                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Created new room {rName} — Bots following", 3.5f);
+                    SetQuickRoomStatus($"Created {rName} · 1/{max}", 6f, acc);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Created {rName} · bots following", 3.5f);
                 }
                 else if (cbResult == NetJoinResult.Failed_Full)
                 {
-                    SetQuickRoomStatus($"ROOM FULL ({code})", 6f, errRed);
-                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Room {code} is FULL!", 3.5f);
+                    SetQuickRoomStatus($"Room full · {code}", 6f, QrRed);
+                    BananaLegsWalkSim.ActiveConsole?.ShowToast($"Room {code} is full", 3.5f);
                 }
                 else
                 {
@@ -1047,38 +1403,69 @@ namespace YellowBotMenu
                 IsQuickRoomJoinTyping = false;
                 return;
             }
-            EnsureGuiStyles();
+            EnsureQuickRoomResources();
+
             const string ctrlName = "BananaQuickRoomCodeField";
-            Color accent = config != null ? config.GetAccentColor() : HudAccent;
-            Color rawBg = config != null ? config.GetRecessedBgColor() : new Color(0.08f, 0.08f, 0.10f, 0.85f);
-            Color panelBg = new Color(rawBg.r * 0.72f, rawBg.g * 0.72f, rawBg.b * 0.76f, 0.88f);
-            Color border = new Color(accent.r, accent.g, accent.b, 0.55f);
-            Color textCol = config != null ? config.GetPrimaryTextColor() : Color.white;
+            Event ev = Event.current;
+            Vector2 mousePos = ev != null ? ev.mousePosition : new Vector2(-999f, -999f);
+
+            Color accent = config != null ? config.GetAccentColor() : QrBrandFallback;
             accent.a = 1f;
-            textCol.a = 1f;
+            Color accentHover = Color.Lerp(accent, Color.white, 0.12f);
+            accentHover.a = 1f;
+
+            bool inRoom = PhotonNetwork.InRoom && PhotonNetwork.CurrentRoom != null;
+            string roomName = inRoom ? PhotonNetwork.CurrentRoom.Name : null;
+            bool isBusy = quickRoomJoinRoutine != null;
+            bool hasLiveStatus = Time.realtimeSinceStartup < quickRoomJoinStatusUntil && !string.IsNullOrEmpty(quickRoomJoinStatus);
+
+            Color dotColor = QrTextMuted;
+            if (isBusy)
+                dotColor = QrAmber;
+            else if (hasLiveStatus && quickRoomJoinHasCustomColor)
+                dotColor = quickRoomJoinStatusColor;
+            else if (inRoom)
+                dotColor = QrGreen;
+
+            string botRatio = $"{EngineJoinedCount}/{BotCount}";
 
             if (quickRoomJoinCollapsed)
             {
-                Rect pill = new Rect(Screen.width - 124f, 12f, 112f, 26f);
-                DrawRectSolid(pill, panelBg);
-                DrawRectBorder(pill, 1.2f, border);
-                DrawRectSolid(new Rect(pill.x, pill.y, 3f, pill.height), accent);
-                var oldC = GUI.color;
-                GUI.color = textCol;
-                if (GUI.Button(new Rect(pill.x + 4f, pill.y, pill.width - 4f, pill.height), "ROOM JOIN +", GUIStyle.none))
-                {
+                string pillLabel = !string.IsNullOrEmpty(roomName) ? roomName : "Room joiner";
+                float labelW = Mathf.Ceil(sQrPillNameStyle.CalcSize(new GUIContent(pillLabel)).x);
+                float metaW = Mathf.Ceil(sQrPillMetaStyle.CalcSize(new GUIContent(botRatio)).x);
+                float rawW = 12f + 6f + 8f + labelW + 10f + metaW + 10f + 10f + 12f;
+                float pillW = Mathf.Clamp(Mathf.Ceil(rawW / 4f) * 4f, 136f, 240f);
+                Rect pill = new Rect(Screen.width - pillW - 12f, 12f, pillW, 32f);
+                bool pillHover = pill.Contains(mousePos);
+
+                DrawQrRoundedFill(pill, 8, pillHover ? QrRaisedBg : QrPanelBg);
+                DrawQrRoundedBorder(pill, 8, pillHover ? QrHairlineHover : QrHairline);
+                DrawQrDot(new Rect(pill.x + 12f, pill.y + 13f, 6f, 6f), dotColor);
+
+                float nameW = Mathf.Max(40f, pillW - 12f - 14f - metaW - 36f);
+                GUI.Label(new Rect(pill.x + 26f, pill.y, nameW, 32f), pillLabel, sQrPillNameStyle);
+                GUI.Label(new Rect(pill.xMax - 32f - metaW, pill.y, metaW, 32f), botRatio, sQrPillMetaStyle);
+
+                // Geometric '+' expand glyph
+                float px = pill.xMax - 20f;
+                float py = pill.y + 16f;
+                Color plusCol = pillHover ? QrTextPrimary : QrTextMuted;
+                DrawRectSolid(new Rect(px - 3.5f, py - 0.75f, 7f, 1.5f), plusCol);
+                DrawRectSolid(new Rect(px - 0.75f, py - 3.5f, 1.5f, 7f), plusCol);
+
+                if (GUI.Button(pill, sQrEmptyContent, GUIStyle.none))
                     quickRoomJoinCollapsed = false;
-                }
-                GUI.color = oldC;
+
                 IsQuickRoomJoinTyping = false;
                 return;
             }
 
-            const float w = 264f;
-            const float h = 82f;
+            const float w = 280f;
+            const float h = 116f;
+            const float pad = 12f;
             Rect panel = new Rect(Screen.width - w - 12f, 12f, w, h);
 
-            Event ev = Event.current;
             if (ev != null && ev.type == EventType.MouseDown && !panel.Contains(ev.mousePosition))
             {
                 if (GUI.GetNameOfFocusedControl() == ctrlName)
@@ -1099,34 +1486,42 @@ namespace YellowBotMenu
                 }
             }
 
-            DrawRectSolid(panel, panelBg);
-            DrawRectBorder(panel, 1.2f, border);
-            DrawRectSolid(new Rect(panel.x, panel.y, w, 2.5f), accent);
+            // Panel shell: neutral graphite, 1px hairline, subtle top inset highlight
+            DrawQrRoundedFill(panel, 12, QrPanelBg);
+            DrawQrRoundedBorder(panel, 12, QrHairline);
+            DrawRectSolid(new Rect(panel.x + 12f, panel.y + 1f, w - 24f, 1f), QrTopHighlight);
 
-            // Header row: title + live room/status badge + collapse button
-            bool hasLiveStatus = Time.realtimeSinceStartup < quickRoomJoinStatusUntil && !string.IsNullOrEmpty(quickRoomJoinStatus);
-            string badge;
+            // Row 1: status dot, title, right-aligned telemetry/status, collapse glyph
+            float row1Y = panel.y + pad;
+            DrawQrDot(new Rect(panel.x + pad, row1Y + 7f, 6f, 6f), dotColor);
+            GUI.Label(new Rect(panel.x + 24f, row1Y, 84f, 20f), "Room joiner", sQrTitleStyle);
+
+            string metaText;
+            Color metaCol = QrTextSecondary;
             if (hasLiveStatus)
             {
-                badge = quickRoomJoinStatus;
+                metaText = quickRoomJoinStatus;
+                metaCol = quickRoomJoinHasCustomColor ? quickRoomJoinStatusColor : QrTextSecondary;
             }
-            else if (PhotonNetwork.InRoom && PhotonNetwork.CurrentRoom != null)
+            else if (inRoom)
             {
-                badge = $"{PhotonNetwork.CurrentRoom.Name} · {EngineJoinedCount}/{BotCount}";
+                metaText = $"{roomName} · {botRatio}";
+                metaCol = QrTextSecondary;
             }
             else
             {
-                badge = $"No room · {EngineJoinedCount}/{BotCount}";
+                metaText = $"No room · {botRatio}";
+                metaCol = QrTextMuted;
             }
-            sHudTitleStyle.normal.textColor = textCol;
-            sHudSmallStyle.normal.textColor = new Color(textCol.r * 0.80f, textCol.g * 0.80f, textCol.b * 0.84f, 0.92f);
-            GUI.Label(new Rect(panel.x + 8f, panel.y + 5f, 68f, 18f), "ROOM JOIN", sHudSmallStyle);
-            Color prevBadgeCol = sHudSmallStyle.normal.textColor;
-            if (hasLiveStatus && quickRoomJoinHasCustomColor)
-                sHudSmallStyle.normal.textColor = quickRoomJoinStatusColor;
-            GUI.Label(new Rect(panel.x + 76f, panel.y + 5f, w - 102f, 18f), badge, sHudSmallStyle);
-            sHudSmallStyle.normal.textColor = prevBadgeCol;
-            if (GUI.Button(new Rect(panel.x + w - 24f, panel.y + 4f, 18f, 18f), "−", sHudSmallStyle))
+            sQrMetaStyle.normal.textColor = metaCol;
+            GUI.Label(new Rect(panel.x + 108f, row1Y, 132f, 20f), metaText, sQrMetaStyle);
+
+            Rect collapseRect = new Rect(panel.xMax - pad - 20f, row1Y, 20f, 20f);
+            bool collapseHover = collapseRect.Contains(mousePos);
+            if (collapseHover)
+                DrawQrRoundedFill(collapseRect, 6, QrActiveBg);
+            DrawRectSolid(new Rect(collapseRect.x + 6f, collapseRect.y + 9.25f, 8f, 1.5f), collapseHover ? QrTextPrimary : QrTextMuted);
+            if (GUI.Button(collapseRect, sQrEmptyContent, GUIStyle.none))
             {
                 quickRoomJoinCollapsed = true;
                 GUI.FocusControl(null);
@@ -1134,68 +1529,101 @@ namespace YellowBotMenu
                 return;
             }
 
-            // Input + JOIN button row
-            Rect inputRect = new Rect(panel.x + 8f, panel.y + 28f, 176f, 24f);
-            DrawRectSolid(inputRect, new Color(0.03f, 0.03f, 0.05f, 0.82f));
-            DrawRectBorder(inputRect, 1f, new Color(1f, 1f, 1f, 0.16f));
+            // Row 2: room code input well with focus ring + return keycap + primary Join button
+            float row2Y = panel.y + 40f;
+            Rect inputRect = new Rect(panel.x + pad, row2Y, 184f, 32f);
+            bool inputFocused = GUI.GetNameOfFocusedControl() == ctrlName;
+            bool inputHover = inputRect.Contains(mousePos);
+            Color inputBorder = inputFocused
+                ? new Color(accent.r, accent.g, accent.b, 0.75f)
+                : (inputHover ? QrHairlineHover : QrHairline);
 
-            var fieldStyle = new GUIStyle(GUI.skin.textField)
-            {
-                fontSize = 12,
-                fontStyle = FontStyle.Bold,
-                alignment = TextAnchor.MiddleLeft,
-                normal = { background = null, textColor = textCol },
-                focused = { background = null, textColor = textCol },
-                hover = { background = null, textColor = textCol },
-                active = { background = null, textColor = textCol }
-            };
+            DrawQrRoundedFill(inputRect, 8, QrRecessedBg);
+            DrawQrRoundedBorder(inputRect, 8, inputBorder);
+
+            Color prevCursor = GUI.skin.settings.cursorColor;
+            GUI.skin.settings.cursorColor = QrTextPrimary;
             GUI.SetNextControlName(ctrlName);
-            string edited = GUI.TextField(new Rect(inputRect.x + 6f, inputRect.y + 1f, inputRect.width - 12f, inputRect.height - 2f), QuickRoomJoinInput ?? "", 16, fieldStyle);
+            Rect fieldRect = new Rect(inputRect.x + 10f, inputRect.y + 2f, inputRect.width - 44f, inputRect.height - 4f);
+            string edited = GUI.TextField(fieldRect, QuickRoomJoinInput ?? "", 16, sQrFieldStyle);
+            GUI.skin.settings.cursorColor = prevCursor;
             QuickRoomJoinInput = SanitizeQuickRoomCode(edited);
-            if (string.IsNullOrEmpty(QuickRoomJoinInput) && GUI.GetNameOfFocusedControl() != ctrlName)
-            {
-                Color prevPh = sHudSmallStyle.normal.textColor;
-                sHudSmallStyle.normal.textColor = new Color(textCol.r, textCol.g, textCol.b, 0.42f);
-                GUI.Label(new Rect(inputRect.x + 6f, inputRect.y + 3f, inputRect.width - 12f, inputRect.height - 4f), "ROOM CODE...", sHudSmallStyle);
-                sHudSmallStyle.normal.textColor = prevPh;
-            }
 
-            Rect btnRect = new Rect(inputRect.xMax + 6f, inputRect.y, 66f, 24f);
-            DrawRectSolid(btnRect, accent);
-            var btnStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 11,
-                fontStyle = FontStyle.Bold,
-                alignment = TextAnchor.MiddleCenter,
-                normal = { textColor = new Color(0.05f, 0.05f, 0.07f, 1f) }
-            };
-            if (GUI.Button(btnRect, "JOIN", btnStyle))
+            if (string.IsNullOrEmpty(QuickRoomJoinInput) && !inputFocused)
+                GUI.Label(fieldRect, "Room code", sQrPlaceholderStyle);
+
+            Rect keycapRect = new Rect(inputRect.xMax - 28f, inputRect.y + 7f, 22f, 18f);
+            DrawQrRoundedFill(keycapRect, 4, QrRaisedBg);
+            DrawQrRoundedBorder(keycapRect, 4, QrHairline);
+            GUI.Label(keycapRect, "↵", sQrKeycapStyle);
+
+            Rect joinRect = new Rect(inputRect.xMax + 8f, row2Y, 64f, 32f);
+            bool joinHover = joinRect.Contains(mousePos);
+            Color joinFill = joinHover ? accentHover : accent;
+            DrawQrRoundedFill(joinRect, 8, joinFill);
+            sQrBtnStyle.normal.textColor = GetContrastTextColor(joinFill);
+            GUI.Label(joinRect, "Join", sQrBtnStyle);
+            if (GUI.Button(joinRect, sQrEmptyContent, GUIStyle.none))
             {
                 JoinRoomAndFollowBots(QuickRoomJoinInput);
                 GUI.FocusControl(null);
             }
 
-            // Footer row: Existing-Only toggle + Leave Room button
-            Rect modeRect = new Rect(panel.x + 8f, panel.y + 58f, 158f, 18f);
-            DrawRectSolid(modeRect, new Color(0.06f, 0.06f, 0.09f, 0.78f));
-            DrawRectBorder(modeRect, 1f, new Color(1f, 1f, 1f, 0.14f));
-            var footerStyle = new GUIStyle(GUI.skin.label)
+            // Row 3: segmented mode switch (Existing | Create) + quiet Leave button
+            float row3Y = panel.y + 80f;
+            Rect segRect = new Rect(panel.x + pad, row3Y, 172f, 24f);
+            DrawQrRoundedFill(segRect, 8, QrRecessedBg);
+            DrawQrRoundedBorder(segRect, 8, QrHairline);
+
+            Rect segExistRect = new Rect(segRect.x + 2f, segRect.y + 2f, 84f, 20f);
+            Rect segCreateRect = new Rect(segExistRect.xMax, segRect.y + 2f, 84f, 20f);
+            bool existHover = segExistRect.Contains(mousePos);
+            bool createHover = segCreateRect.Contains(mousePos);
+
+            if (QuickRoomJoinExistingOnly)
             {
-                fontSize = 10,
-                fontStyle = FontStyle.Bold,
-                alignment = TextAnchor.MiddleCenter,
-                normal = { textColor = new Color(textCol.r * 0.88f, textCol.g * 0.88f, textCol.b * 0.92f, 0.96f) }
-            };
-            if (GUI.Button(modeRect, QuickRoomJoinExistingOnly ? "Mode: Existing Only" : "Mode: Join / Create", footerStyle))
+                DrawQrRoundedFill(segExistRect, 6, QrActiveBg);
+                DrawQrRoundedBorder(segExistRect, 6, QrHairlineActive);
+                if (createHover) DrawQrRoundedFill(segCreateRect, 6, QrRaisedBg);
+            }
+            else
             {
-                QuickRoomJoinExistingOnly = !QuickRoomJoinExistingOnly;
-                SetQuickRoomStatus(QuickRoomJoinExistingOnly ? "Existing lobbies only" : "Join or create new", 2.5f);
+                if (existHover) DrawQrRoundedFill(segExistRect, 6, QrRaisedBg);
+                DrawQrRoundedFill(segCreateRect, 6, QrActiveBg);
+                DrawQrRoundedBorder(segCreateRect, 6, QrHairlineActive);
             }
 
-            Rect leaveRect = new Rect(panel.xMax - 92f, panel.y + 58f, 84f, 18f);
-            DrawRectSolid(leaveRect, new Color(0.18f, 0.08f, 0.09f, 0.78f));
-            DrawRectBorder(leaveRect, 1f, new Color(1f, 0.36f, 0.38f, 0.40f));
-            if (GUI.Button(leaveRect, "Leave Room", footerStyle))
+            sQrSegStyle.normal.textColor = QuickRoomJoinExistingOnly
+                ? QrTextPrimary
+                : (existHover ? QrTextSecondary : QrTextMuted);
+            GUI.Label(segExistRect, "Existing", sQrSegStyle);
+            if (GUI.Button(segExistRect, sQrEmptyContent, GUIStyle.none) && !QuickRoomJoinExistingOnly)
+            {
+                QuickRoomJoinExistingOnly = true;
+                if (config != null) config.QuickRoomJoinExistingOnly = true;
+                YellowBotPlugin.MarkConfigDirty();
+                SetQuickRoomStatus("Existing lobbies only", 2.5f, QrTextSecondary);
+            }
+
+            sQrSegStyle.normal.textColor = !QuickRoomJoinExistingOnly
+                ? QrTextPrimary
+                : (createHover ? QrTextSecondary : QrTextMuted);
+            GUI.Label(segCreateRect, "Create", sQrSegStyle);
+            if (GUI.Button(segCreateRect, sQrEmptyContent, GUIStyle.none) && QuickRoomJoinExistingOnly)
+            {
+                QuickRoomJoinExistingOnly = false;
+                if (config != null) config.QuickRoomJoinExistingOnly = false;
+                YellowBotPlugin.MarkConfigDirty();
+                SetQuickRoomStatus("Join or create room", 2.5f, QrTextSecondary);
+            }
+
+            Rect leaveRect = new Rect(segRect.xMax + 8f, row3Y, 76f, 24f);
+            bool leaveHover = leaveRect.Contains(mousePos);
+            DrawQrRoundedFill(leaveRect, 8, leaveHover ? QrLeaveHoverBg : QrRaisedBg);
+            DrawQrRoundedBorder(leaveRect, 8, leaveHover ? QrLeaveHoverBorder : QrHairline);
+            sQrSegStyle.normal.textColor = leaveHover ? QrLeaveHoverText : (inRoom ? QrTextSecondary : QrTextMuted);
+            GUI.Label(leaveRect, "Leave", sQrSegStyle);
+            if (GUI.Button(leaveRect, sQrEmptyContent, GUIStyle.none))
             {
                 LeaveRoomFromQuickHud();
                 GUI.FocusControl(null);

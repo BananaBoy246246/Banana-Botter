@@ -204,6 +204,8 @@ namespace YellowBotMenu
             KillProcessQuietly(ref urlPopupProc);
             KillProcessQuietly(ref ctrlPopupProc);
             try { httpCts?.Cancel(); } catch { }
+            try { httpCts?.Dispose(); } catch { }
+            httpCts = null;
             try { httpListener?.Stop(); } catch { }
             httpListener = null;
             apiPort = 0;
@@ -224,10 +226,14 @@ namespace YellowBotMenu
             catch { }
             try
             {
-                if (edgeProc != null && !edgeProc.HasExited)
+                if (edgeProc != null)
                 {
-                    if (!edgeProc.WaitForExit(1200))
-                        edgeProc.Kill();
+                    if (!edgeProc.HasExited)
+                    {
+                        if (!edgeProc.WaitForExit(200))
+                            edgeProc.Kill();
+                    }
+                    edgeProc.Dispose();
                 }
             }
             catch { }
@@ -413,6 +419,7 @@ namespace YellowBotMenu
                     CreateNoWindow = false
                 };
 
+                CloseEdgeWindow(IntPtr.Zero);
                 var p = Process.Start(psi);
                 if (p == null)
                 {
@@ -440,6 +447,7 @@ namespace YellowBotMenu
                 if (hwnd == IntPtr.Zero)
                 {
                     CurrentStatus = "Edge window not detected";
+                    CloseEdgeWindow(IntPtr.Zero);
                     return;
                 }
 

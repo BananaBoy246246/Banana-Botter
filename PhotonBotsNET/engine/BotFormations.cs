@@ -26,6 +26,7 @@ public struct BotFormationPose
     public int NativeHoldViewId;
     public V3 NativeHoldOffset;
     public bool EmoteHandled;
+    public bool ForceTeleport;
 }
 
 /// <summary>
@@ -81,6 +82,12 @@ public sealed class BotFormationCoordinator
     private int mode124EmoteFbSeq = -1;
     private int mode124EmoteFbIdx = -1;
     private double mode124EmoteFbStart;
+    private float mode124RideStepPhase;
+    private float mode124RideAmp;
+    private V3 mode124RidePrevPos;
+    private float mode124RidePrevYaw;
+    private V3 mode124RideVel;
+    private bool mode124RideInit;
     private int bipedalEmoteFbSeq = -1;
     private int bipedalEmoteFbIdx = -1;
     private double bipedalEmoteFbStart;
@@ -101,7 +108,7 @@ public sealed class BotFormationCoordinator
         {
             if (sReady)
                 syncStart = sStartAt;
-            else if (sPrep && (now - fbStart) < 0.65)
+            else if (sPrep && (now - fbStart) < 12.0)
                 syncStart = now;
         }
         double sampleTime = Math.Max(0.0, (now - syncStart) * eSpeed);
@@ -502,6 +509,7 @@ public sealed class BotFormationCoordinator
     private readonly List<LinkedBipedalPuppet> bipedalPuppets = new();
     private readonly Dictionary<int, PuppetGrabberState> puppetGrabbers = new();
     private int lastPuppetPoseResetSeq = -1;
+    private double lastUpdateClock = double.NaN;
     private readonly List<V3> spineTrail = new(SpineCap);
     private readonly Dictionary<int, BotFormationPose> slotPoses = new();
 
@@ -553,6 +561,7 @@ public sealed class BotFormationCoordinator
         bipedalPuppets.Clear();
         puppetGrabbers.Clear();
         lastPuppetPoseResetSeq = -1;
+        lastUpdateClock = double.NaN;
         rootPitch = 0f;
         rootRoll = 0f;
     }
@@ -575,9 +584,20 @@ public sealed class BotFormationCoordinator
             {
                 initialized = false;
                 lastMode = -1;
+                lastUpdateClock = double.NaN;
             }
             return;
         }
+
+        if (!double.IsNaN(lastUpdateClock))
+        {
+            double clockDelta = now - lastUpdateClock;
+            if (clockDelta <= 1e-6 && clockDelta > -1.0)
+                dt = 0f;
+            else if (clockDelta > 1e-6 && clockDelta < 0.25)
+                dt = Math.Min(dt, (float)clockDelta);
+        }
+        lastUpdateClock = now;
 
         if (s.mode != lastMode)
         {
@@ -613,6 +633,7 @@ public sealed class BotFormationCoordinator
             bipedalPuppets.Clear();
             puppetGrabbers.Clear();
             lastPuppetPoseResetSeq = -1;
+        lastUpdateClock = double.NaN;
             rootPitch = 0f;
             rootRoll = 0f;
         }
@@ -883,8 +904,16 @@ public sealed class BotFormationCoordinator
     {
         if (pose.IsLowerLimbRole && s != null && s.hasLegIkData)
         {
-            bool spiderArch = s.walkSimState == 14 && !pose.EmoteHandled && (!s.hasSpiderSurface || s.spiderSurfNormal.y < 0.70f || s.walkSimPitchDeg >= 26f);
-            float sign = spiderArch ? -1f : 1f;
+            // Preserve live tracked FBT knee poles computed by ApplyFullBodyLegs
+            if (s.hasFbtLegs && (s.fbtHasShKneeDirs || s.fbtHasKnees) && pose.UseForwardKneeIK && s.walkSimState != 14 && !pose.EmoteHandled)
+            {
+                pose.TargetBodyRot = s.legIkBodyInitRot;
+                return;
+            }
+            bool invertKneePole = !pose.EmoteHandled && (
+                (s.walkSimState == 14 && (!s.hasSpiderSurface || s.spiderSurfNormal.y < 0.70f || s.walkSimPitchDeg >= 26f)) ||
+                s.walkSimState == 16);
+            float sign = invertKneePole ? -1f : 1f;
             pose.UseForwardKneeIK = true;
             pose.TargetBodyRot = s.legIkBodyInitRot;
             pose.LeftElbowDir = new V3(s.legIkLeftElbowDir.x * sign, s.legIkLeftElbowDir.y * sign, s.legIkLeftElbowDir.z * sign);
@@ -917,10 +946,14 @@ public sealed class BotFormationCoordinator
 
     private static V3 WorldToLocalHand(V3 bodyPos, Q4 bodyRot, V3 worldTarget, float rigSc, float maxLen = 0.94f)
     {
+        if (!float.IsFinite(worldTarget.x) || !float.IsFinite(worldTarget.y) || !float.IsFinite(worldTarget.z) ||
+            !float.IsFinite(bodyPos.x) || !float.IsFinite(bodyPos.y) || !float.IsFinite(bodyPos.z))
+            return default;
         float invSc = rigSc > 0.01f ? 1f / rigSc : 1f;
         V3 d = new((worldTarget.x - bodyPos.x) * invSc, (worldTarget.y - bodyPos.y) * invSc, (worldTarget.z - bodyPos.z) * invSc);
         V3 loc = RigMath.Rotate(RigMath.Conjugate(RigMath.Normalize(bodyRot)), d);
         float len = (float)Math.Sqrt(loc.x * loc.x + loc.y * loc.y + loc.z * loc.z);
+        if (!float.IsFinite(len)) return default;
         if (len > maxLen && len > 1e-5f)
         {
             float sc = maxLen / len;
@@ -1050,6 +1083,182 @@ public sealed class BotFormationCoordinator
         legBotLRot = ComputeFusedUpperHandRot(legRot, lBackBR, lRightBR, isLeft: true, fBR, new V3(-nBR.x, -nBR.y, -nBR.z));
     }
 
+    private static V3 Cross3(V3 a, V3 b) =>
+        new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+
+    private static bool TryComputeKneeElbowDirLocal(
+        Q4 legRot, V3 hipSocketWorld, V3 kneeWorld, V3 footWorld,
+        V3 bodyFwd, V3 bodyRight, bool isLeftLeg, float rigSc, out V3 elbowDirLocal)
+    {
+        V3 rawRefFwd = NormVec(
+            new V3(
+                bodyFwd.x + (isLeftLeg ? bodyRight.x : -bodyRight.x) * 0.14f,
+                bodyFwd.y + (isLeftLeg ? bodyRight.y : -bodyRight.y) * 0.14f,
+                bodyFwd.z + (isLeftLeg ? bodyRight.z : -bodyRight.z) * 0.14f),
+            bodyFwd);
+
+        V3 hf = new(footWorld.x - hipSocketWorld.x, footWorld.y - hipSocketWorld.y, footWorld.z - hipSocketWorld.z);
+        float hfSq = hf.x * hf.x + hf.y * hf.y + hf.z * hf.z;
+        V3 worldDir = rawRefFwd;
+        if (hfSq >= 0.005f)
+        {
+            float hfInv = 1f / (float)Math.Sqrt(hfSq);
+            V3 axisDir = new(hf.x * hfInv, hf.y * hfInv, hf.z * hfInv);
+            float refDotAxis = rawRefFwd.x * axisDir.x + rawRefFwd.y * axisDir.y + rawRefFwd.z * axisDir.z;
+            V3 refProj = new(rawRefFwd.x - axisDir.x * refDotAxis, rawRefFwd.y - axisDir.y * refDotAxis, rawRefFwd.z - axisDir.z * refDotAxis);
+            V3 refFwd = NormVec(refProj, bodyFwd);
+
+            V3 mid = new((hipSocketWorld.x + footWorld.x) * 0.5f, (hipSocketWorld.y + footWorld.y) * 0.5f, (hipSocketWorld.z + footWorld.z) * 0.5f);
+            V3 toKnee = new(kneeWorld.x - mid.x, kneeWorld.y - mid.y, kneeWorld.z - mid.z);
+            float proj = toKnee.x * axisDir.x + toKnee.y * axisDir.y + toKnee.z * axisDir.z;
+            V3 ortho = new(toKnee.x - axisDir.x * proj, toKnee.y - axisDir.y * proj, toKnee.z - axisDir.z * proj);
+            float orthoLen = (float)Math.Sqrt(ortho.x * ortho.x + ortho.y * ortho.y + ortho.z * ortho.z);
+            float w = Math.Clamp((orthoLen - 0.03f * rigSc) / (0.09f * rigSc), 0f, 1f);
+            if (w <= 0.001f)
+            {
+                worldDir = refFwd;
+            }
+            else
+            {
+                float invO = 1f / orthoLen;
+                V3 orthoDir = new(ortho.x * invO, ortho.y * invO, ortho.z * invO);
+                V3 sideDir = NormVec(Cross3(axisDir, refFwd), bodyRight);
+                float dotFwd = Math.Max(orthoDir.x * refFwd.x + orthoDir.y * refFwd.y + orthoDir.z * refFwd.z, 0.78f);
+                float dotSide = Math.Clamp(orthoDir.x * sideDir.x + orthoDir.y * sideDir.y + orthoDir.z * sideDir.z, -0.45f, 0.45f);
+                V3 clamped = NormVec(
+                    new V3(refFwd.x * dotFwd + sideDir.x * dotSide, refFwd.y * dotFwd + sideDir.y * dotSide, refFwd.z * dotFwd + sideDir.z * dotSide),
+                    refFwd);
+                worldDir = NormVec(
+                    new V3(refFwd.x + (clamped.x - refFwd.x) * w, refFwd.y + (clamped.y - refFwd.y) * w, refFwd.z + (clamped.z - refFwd.z) * w),
+                    refFwd);
+            }
+        }
+
+        V3 loc = RigMath.Rotate(RigMath.Conjugate(RigMath.Normalize(legRot)), worldDir);
+        elbowDirLocal = NormVec(loc, new V3(0f, 0f, 1f));
+        return true;
+    }
+
+    private static int ComputeLiveVrHandPosition(BotState s)
+    {
+        if (s == null) return 0;
+        if (s.hasLiveHandPos) return s.liveHandPos;
+        int lT = Math.Clamp((int)Math.Round(s.vrLThumb * 9f), 0, 9);
+        int lG = Math.Clamp((int)Math.Round(s.vrLGrip * 9f), 0, 9);
+        int lI = Math.Clamp((int)Math.Round(s.vrLIndex * 9f), 0, 9);
+        int rT = Math.Clamp((int)Math.Round(s.vrRThumb * 9f), 0, 9);
+        int rG = Math.Clamp((int)Math.Round(s.vrRGrip * 9f), 0, 9);
+        int rI = Math.Clamp((int)Math.Round(s.vrRIndex * 9f), 0, 9);
+        return (lT * 100 + lG * 10 + lI) * 1000 + (rT * 100 + rG * 10 + rI);
+    }
+
+    private static void ApplyFullBodyLegs(
+        V3 upperPos, Q4 upperRot, float rigSc, float topGap, float fwdBias, Q4 flipZ, BotState s, V3 fallbackFwd, V3 fallbackRight,
+        out V3 legPos, out Q4 legRot,
+        out V3 legBotLPos, out Q4 legBotLRot,
+        out V3 legBotRPos, out Q4 legBotRRot,
+        out bool hasKneeIk, out V3 kneeLeftElbowDir, out V3 kneeRightElbowDir,
+        float surfY = float.NaN, bool hasSurfY = false)
+    {
+        // Keep the lower body rigidly welded to the upper body at the exact existing connection;
+        // FBT height calibration only scales foot/knee tracking relative to legPos.
+        upperRot = RigMath.Normalize(upperRot);
+        V3 hipOff = RigMath.Rotate(upperRot, new V3(0f, -topGap, fwdBias));
+        legPos = new V3(upperPos.x + hipOff.x, upperPos.y + hipOff.y, upperPos.z + hipOff.z);
+
+        bool fbtValid = float.IsFinite(s.fbtHipPos.x) && float.IsFinite(s.fbtHipPos.y) && float.IsFinite(s.fbtHipPos.z)
+            && float.IsFinite(s.fbtLFootPos.x) && float.IsFinite(s.fbtLFootPos.y) && float.IsFinite(s.fbtLFootPos.z)
+            && float.IsFinite(s.fbtRFootPos.x) && float.IsFinite(s.fbtRFootPos.y) && float.IsFinite(s.fbtRFootPos.z);
+        float dlx = s.fbtLFootPos.x - s.fbtHipPos.x, dly = s.fbtLFootPos.y - s.fbtHipPos.y, dlz = s.fbtLFootPos.z - s.fbtHipPos.z;
+        float drx = s.fbtRFootPos.x - s.fbtHipPos.x, dry = s.fbtRFootPos.y - s.fbtHipPos.y, drz = s.fbtRFootPos.z - s.fbtHipPos.z;
+        float maxReachSq = (2.5f * rigSc) * (2.5f * rigSc);
+        if (!fbtValid || (dlx * dlx + dly * dly + dlz * dlz) > maxReachSq || (drx * drx + dry * dry + drz * drz) > maxReachSq)
+        {
+            legRot = RigMath.Normalize(RigMath.Mul(upperRot, flipZ));
+            float fallbackStandY = (hasSurfY && float.IsFinite(surfY))
+                ? Math.Clamp((legPos.y - (surfY + 0.09f * rigSc)) / rigSc, 0.34f, 0.82f)
+                : 0.75f;
+            legBotRPos = new(0.115f, fallbackStandY, 0.02f);
+            legBotLPos = new(-0.115f, fallbackStandY, 0.02f);
+            legBotRRot = ComputeFusedFootRot(legRot, fallbackFwd, fallbackRight, isLeftHandBone: false, 0f);
+            legBotLRot = ComputeFusedFootRot(legRot, fallbackFwd, fallbackRight, isLeftHandBone: true, 0f);
+            hasKneeIk = false;
+            kneeLeftElbowDir = new V3(0f, 0f, 1f);
+            kneeRightElbowDir = new V3(0f, 0f, 1f);
+            return;
+        }
+
+        V3 lFootTarget = new(legPos.x + dlx, legPos.y + dly, legPos.z + dlz);
+        V3 rFootTarget = new(legPos.x + drx, legPos.y + dry, legPos.z + drz);
+        V3 lKneeTarget = new(legPos.x + (s.fbtLKneePos.x - s.fbtHipPos.x), legPos.y + (s.fbtLKneePos.y - s.fbtHipPos.y), legPos.z + (s.fbtLKneePos.z - s.fbtHipPos.z));
+        V3 rKneeTarget = new(legPos.x + (s.fbtRKneePos.x - s.fbtHipPos.x), legPos.y + (s.fbtRKneePos.y - s.fbtHipPos.y), legPos.z + (s.fbtRKneePos.z - s.fbtHipPos.z));
+
+        if (hasSurfY && float.IsFinite(surfY))
+        {
+            float minFootY = surfY + 0.09f * rigSc;
+            if (lFootTarget.y < minFootY)
+            {
+                float lift = minFootY - lFootTarget.y;
+                lFootTarget = new(lFootTarget.x, minFootY, lFootTarget.z);
+                lKneeTarget = new(lKneeTarget.x, lKneeTarget.y + lift, lKneeTarget.z);
+            }
+            if (rFootTarget.y < minFootY)
+            {
+                float lift = minFootY - rFootTarget.y;
+                rFootTarget = new(rFootTarget.x, minFootY, rFootTarget.z);
+                rKneeTarget = new(rKneeTarget.x, rKneeTarget.y + lift, rKneeTarget.z);
+            }
+        }
+
+        // Lock lower torso rotation 1:1 with upperRot (identical to normal Mode 124 puppet!)
+        legRot = RigMath.Normalize(RigMath.Mul(upperRot, flipZ));
+
+        // Under Rz(180°), bot.rightHand (legBotRPos) is world Left Foot; bot.leftHand (legBotLPos) is world Right Foot.
+        legBotRPos = WorldToLocalHand(legPos, legRot, lFootTarget, rigSc, maxLen: 0.96f);
+        legBotLPos = WorldToLocalHand(legPos, legRot, rFootTarget, rigSc, maxLen: 0.96f);
+
+        V3 lUp = NormVec(s.fbtLFootUp, new V3(0f, 1f, 0f));
+        V3 rUp = NormVec(s.fbtRFootUp, new V3(0f, 1f, 0f));
+        V3 lFwd = ProjectOntoPlaneNorm(s.fbtLFootFwd, lUp, fallbackFwd);
+        V3 rFwd = ProjectOntoPlaneNorm(s.fbtRFootFwd, rUp, fallbackFwd);
+        V3 lRight = NormVec(Cross3(lUp, lFwd), fallbackRight);
+        V3 rRight = NormVec(Cross3(rUp, rFwd), fallbackRight);
+
+        legBotRRot = ComputeFusedUpperHandRot(legRot, lFwd, lRight, isLeft: false, lFwd, new V3(-lUp.x, -lUp.y, -lUp.z));
+        legBotLRot = ComputeFusedUpperHandRot(legRot, rFwd, rRight, isLeft: true, rFwd, new V3(-rUp.x, -rUp.y, -rUp.z));
+
+        hasKneeIk = false;
+        V3 fwdFallbackPole = new(0f, 0f, 1f);
+        V3 safeFallbackL = (s.legIkLeftElbowDir.x * s.legIkLeftElbowDir.x + s.legIkLeftElbowDir.y * s.legIkLeftElbowDir.y + s.legIkLeftElbowDir.z * s.legIkLeftElbowDir.z) > 0.001f
+            ? s.legIkLeftElbowDir : fwdFallbackPole;
+        V3 safeFallbackR = (s.legIkRightElbowDir.x * s.legIkRightElbowDir.x + s.legIkRightElbowDir.y * s.legIkRightElbowDir.y + s.legIkRightElbowDir.z * s.legIkRightElbowDir.z) > 0.001f
+            ? s.legIkRightElbowDir : fwdFallbackPole;
+        kneeLeftElbowDir = safeFallbackL;
+        kneeRightElbowDir = safeFallbackR;
+        if (s.fbtHasShKneeDirs)
+        {
+            hasKneeIk = true;
+            kneeLeftElbowDir = NormVec(s.fbtShLeftElbowDir, safeFallbackL);
+            kneeRightElbowDir = NormVec(s.fbtShRightElbowDir, safeFallbackR);
+        }
+        else if (s.fbtHasKnees)
+        {
+            V3 fbtFwd = NormFlat(RigMath.Rotate(upperRot, new V3(0f, 0f, 1f)));
+            V3 fbtRight = new(fbtFwd.z, 0f, -fbtFwd.x);
+            V3 hipSocketL = new(legPos.x - fbtRight.x * (0.115f * rigSc), legPos.y, legPos.z - fbtRight.z * (0.115f * rigSc));
+            V3 hipSocketR = new(legPos.x + fbtRight.x * (0.115f * rigSc), legPos.y, legPos.z + fbtRight.z * (0.115f * rigSc));
+            // bot.rightHand drives world Left leg (lKneeTarget / lFootTarget); bot.leftHand drives world Right leg.
+            bool okR = TryComputeKneeElbowDirLocal(legRot, hipSocketL, lKneeTarget, lFootTarget, fbtFwd, fbtRight, isLeftLeg: true, rigSc, out V3 elbowForLeftLeg);
+            bool okL = TryComputeKneeElbowDirLocal(legRot, hipSocketR, rKneeTarget, rFootTarget, fbtFwd, fbtRight, isLeftLeg: false, rigSc, out V3 elbowForRightLeg);
+            if (okR || okL)
+            {
+                hasKneeIk = true;
+                if (okR) kneeRightElbowDir = elbowForLeftLeg;
+                if (okL) kneeLeftElbowDir = elbowForRightLeg;
+            }
+        }
+    }
+
     private static void ComputeSpiderLowerLimbs(
         V3 upperPos, Q4 upperRot, float legYaw, float spPitch, float spRoll,
         float surfY, float rigSc, float topGap, float fwdBias, float basePhase, float spAmp, Q4 flipZ,
@@ -1124,12 +1333,42 @@ public sealed class BotFormationCoordinator
         double sampleTime = ResolveFormationEmoteSampleTime(
             s.emoteSeq, s.emote, s.emoteSpeed, s.emoteFreeze, now,
             ref fbSeq, ref fbIdx, ref fbStart);
-        var ef = clip.Sample(sampleTime, clip.Loop);
-        bool fullBody = clip.HasFullBodyRotation;
+        bool travisHidden = FortniteEmoteLibrary.EvaluateTravisVisibility(clip, sampleTime, out double animSampleTime);
+        if (!clip.Loop && animSampleTime >= clip.Duration)
+            return false;
+        if (travisHidden)
+        {
+            float hideY = surfY - FortniteEmoteLibrary.TravisUndergroundDepth * rigSc;
+            upperPos = new(upperPos.x, hideY, upperPos.z);
+            upperRot = RigMath.FromUnityEulerDeg(0f, baseYaw, 0f);
+            upperHeadRot = RigMath.Identity;
+            uLPos = new(-0.34f, -0.78f, 0.04f);
+            uRPos = new(0.34f, -0.78f, 0.04f);
+            uLRot = RigMath.Identity;
+            uRRot = RigMath.Identity;
+            upperHandPos = 0;
+            legPos = new(upperPos.x, hideY - topGap, upperPos.z);
+            legRot = RigMath.Normalize(RigMath.Mul(upperRot, flipZ));
+            legBotLPos = new(-0.115f, 0.65f, 0.02f);
+            legBotRPos = new(0.115f, 0.65f, 0.02f);
+            legBotLRot = RigMath.Identity;
+            legBotRRot = RigMath.Identity;
+            _ = legHeadRot;
+            return true;
+        }
+        var ef = clip.Sample(animSampleTime, clip.Loop);
+        bool isConcert = clip.IsConcertEvent;
+        bool isAnchoredStyle = isConcert || s.leggedEmotesAtSpawn;
+        bool fullBody = clip.HasFullBodyRotation && !isConcert;
 
-        float eOffX = Math.Clamp(ef.BodyOffset.x, fullBody ? -0.85f : -0.35f, fullBody ? 0.85f : 0.35f) * rigSc;
-        float eOffY = Math.Clamp(ef.BodyOffset.y, fullBody ? -1.40f : -0.22f, fullBody ? 0.90f : 0.05f) * rigSc;
-        float eOffZ = Math.Clamp(ef.BodyOffset.z, fullBody ? -0.85f : -0.35f, fullBody ? 0.85f : 0.35f) * rigSc;
+        float maxXZ = isConcert ? 3.80f : (fullBody ? 0.85f : 0.35f);
+        float minYOff = isConcert ? -0.85f : (fullBody ? -1.40f : -0.22f);
+        float maxYOff = isConcert ? 3.50f : (fullBody ? 0.90f : 0.05f);
+        float baseOffX = (isAnchoredStyle && clip.Frames != null && clip.Frames.Length > 0) ? clip.Frames[0].BodyOffset.x : 0f;
+        float baseOffZ = (isAnchoredStyle && clip.Frames != null && clip.Frames.Length > 0) ? clip.Frames[0].BodyOffset.z : 0f;
+        float eOffX = Math.Clamp(ef.BodyOffset.x - baseOffX, -maxXZ, maxXZ) * rigSc;
+        float eOffY = Math.Clamp(ef.BodyOffset.y, minYOff, maxYOff) * rigSc;
+        float eOffZ = Math.Clamp(ef.BodyOffset.z - baseOffZ, -maxXZ, maxXZ) * rigSc;
         if (mirrorPair)
         {
             eOffX = -eOffX;
@@ -1150,21 +1389,30 @@ public sealed class BotFormationCoordinator
 
         upperRot = RigMath.Normalize(RigMath.Mul(RigMath.FromUnityEulerDeg(0f, baseYaw, 0f), ef.BodyRot));
         upperHeadRot = ef.HeadRot;
-        uLPos = ef.LHandPos;
-        uRPos = ef.RHandPos;
-        uLRot = ef.LHandRot;
-        uRRot = ef.RHandRot;
+        if (clip.UsesRawConcertHands)
+        {
+            ResolveConcertHandPose(
+                upperRot, ef.LHandPos, ef.LHandRot, ef.RHandPos, ef.RHandRot, animSampleTime,
+                out uLPos, out uLRot, out uRPos, out uRRot);
+        }
+        else
+        {
+            uLPos = ef.LHandPos;
+            uRPos = ef.RHandPos;
+            uLRot = ef.LHandRot;
+            uRRot = ef.RHandRot;
+        }
 
         var emoteDef = (s.emote >= 0 && s.emote < FortniteEmoteCatalog.All.Count)
             ? FortniteEmoteCatalog.All[s.emote]
             : null;
-        upperHandPos = Bot.ResolveEmoteHandPosition(emoteDef, ef);
+        upperHandPos = Bot.ResolveEmoteHandPosition(emoteDef, ef, animSampleTime);
 
         V3 eFwd = NormFlat(RigMath.Rotate(upperRot, new V3(0f, 0f, 1f)));
         V3 eRight = new(eFwd.z, 0f, -eFwd.x);
 
         FortniteEmoteLibrary.ResolveEmoteLegPose(
-            ef, sampleTime,
+            ef, animSampleTime,
             out _, out V3 lFootZ, out V3 rFootZ,
             out float lFootPitch, out float rFootPitch, out _, out _);
         if (mirrorPair)
@@ -1196,9 +1444,21 @@ public sealed class BotFormationCoordinator
             legPos = new(legPos.x, legPos.y + lift, legPos.z);
         }
 
-        float floorFootY = Math.Clamp((legPos.y - (surfY + 0.04f * rigSc)) / rigSc, 0.42f, 0.84f);
+        float floorFootY = Math.Clamp((legPos.y - (surfY + 0.04f * rigSc)) / rigSc, 0.42f, isAnchoredStyle ? 0.88f : 0.84f);
         float lY = lFootZ.y, rY = rFootZ.y;
-        if (!fullBody)
+        if (isAnchoredStyle && !fullBody)
+        {
+            // Keep feet firmly planted on the ground unless the animation actually jumps/leaps (BodyOffset.y > 0.12m)
+            float jumpFade = 1f - Math.Clamp((ef.BodyOffset.y - 0.12f) / 0.16f, 0f, 1f);
+            if (jumpFade > 0.01f)
+            {
+                float maxRawY = Math.Max(lY, rY);
+                float pinShift = Math.Clamp(floorFootY - maxRawY, -0.30f, 0.38f) * jumpFade;
+                lY += pinShift;
+                rY += pinShift;
+            }
+        }
+        else if (!fullBody)
         {
             float maxRawY = Math.Max(lY, rY);
             float jumpFade = 1f - Math.Clamp((ef.BodyOffset.y - 0.26f) / 0.14f, 0f, 1f);
@@ -1210,7 +1470,7 @@ public sealed class BotFormationCoordinator
             }
         }
         float minFootY = fullBody ? 0.24f : 0.06f;
-        float maxFootY = fullBody ? 0.86f : floorFootY;
+        float maxFootY = (isAnchoredStyle && ef.BodyOffset.y > 0.20f) ? 0.88f : (fullBody ? 0.86f : floorFootY);
         legBotRPos = new(Math.Clamp(lFootZ.x, -0.62f, 0.62f), Math.Clamp(lY, minFootY, maxFootY), Math.Clamp(lFootZ.z, -0.62f, 0.68f));
         legBotLPos = new(Math.Clamp(rFootZ.x, -0.62f, 0.62f), Math.Clamp(rY, minFootY, maxFootY), Math.Clamp(rFootZ.z, -0.62f, 0.68f));
         legBotRRot = ComputeFusedFootRot(legRot, eFwd, eRight, isLeftHandBone: false, lFootPitch, pointAlongShin: fullBody);
@@ -5215,10 +5475,56 @@ public sealed class BotFormationCoordinator
                     LHandPos = spArmL, LHandRot = spArmLRot,
                     RHandPos = spArmR, RHandRot = spArmRRot,
                     Yaw = rootYaw,
+                    IsLowerLimbRole = false,
                     UseForwardKneeIK = s.hasLegIkData,
                     TargetBodyRot = s.legIkBodyInitRot,
                     LeftElbowDir = new V3(-s.legIkLeftElbowDir.x, -s.legIkLeftElbowDir.y, -s.legIkLeftElbowDir.z),
                     RightElbowDir = new V3(-s.legIkRightElbowDir.x, -s.legIkRightElbowDir.y, -s.legIkRightElbowDir.z)
+                };
+                continue;
+            }
+            if (s.walkSimState is 15 or 16 or 17) // Snake (L), Dog 4-Leg (J), Bird (O)
+            {
+                float cPhase = s.walkSimPhase > 0.001f ? s.walkSimPhase : cycle01;
+                float cSpd = s.walkSimSpeed > 0.01f ? s.walkSimSpeed : amp;
+                V3 cAnchor = new(wx, pairSurfY + gJumpY * rigSc, wz);
+                V3 cTopPos, cLegPos, cArmL, cArmR, cLegL, cLegR;
+                Q4 cUpperRot, cHeadRot, cLowerRot, cArmLRot, cArmRRot, cLegLRot, cLegRRot;
+                if (s.walkSimState == 15)
+                    ComputeSnakePose(cAnchor, rootYaw, pairSurfY, rigSc, topGap, cPhase, cSpd, flipZ, hasPilotPos: false,
+                        out cTopPos, out cUpperRot, out cHeadRot, out cArmL, out cArmLRot, out cArmR, out cArmRRot,
+                        out cLegPos, out cLowerRot, out cLegL, out cLegLRot, out cLegR, out cLegRRot);
+                else if (s.walkSimState == 16)
+                    ComputeDogPose(cAnchor, rootYaw, pairSurfY, rigSc, topGap, cPhase, cSpd, now, flipZ, hasPilotPos: false,
+                        out cTopPos, out cUpperRot, out cHeadRot, out cArmL, out cArmLRot, out cArmR, out cArmRRot,
+                        out cLegPos, out cLowerRot, out cLegL, out cLegLRot, out cLegR, out cLegRRot);
+                else
+                    ComputeBirdPose(cAnchor, rootYaw, pairSurfY, rigSc, topGap, cPhase, cSpd, now, s.walkSimPitchDeg, -s.walkSimDirX * 16f, s.walkSimDirX, s.walkSimDirZ, flipZ, hasPilotPos: false,
+                        out cTopPos, out cUpperRot, out cHeadRot, out cArmL, out cArmLRot, out cArmR, out cArmRRot,
+                        out cLegPos, out cLowerRot, out cLegL, out cLegLRot, out cLegR, out cLegRRot);
+                float cLowSign = s.walkSimState == 16 ? -1f : 1f;
+                float cTopSign = s.walkSimState == 15 ? 1f : -1f;
+                slotPoses[active[legRank].Slot] = new BotFormationPose
+                {
+                    Valid = true, Pos = cLegPos, BodyRot = cLowerRot, HeadRot = legHeadRot,
+                    LHandPos = cLegL, LHandRot = cLegLRot,
+                    RHandPos = cLegR, RHandRot = cLegRRot,
+                    Yaw = rootYaw, IsLowerLimbRole = true,
+                    UseForwardKneeIK = s.hasLegIkData,
+                    TargetBodyRot = s.legIkBodyInitRot,
+                    LeftElbowDir = new V3(s.legIkLeftElbowDir.x * cLowSign, s.legIkLeftElbowDir.y * cLowSign, s.legIkLeftElbowDir.z * cLowSign),
+                    RightElbowDir = new V3(s.legIkRightElbowDir.x * cLowSign, s.legIkRightElbowDir.y * cLowSign, s.legIkRightElbowDir.z * cLowSign)
+                };
+                slotPoses[active[topRank].Slot] = new BotFormationPose
+                {
+                    Valid = true, Pos = cTopPos, BodyRot = cUpperRot, HeadRot = cHeadRot,
+                    LHandPos = cArmL, LHandRot = cArmLRot,
+                    RHandPos = cArmR, RHandRot = cArmRRot,
+                    Yaw = rootYaw, IsLowerLimbRole = false,
+                    UseForwardKneeIK = s.hasLegIkData,
+                    TargetBodyRot = s.legIkBodyInitRot,
+                    LeftElbowDir = new V3(s.legIkLeftElbowDir.x * cTopSign, s.legIkLeftElbowDir.y * cTopSign, s.legIkLeftElbowDir.z * cTopSign),
+                    RightElbowDir = new V3(s.legIkRightElbowDir.x * cTopSign, s.legIkRightElbowDir.y * cTopSign, s.legIkRightElbowDir.z * cTopSign)
                 };
                 continue;
             }
@@ -7434,6 +7740,106 @@ public sealed class BotFormationCoordinator
         return RigMath.Normalize(RigMath.Mul(RigMath.Conjugate(RigMath.Normalize(upperBodyRot)), rigWorld));
     }
 
+    private static float SmoothStep(float edge0, float edge1, float x)
+    {
+        float denom = edge1 - edge0;
+        if (Math.Abs(denom) < 1e-6f) return x >= edge1 ? 1f : 0f;
+        float t = Math.Clamp((x - edge0) / denom, 0f, 1f);
+        return t * t * (3f - 2f * t);
+    }
+
+    internal static bool IsConcertEmoteIndex(int emoteIndex)
+    {
+        if (emoteIndex < 0 || emoteIndex >= FortniteEmoteCatalog.All.Count) return false;
+        var def = FortniteEmoteCatalog.All[emoteIndex];
+        if (def == null) return false;
+        string title = def.Title ?? "";
+        string anim = def.AnimationName ?? "";
+        return string.Equals(def.Category, "LIVE EVENTS", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(def.BundleKey, "concert_medley", StringComparison.OrdinalIgnoreCase)
+            || title.EndsWith(" EVENT", StringComparison.OrdinalIgnoreCase)
+            || anim.EndsWith("_concert", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool ShouldStreamLocalPlayerEmote(BotState s)
+    {
+        if (s == null || !s.localPlayerEmote || s.emote < 0) return false;
+        if (s.mode == 124 || s.hasConcertAnchor || s.leggedEmotesAtSpawn) return false;
+        if (IsConcertEmoteIndex(s.emote)) return false;
+        return true;
+    }
+
+    internal static void ResolveConcertHandPose(
+        Q4 upperBodyRot,
+        V3 rawLPos, Q4 rawLRot,
+        V3 rawRPos, Q4 rawRRot,
+        double sampleTime,
+        out V3 adjLPos, out Q4 adjLRot,
+        out V3 adjRPos, out Q4 adjRRot)
+    {
+        adjLPos = new V3(
+            Math.Clamp(rawLPos.x, -0.88f, 0.42f),
+            Math.Clamp(rawLPos.y, -0.45f, 0.88f),
+            Math.Clamp(rawLPos.z, -0.35f, 0.82f));
+        adjRPos = new V3(
+            Math.Clamp(rawRPos.x, -0.42f, 0.88f),
+            Math.Clamp(rawRPos.y, -0.45f, 0.88f),
+            Math.Clamp(rawRPos.z, -0.35f, 0.82f));
+
+        Q4 normUpper = RigMath.Normalize(upperBodyRot);
+        V3 uFwd = NormFlat(RigMath.Rotate(normUpper, new V3(0f, 0f, 1f)));
+        V3 uRight = new(uFwd.z, 0f, -uFwd.x);
+
+        Q4 BuildHand(V3 p, Q4 rawRot, bool isLeft)
+        {
+            float sideSign = isLeft ? 1f : -1f; // +X is inward for left hand, -X is inward for right hand
+            V3 shoulder = new(isLeft ? -0.23f : 0.23f, 0.04f, 0.0f);
+            V3 armVec = new(p.x - shoulder.x, p.y - shoulder.y, p.z - shoulder.z);
+            V3 armDir = NormVec(armVec, new V3(0f, 0f, 1f));
+
+            V3 rawFwd = NormVec(RigMath.Rotate(RigMath.Normalize(rawRot), new V3(0f, 0f, 1f)), armDir);
+            float align = rawFwd.x * armDir.x + rawFwd.y * armDir.y + rawFwd.z * armDir.z;
+            V3 fingerLocal = align < -0.20f
+                ? NormVec(new V3(
+                    armDir.x * 0.82f + rawFwd.x * 0.18f,
+                    armDir.y * 0.82f + rawFwd.y * 0.18f,
+                    armDir.z * 0.82f + rawFwd.z * 0.18f), armDir)
+                : NormVec(new V3(
+                    rawFwd.x * 0.68f + armDir.x * 0.32f,
+                    rawFwd.y * 0.68f + armDir.y * 0.32f,
+                    rawFwd.z * 0.68f + armDir.z * 0.32f), armDir);
+
+            // Blend palm orientation smoothly across mic grip, crowd point, sky raise, wide hype & low groove
+            float wMic = SmoothStep(0.32f, 0.14f, Math.Abs(p.x))
+                       * SmoothStep(-0.14f, 0.06f, p.y)
+                       * SmoothStep(0.42f, 0.24f, p.y)
+                       * SmoothStep(0.10f, 0.24f, p.z)
+                       * SmoothStep(0.52f, 0.36f, p.z);
+            float wSky = SmoothStep(0.26f, 0.56f, p.y);
+            float wPointFwd = SmoothStep(0.34f, 0.58f, p.z) * SmoothStep(-0.18f, 0.08f, p.y);
+            float wWide = SmoothStep(0.36f, 0.62f, Math.Abs(p.x));
+            float wBase = 0.65f + 0.55f * SmoothStep(0.05f, -0.25f, p.y);
+
+            float px = wMic * (sideSign * 0.82f) + wSky * (sideSign * 0.38f) + wPointFwd * (sideSign * 0.78f) + wWide * (sideSign * 0.22f) + wBase * (sideSign * 0.58f);
+            float py = wMic * (-0.15f)            + wSky * (-0.18f)            + wPointFwd * (-0.52f)            + wWide * (0.42f)             + wBase * (-0.78f);
+            float pz = wMic * (-0.55f)            + wSky * (0.90f)             + wPointFwd * (0.18f)             + wWide * (0.88f)             + wBase * (0.16f);
+            V3 palmLocal = NormVec(new V3(px, py, pz), new V3(sideSign, 0f, 0f));
+
+            // Subtle live wrist twist so hands breathe and flex dynamically throughout the concert
+            float wristTwistDeg = (float)(Math.Sin(sampleTime * 3.8 + (isLeft ? 0.0 : 1.7)) * 12.0) * sideSign;
+            palmLocal = NormVec(
+                RigMath.Rotate(RigMath.FromAxisAngle(fingerLocal, wristTwistDeg * (float)(Math.PI / 180.0)), palmLocal),
+                palmLocal);
+
+            V3 fingerWorld = RigMath.Rotate(normUpper, fingerLocal);
+            V3 palmWorld = RigMath.Rotate(normUpper, palmLocal);
+            return ComputeFusedUpperHandRot(normUpper, uFwd, uRight, isLeft, fingerWorld, palmWorld);
+        }
+
+        adjLRot = BuildHand(adjLPos, rawLRot, true);
+        adjRRot = BuildHand(adjRPos, rawRRot, false);
+    }
+
     internal static void EvaluateDirectionalLegStride(
         float legPhase01, float dirX, float dirZ,
         float strideFwd, float strideBack, float strideLat, float liftAmp,
@@ -7681,7 +8087,7 @@ public sealed class BotFormationCoordinator
         V3 fwd = ForwardFromYaw(userLegsSmoothedYaw);
         V3 right = new(fwd.z, 0f, -fwd.x);
         float horizSpd = (float)Math.Sqrt(userLegsVel.x * userLegsVel.x + userLegsVel.z * userLegsVel.z);
-        bool useHoldWeld = targetingLocal && s.hasNativeHoldWeld && s.nativeHoldViewId > 0;
+        bool useHoldWeld = targetingLocal && s.hasNativeHoldWeld && s.nativeHoldViewId > 0 && !s.hasFbtLegs;
         float leadX = 0f, leadY = 0f, leadZ = 0f;
         if (targetingLocal && hasLiveBody)
         {
@@ -7781,6 +8187,9 @@ public sealed class BotFormationCoordinator
         Q4 legBotLRot;
         V3 legBotRPos;
         V3 legBotLPos;
+        bool m120FbtKneeIk = false;
+        V3 m120FbtLeftElbow = s.legIkLeftElbowDir;
+        V3 m120FbtRightElbow = s.legIkRightElbowDir;
 
         if (s.localPlayerEmote && s.emote >= 0)
         {
@@ -7827,9 +8236,21 @@ public sealed class BotFormationCoordinator
                 legBodyRot = RigMath.Normalize(RigMath.Mul(worldUpperRot, flipZ));
 
                 // Rz(180°): user LEFT foot (lFootZ) -> bot.rightHand (legBotRPos); user RIGHT foot (rFootZ) -> bot.leftHand (legBotLPos)
-                float floorFootY = Math.Clamp((legPos.y - (groundY + 0.04f * rigSc)) / rigSc, 0.42f, 0.84f);
+                bool isConcert120 = legClip.IsConcertEvent;
+                float floorFootY = Math.Clamp((legPos.y - (groundY + 0.04f * rigSc)) / rigSc, 0.42f, isConcert120 ? 0.88f : 0.84f);
                 float lY = lFootZ.y, rY = rFootZ.y;
-                if (!fullBodyAcrobatic)
+                if (isConcert120)
+                {
+                    float jumpFade = 1f - Math.Clamp((ef.BodyOffset.y - 0.12f) / 0.16f, 0f, 1f);
+                    if (jumpFade > 0.01f)
+                    {
+                        float maxRawY = Math.Max(lY, rY);
+                        float pinShift = Math.Clamp(floorFootY - maxRawY, -0.30f, 0.38f) * jumpFade;
+                        lY += pinShift;
+                        rY += pinShift;
+                    }
+                }
+                else if (!fullBodyAcrobatic)
                 {
                     float maxRawY = Math.Max(lY, rY);
                     float jumpFade = 1f - Math.Clamp((ef.BodyOffset.y - 0.26f) / 0.14f, 0f, 1f);
@@ -7840,7 +8261,7 @@ public sealed class BotFormationCoordinator
                         rY += pinShift;
                     }
                 }
-                float maxFootY = fullBodyAcrobatic ? 0.86f : floorFootY;
+                float maxFootY = (fullBodyAcrobatic || (isConcert120 && ef.BodyOffset.y > 0.20f)) ? 0.88f : floorFootY;
                 legBotRPos = new V3(Math.Clamp(lFootZ.x, -0.62f, 0.62f), Math.Clamp(lY, 0.06f, maxFootY), Math.Clamp(lFootZ.z, -0.62f, 0.68f));
                 legBotLPos = new V3(Math.Clamp(rFootZ.x, -0.62f, 0.62f), Math.Clamp(rY, 0.06f, maxFootY), Math.Clamp(rFootZ.z, -0.62f, 0.68f));
                 legBotRRot = ComputeFusedFootRot(legBodyRot, emoteFwd, emoteRight, isLeftHandBone: false, lFootPitch, pointAlongShin: fullBodyAcrobatic);
@@ -7855,6 +8276,21 @@ public sealed class BotFormationCoordinator
                 legBotRRot = ComputeFusedFootRot(legBodyRot, emoteFwd, emoteRight, isLeftHandBone: false, 0f);
                 legBotLRot = ComputeFusedFootRot(legBodyRot, emoteFwd, emoteRight, isLeftHandBone: true, 0f);
             }
+        }
+        else if (s.hasFbtLegs && s.walkSimState != 14)
+        {
+            mode120EmoteFbSeq = -1;
+            mode120EmoteFbIdx = -1;
+            Q4 fbtUpperRot = (targetingLocal && s.hasLiveBodyRot)
+                ? RigMath.Normalize(s.liveBodyRot)
+                : RigMath.FromUnityEulerDeg(0f, userLegsSmoothedYaw, 0f);
+            ApplyFullBodyLegs(
+                userPos, fbtUpperRot, rigSc, topGap, fwdBias, flipZ, s, fwd, right,
+                out legPos, out legBodyRot,
+                out legBotLPos, out legBotLRot,
+                out legBotRPos, out legBotRRot,
+                out m120FbtKneeIk, out m120FbtLeftElbow, out m120FbtRightElbow,
+                groundY, targetingLocal && s.hasLiveGroundY);
         }
         else if (s.walkSimState > 0)
         {
@@ -8027,7 +8463,7 @@ public sealed class BotFormationCoordinator
                     {
                         if (s.hasSpiderSurface)
                         {
-                            V3 upperSpPosS = new(userPos.x + leadX, userPos.y + leadY, userPos.z + leadZ);
+                            V3 upperSpPosS = new(userPos.x, userPos.y, userPos.z);
                             ApplySpiderSurfaceLower(upperSpPosS, s.spiderUpperRot, s.spiderLowerRot, fwd, right,
                                 topGap, -0.02f * rigSc, s.spiderBL, s.spiderNormBL, s.spiderBR, s.spiderNormBR, rigSc,
                                 out legPos, out legBodyRot, out legBotLPos, out legBotLRot, out legBotRPos, out legBotRRot);
@@ -8049,6 +8485,27 @@ public sealed class BotFormationCoordinator
                         Q4 upperSpRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(spPitch, userLegsSmoothedYaw, spRoll));
                         V3 upperSpPos = new(userPos.x + leadX, userPos.y + leadY, userPos.z + leadZ);
                         ComputeSpiderLowerLimbs(upperSpPos, upperSpRot, spLegYaw, spPitch, spRoll, groundY, rigSc, topGap, -0.02f * rigSc, s.walkSimPhase + spiderTurnStepPhase, spAmp, flipZ,
+                            out legPos, out legBodyRot, out legBotLPos, out legBotLRot, out legBotRPos, out legBotRRot);
+                        break;
+                    }
+                case 15: // Snake Mode (default L) — prone slithering tail
+                    {
+                        ComputeSnakePose(new V3(baseX, userPos.y, baseZ), userLegsSmoothedYaw, groundY, rigSc, topGap, s.walkSimPhase, wsSpd, flipZ, hasPilotPos: false,
+                            out _, out _, out _, out _, out _, out _, out _,
+                            out legPos, out legBodyRot, out legBotLPos, out legBotLRot, out legBotRPos, out legBotRRot);
+                        break;
+                    }
+                case 16: // Dog 4-Leg Mode (default J) — narrow hind paws & diagonal trot / gallop
+                    {
+                        ComputeDogPose(new V3(baseX, userPos.y, baseZ), userLegsSmoothedYaw, groundY, rigSc, topGap, s.walkSimPhase, wsSpd, now, flipZ, hasPilotPos: false,
+                            out _, out _, out _, out _, out _, out _, out _,
+                            out legPos, out legBodyRot, out legBotLPos, out legBotLRot, out legBotRPos, out legBotRRot);
+                        break;
+                    }
+                case 17: // Bird Mode (default O) — flat horizontal body & wide flapping wings
+                    {
+                        ComputeBirdPose(new V3(baseX, userPos.y, baseZ), userLegsSmoothedYaw, groundY, rigSc, topGap, s.walkSimPhase, wsSpd, now, s.walkSimPitchDeg, -s.walkSimDirX * 16f, s.walkSimDirX, s.walkSimDirZ, flipZ, hasPilotPos: false,
+                            out _, out _, out _, out _, out _, out _, out _,
                             out legPos, out legBodyRot, out legBotLPos, out legBotLRot, out legBotRPos, out legBotRRot);
                         break;
                     }
@@ -8094,8 +8551,15 @@ public sealed class BotFormationCoordinator
             ? RigMath.FromUnityEulerDeg(s.legHeadRotX, s.legHeadRotY, s.legHeadRotZ)
             : HiddenInsideBodyHeadRot;
 
-        bool mlSpiderArch = s.walkSimState == 14 && (!s.hasSpiderSurface || s.spiderSurfNormal.y < 0.70f || s.walkSimPitchDeg >= 26f);
-        float mlIkSign = mlSpiderArch ? -1f : 1f;
+        bool mlInvertIk = (s.walkSimState == 14 && (!s.hasSpiderSurface || s.spiderSurfNormal.y < 0.70f || s.walkSimPitchDeg >= 26f)) || s.walkSimState == 16;
+        float mlIkSign = mlInvertIk ? -1f : 1f;
+        bool mlUseIk = m120FbtKneeIk || s.hasLegIkData;
+        V3 mlLeftElbow = m120FbtKneeIk
+            ? m120FbtLeftElbow
+            : new V3(s.legIkLeftElbowDir.x * mlIkSign, s.legIkLeftElbowDir.y * mlIkSign, s.legIkLeftElbowDir.z * mlIkSign);
+        V3 mlRightElbow = m120FbtKneeIk
+            ? m120FbtRightElbow
+            : new V3(s.legIkRightElbowDir.x * mlIkSign, s.legIkRightElbowDir.y * mlIkSign, s.legIkRightElbowDir.z * mlIkSign);
         slotPoses[legSlot] = new BotFormationPose
         {
             Valid = true,
@@ -8109,10 +8573,10 @@ public sealed class BotFormationCoordinator
             HandPosition = 0,
             Yaw = userLegsSmoothedYaw,
             IsLowerLimbRole = true,
-            UseForwardKneeIK = s.hasLegIkData,
+            UseForwardKneeIK = mlUseIk,
             TargetBodyRot = s.legIkBodyInitRot,
-            LeftElbowDir = new V3(s.legIkLeftElbowDir.x * mlIkSign, s.legIkLeftElbowDir.y * mlIkSign, s.legIkLeftElbowDir.z * mlIkSign),
-            RightElbowDir = new V3(s.legIkRightElbowDir.x * mlIkSign, s.legIkRightElbowDir.y * mlIkSign, s.legIkRightElbowDir.z * mlIkSign),
+            LeftElbowDir = mlLeftElbow,
+            RightElbowDir = mlRightElbow,
             UseNativeHoldWeld = useHoldWeld,
             NativeHoldViewId = useHoldWeld ? s.nativeHoldViewId : -1,
             NativeHoldOffset = useHoldWeld ? s.nativeHoldOffset : default
@@ -8249,6 +8713,171 @@ public sealed class BotFormationCoordinator
         }
     }
 
+    // Shared server-sided creature modes: Snake (ws=15), Dog 4-Leg (ws=16), Bird (ws=17)
+    private static void ComputeSnakePose(
+        V3 anchorPos, float yawDeg, float surfY, float rigSc, float topGap,
+        float phase01, float wsSpd, Q4 flipZ, bool hasPilotPos,
+        out V3 upperPos, out Q4 upperRot, out Q4 upperHeadRot,
+        out V3 uLPos, out Q4 uLRot, out V3 uRPos, out Q4 uRRot,
+        out V3 legPos, out Q4 legRot,
+        out V3 legBotLPos, out Q4 legBotLRot, out V3 legBotRPos, out Q4 legBotRRot)
+    {
+        float pRad = phase01 * (float)(Math.PI * 2.0);
+        float amp = Math.Clamp(wsSpd > 0.05f ? Math.Clamp(wsSpd * 1.15f, 0.35f, 1.25f) : 0.18f, 0.18f, 1.25f);
+        float headYaw = yawDeg + (float)Math.Sin(pRad) * 14f * amp;
+        float bodyRoll = (float)Math.Sin(pRad) * 8f * amp;
+        float upperY = hasPilotPos ? Math.Clamp(anchorPos.y, surfY + 0.14f * rigSc, surfY + 0.20f * rigSc) : (surfY + 0.16f * rigSc);
+        upperPos = new(anchorPos.x, upperY, anchorPos.z);
+        upperRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(86f, headYaw, bodyRoll));
+        upperHeadRot = RigMath.FromUnityEulerDeg(-74f, (float)Math.Sin(pRad - 0.5f) * 8f * amp, 0f);
+
+        V3 uFwd = NormFlat(RigMath.Rotate(upperRot, new V3(0f, 0f, 1f)));
+        V3 uRight = new(uFwd.z, 0f, -uFwd.x);
+        // Tuck front arms tightly inward, back, and down under the belly (zero protruding arms)
+        float armWave = (float)Math.Sin(pRad) * 0.025f * amp;
+        uLPos = new(-0.06f + armWave, -0.68f, 0.10f);
+        uRPos = new(0.06f + armWave, -0.68f, 0.10f);
+        V3 tuckFinger = new(-uFwd.x * 0.90f, -0.35f, -uFwd.z * 0.90f);
+        uLRot = ComputeFusedUpperHandRot(upperRot, uFwd, uRight, isLeft: true, tuckFinger, uRight);
+        uRRot = ComputeFusedUpperHandRot(upperRot, uFwd, uRight, isLeft: false, tuckFinger, new V3(-uRight.x, 0f, -uRight.z));
+
+        // Zero-gap welded spine along upperRot's actual -Y axis
+        float snakeWeldGap = Math.Clamp(topGap - 0.10f * rigSc, 0.18f * rigSc, 0.26f * rigSc);
+        V3 spineOff = RigMath.Rotate(upperRot, new V3(0f, -snakeWeldGap, 0f));
+        float legY = Math.Max(surfY + 0.14f * rigSc, upperPos.y + spineOff.y);
+        legPos = new(upperPos.x + spineOff.x, legY, upperPos.z + spineOff.z);
+        float tailYaw = yawDeg + (float)Math.Sin(pRad - 1.35f) * 20f * amp;
+        V3 tailDir = ForwardFromYaw(tailYaw);
+        Q4 tailUpperRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(86f, tailYaw, (float)Math.Sin(pRad - 1.35f) * 6f * amp));
+        legRot = RigMath.Normalize(RigMath.Mul(tailUpperRot, flipZ));
+
+        // Sleek fused ground-hugging tail
+        float tailWaveX = (float)Math.Sin(pRad - 2.3f) * 0.20f * amp;
+        legBotLPos = new(-0.03f + tailWaveX, 0.80f, 0.06f);
+        legBotRPos = new(0.03f + tailWaveX, 0.76f, 0.06f);
+        V3 backFwd = new(-tailDir.x, 0f, -tailDir.z);
+        V3 backRight = new(tailDir.z, 0f, -tailDir.x);
+        legBotLRot = ComputeFusedFootRot(legRot, backFwd, backRight, isLeftHandBone: true, 0f, pointAlongShin: true);
+        legBotRRot = ComputeFusedFootRot(legRot, backFwd, backRight, isLeftHandBone: false, 0f, pointAlongShin: true);
+    }
+
+    private static void ComputeDogPose(
+        V3 anchorPos, float yawDeg, float surfY, float rigSc, float topGap,
+        float phase01, float wsSpd, double now, Q4 flipZ, bool hasPilotPos,
+        out V3 upperPos, out Q4 upperRot, out Q4 upperHeadRot,
+        out V3 uLPos, out Q4 uLRot, out V3 uRPos, out Q4 uRRot,
+        out V3 legPos, out Q4 legRot,
+        out V3 legBotLPos, out Q4 legBotLRot, out V3 legBotRPos, out Q4 legBotRRot)
+    {
+        float pRad = phase01 * (float)(Math.PI * 2.0);
+        bool moving = wsSpd > 0.05f;
+        bool gallop = moving && wsSpd > 0.72f;
+        float amp = moving ? Math.Clamp(wsSpd * 1.15f, 0.35f, 1.25f) : 0f;
+        float pitchRock = gallop ? (float)Math.Sin(pRad) * 8f * Math.Min(1f, amp) : 0f;
+        float rollWobble = moving ? (float)Math.Sin(pRad) * 4f * Math.Min(1f, amp) : 0f;
+        float bounceY = gallop ? Math.Abs((float)Math.Sin(pRad)) * 0.06f * rigSc : 0f;
+        float upperY = hasPilotPos ? Math.Max(surfY + 0.76f * rigSc, anchorPos.y) : (surfY + 0.76f * rigSc + bounceY);
+        upperPos = new(anchorPos.x, upperY, anchorPos.z);
+        upperRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(82f + pitchRock, yawDeg, rollWobble));
+        float headBob = moving ? (float)Math.Sin(pRad * 2f) * 6f : (float)Math.Sin(now * 2.2) * 3f;
+        float headTilt = moving ? 0f : (float)Math.Sin(now * 1.4) * 7f;
+        upperHeadRot = RigMath.FromUnityEulerDeg(-70f + headBob, 0f, headTilt);
+
+        V3 dFwd = ForwardFromYaw(yawDeg);
+        V3 dRight = new(dFwd.z, 0f, -dFwd.x);
+        float pawFloorY = surfY + 0.05f * rigSc;
+
+        // Front paws: diagonal trot (FL + BR, FR + BL) or bounding gallop (both front together)
+        float flP = phase01;
+        float frP = gallop ? phase01 : (phase01 + 0.5f);
+        float flSw = (float)Math.Sin(flP * Math.PI * 2.0) * (gallop ? 0.24f : 0.18f) * amp;
+        float frSw = (float)Math.Sin(frP * Math.PI * 2.0) * (gallop ? 0.24f : 0.18f) * amp;
+        float flLift = Math.Max(0f, (float)Math.Cos(flP * Math.PI * 2.0)) * (gallop ? 0.14f : 0.09f) * amp;
+        float frLift = Math.Max(0f, (float)Math.Cos(frP * Math.PI * 2.0)) * (gallop ? 0.14f : 0.09f) * amp;
+
+        V3 wFL = new(upperPos.x - dRight.x * (0.20f * rigSc) + dFwd.x * ((0.22f + flSw) * rigSc), pawFloorY + flLift * rigSc, upperPos.z - dRight.z * (0.20f * rigSc) + dFwd.z * ((0.22f + flSw) * rigSc));
+        V3 wFR = new(upperPos.x + dRight.x * (0.20f * rigSc) + dFwd.x * ((0.22f + frSw) * rigSc), pawFloorY + frLift * rigSc, upperPos.z + dRight.z * (0.20f * rigSc) + dFwd.z * ((0.22f + frSw) * rigSc));
+        uLPos = WorldToLocalHand(upperPos, upperRot, wFL, rigSc, maxLen: 0.94f);
+        uRPos = WorldToLocalHand(upperPos, upperRot, wFR, rigSc, maxLen: 0.94f);
+        V3 pawFinger = new(dFwd.x * 0.92f, -0.25f, dFwd.z * 0.92f);
+        V3 pawPalm = new(0f, -1f, 0f);
+        uLRot = ComputeFusedUpperHandRot(upperRot, dFwd, dRight, isLeft: true, pawFinger, pawPalm);
+        uRRot = ComputeFusedUpperHandRot(upperRot, dFwd, dRight, isLeft: false, pawFinger, pawPalm);
+
+        // Tightly welded rear hips at full standing dog height (no sag/no gap) with locked inverted knee poles (-1f)
+        float dogGap = Math.Clamp(topGap * 0.92f, 0.24f * rigSc, 0.36f * rigSc);
+        V3 hipOff = RigMath.Rotate(upperRot, new V3(0f, -dogGap, 0f));
+        legPos = new(upperPos.x + hipOff.x, Math.Max(surfY + 0.70f * rigSc, upperPos.y + hipOff.y), upperPos.z + hipOff.z);
+        legRot = RigMath.Normalize(RigMath.Mul(upperRot, flipZ));
+
+        float blP = gallop ? (phase01 + 0.42f) : (phase01 + 0.5f);
+        float brP = gallop ? (phase01 + 0.42f) : phase01;
+        float blSw = (float)Math.Sin(blP * Math.PI * 2.0) * (gallop ? 0.22f : 0.17f) * amp;
+        float brSw = (float)Math.Sin(brP * Math.PI * 2.0) * (gallop ? 0.22f : 0.17f) * amp;
+        float blLift = Math.Max(0f, (float)Math.Cos(blP * Math.PI * 2.0)) * (gallop ? 0.13f : 0.09f) * amp;
+        float brLift = Math.Max(0f, (float)Math.Cos(brP * Math.PI * 2.0)) * (gallop ? 0.13f : 0.09f) * amp;
+
+        V3 wBL = new(legPos.x - dRight.x * (0.17f * rigSc) + dFwd.x * ((-0.18f + blSw) * rigSc), pawFloorY + blLift * rigSc, legPos.z - dRight.z * (0.17f * rigSc) + dFwd.z * ((-0.18f + blSw) * rigSc));
+        V3 wBR = new(legPos.x + dRight.x * (0.17f * rigSc) + dFwd.x * ((-0.18f + brSw) * rigSc), pawFloorY + brLift * rigSc, legPos.z + dRight.z * (0.17f * rigSc) + dFwd.z * ((-0.18f + brSw) * rigSc));
+        // On Rz(180°) flipped lower bot: rHandPos = world LEFT foot, lHandPos = world RIGHT foot
+        legBotRPos = WorldToLocalHand(legPos, legRot, wBL, rigSc, maxLen: 0.94f);
+        legBotLPos = WorldToLocalHand(legPos, legRot, wBR, rigSc, maxLen: 0.94f);
+        legBotRRot = ComputeFusedUpperHandRot(legRot, dFwd, dRight, isLeft: false, pawFinger, pawPalm);
+        legBotLRot = ComputeFusedUpperHandRot(legRot, dFwd, dRight, isLeft: true, pawFinger, pawPalm);
+    }
+
+    private static void ComputeBirdPose(
+        V3 anchorPos, float yawDeg, float surfY, float rigSc, float topGap,
+        float phase01, float wsSpd, double now, float bodyPitchDeg, float bodyRollDeg,
+        float moveDirX, float moveDirZ, Q4 flipZ, bool hasPilotPos,
+        out V3 upperPos, out Q4 upperRot, out Q4 upperHeadRot,
+        out V3 uLPos, out Q4 uLRot, out V3 uRPos, out Q4 uRRot,
+        out V3 legPos, out Q4 legRot,
+        out V3 legBotLPos, out Q4 legBotLRot, out V3 legBotRPos, out Q4 legBotRRot)
+    {
+        float effPhase = phase01 > 0.0001f ? phase01 : (float)((now * 2.2) % 1.0);
+        float pRad = effPhase * (float)(Math.PI * 2.0);
+        // Always rotated FLAT horizontal on both ground and flight
+        float pitch = bodyPitchDeg > 70f ? Math.Clamp(bodyPitchDeg, 76f, 88f) : 84f;
+        float upperY = hasPilotPos ? anchorPos.y : (surfY + 0.72f * rigSc);
+        upperPos = new(anchorPos.x, upperY, anchorPos.z);
+        upperRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(pitch, yawDeg, bodyRollDeg));
+        upperHeadRot = RigMath.FromUnityEulerDeg(-Math.Min(76f, pitch * 0.90f), 0f, 0f);
+
+        V3 bFwd = ForwardFromYaw(yawDeg);
+        V3 bRight = new(bFwd.z, 0f, -bFwd.x);
+        // Full sweeping vertical wing flap in WORLD space (~110-128 deg total arc)
+        float flapMaxRad = wsSpd > 0.05f ? 1.12f : 0.95f;
+        float flapAng = (float)Math.Sin(pRad) * flapMaxRad;
+        float wingLen = 0.86f * rigSc;
+        float wingOut = (float)Math.Cos(flapAng) * wingLen;
+        float wingUp = (float)Math.Sin(flapAng) * wingLen;
+        float wingFwd = (-0.06f - (float)Math.Cos(pRad) * 0.14f) * rigSc;
+
+        V3 wL = new(upperPos.x - bRight.x * wingOut + bFwd.x * wingFwd, upperPos.y + wingUp, upperPos.z - bRight.z * wingOut + bFwd.z * wingFwd);
+        V3 wR = new(upperPos.x + bRight.x * wingOut + bFwd.x * wingFwd, upperPos.y + wingUp, upperPos.z + bRight.z * wingOut + bFwd.z * wingFwd);
+        uLPos = WorldToLocalHand(upperPos, upperRot, wL, rigSc, maxLen: 0.96f);
+        uRPos = WorldToLocalHand(upperPos, upperRot, wR, rigSc, maxLen: 0.96f);
+        float cosF = (float)Math.Cos(flapAng);
+        float sinF = (float)Math.Sin(flapAng);
+        V3 lFinger = NormVec(new V3(-bRight.x * cosF - bFwd.x * 0.25f, sinF, -bRight.z * cosF - bFwd.z * 0.25f), new V3(-bRight.x, 0f, -bRight.z));
+        V3 rFinger = NormVec(new V3(bRight.x * cosF - bFwd.x * 0.25f, sinF, bRight.z * cosF - bFwd.z * 0.25f), new V3(bRight.x, 0f, bRight.z));
+        V3 downPalm = new(0f, -1f, 0f);
+        uLRot = ComputeFusedUpperHandRot(upperRot, bFwd, bRight, isLeft: true, lFinger, downPalm);
+        uRRot = ComputeFusedUpperHandRot(upperRot, bFwd, bRight, isLeft: false, rFinger, downPalm);
+
+        // Tightly welded trailing tail-legs (zero gap)
+        float birdGap = Math.Clamp(topGap * 0.90f, 0.22f * rigSc, 0.34f * rigSc);
+        V3 hipOff = RigMath.Rotate(upperRot, new V3(0f, -birdGap, 0f));
+        legPos = new(upperPos.x + hipOff.x, upperPos.y + hipOff.y, upperPos.z + hipOff.z);
+        legRot = RigMath.Normalize(RigMath.Mul(upperRot, flipZ));
+        float tailBob = -(float)Math.Sin(pRad) * 0.05f;
+        legBotRPos = new(0.09f, 0.78f, -0.04f + tailBob);
+        legBotLPos = new(-0.09f, 0.78f, -0.04f + tailBob);
+        legBotRRot = ComputeFusedFootRot(legRot, bFwd, bRight, isLeftHandBone: false, 18f, pointAlongShin: true);
+        legBotLRot = ComputeFusedFootRot(legRot, bFwd, bRight, isLeftHandBone: true, 18f, pointAlongShin: true);
+    }
+
     // Mode 124: Legged Puppet (2 Bots) - upper + lower rig computed and
     // serialized from the exact same BotEngine tick loop = 0.00ms separation.
 
@@ -8260,6 +8889,21 @@ public sealed class BotFormationCoordinator
         V3 baseFwd = NormFlat(anchorFwd);
         V3 baseRight = new(baseFwd.z, 0f, -baseFwd.x);
         float baseYaw = YawDegFrom(baseFwd);
+        bool isConcertEmote = s.emote >= 0 && IsConcertEmoteIndex(s.emote);
+        bool isAnchoredEmote = s.emote >= 0 && (isConcertEmote || s.leggedEmotesAtSpawn);
+        bool useConcertAnchor = isAnchoredEmote && s.hasConcertAnchor
+            && float.IsFinite(s.concertAnchorPos.x)
+            && float.IsFinite(s.concertAnchorPos.y)
+            && float.IsFinite(s.concertAnchorPos.z);
+        if (useConcertAnchor)
+        {
+            anchorPos = s.concertAnchorPos;
+            baseFwd = float.IsFinite(s.concertAnchorYaw) ? ForwardFromYaw(s.concertAnchorYaw) : NormFlat(anchorFwd);
+            baseRight = new(baseFwd.z, 0f, -baseFwd.x);
+            baseYaw = YawDegFrom(baseFwd);
+            if (float.IsFinite(s.concertAnchorGroundY))
+                surfaceY = s.concertAnchorGroundY;
+        }
         float rigSc = EffectiveRigScale(s);
         float topGap = Math.Clamp(s.legTorsoGap > 0.05f ? s.legTorsoGap : 0.34f, 0.24f, 0.52f) * rigSc;
         float kneeBend = Math.Clamp(s.legKneeBend, 0.00f, 0.16f);
@@ -8282,51 +8926,63 @@ public sealed class BotFormationCoordinator
             int upperSlot = active[p * 2].Slot;
             int lowerSlot = active[p * 2 + 1].Slot;
 
-            bool isRidePair = s.nemesisPuppetRide && p == 0;
-            bool useSpiderSurfPair = s.walkSimState == 14 && s.hasSpiderSurface && isRidePair;
-            float latOff = isRidePair ? 0f : (s.nemesisPuppetRide ? (1.45f + (p - 1) * 1.15f) : (1.45f + p * 1.15f));
-            float fwdOff = isRidePair ? 0f : 0.45f;
+            bool isRidePair = !useConcertAnchor && s.nemesisPuppetRide && p == 0;
+            bool isPuppetWsPair = !useConcertAnchor && s.puppetWalkSim && p == 0;
+            bool isPilotPair = isRidePair || isPuppetWsPair;
+            bool useSpiderSurfPair = !useConcertAnchor && s.walkSimState == 14 && s.hasSpiderSurface && isPilotPair;
+            float latOff = useConcertAnchor
+                ? (p == 0 ? 0f : ((p % 2 == 1 ? 1f : -1f) * ((p + 1) / 2) * 1.65f))
+                : (isPilotPair ? 0f : ((s.nemesisPuppetRide || s.puppetWalkSim) ? (1.45f + (p - 1) * 1.15f) : (1.45f + p * 1.15f)));
+            float fwdOff = useConcertAnchor ? 0f : (isPilotPair ? 0f : 0.45f);
             float rideLeadX = 0f, rideLeadY = 0f, rideLeadZ = 0f;
             if (isRidePair && s.hasLiveVel && !useSpiderSurfPair)
             {
-                rideLeadX = Math.Clamp(s.liveVelX * 0.08f, -0.45f * rigSc, 0.45f * rigSc);
-                rideLeadY = Math.Clamp(s.liveVelY * 0.06f, -0.15f * rigSc, 0.15f * rigSc);
-                rideLeadZ = Math.Clamp(s.liveVelZ * 0.08f, -0.45f * rigSc, 0.45f * rigSc);
+                bool fbtOrVrRide = s.hasFbtLegs || ws == 0;
+                rideLeadX = Math.Clamp(s.liveVelX * (fbtOrVrRide ? 0.055f : 0.08f), -0.35f * rigSc, 0.35f * rigSc);
+                rideLeadY = fbtOrVrRide ? 0f : Math.Clamp(s.liveVelY * 0.06f, -0.15f * rigSc, 0.15f * rigSc);
+                rideLeadZ = Math.Clamp(s.liveVelZ * (fbtOrVrRide ? 0.055f : 0.08f), -0.35f * rigSc, 0.35f * rigSc);
             }
             float px = anchorPos.x + baseRight.x * latOff + baseFwd.x * fwdOff + rideLeadX;
             float pz = anchorPos.z + baseRight.z * latOff + baseFwd.z * fwdOff + rideLeadZ;
-            float surfY = (isRidePair && s.hasLiveGroundY) ? s.liveGroundY : SampleSlotSurfaceY(s, lowerSlot, surfaceY);
+            float fallbackSurfY = s.hasLiveGroundY && float.IsFinite(s.liveGroundY) ? s.liveGroundY : surfaceY;
+            float surfY = useConcertAnchor
+                ? (float.IsFinite(s.concertAnchorGroundY) ? s.concertAnchorGroundY : surfaceY)
+                : ((isPilotPair && s.hasLiveGroundY) ? s.liveGroundY : SampleSlotSurfaceY(s, lowerSlot, fallbackSurfY));
 
             V3 slideFwd = (ws == 6 && s.walkSimSlideDir.x * s.walkSimSlideDir.x + s.walkSimSlideDir.z * s.walkSimSlideDir.z > 0.01f)
                 ? NormFlat(s.walkSimSlideDir)
                 : baseFwd;
             V3 slideRight = new(slideFwd.z, 0f, -slideFwd.x);
-            float pairYaw = ws == 6 ? YawDegFrom(slideFwd) : baseYaw;
+            float pairYaw = useConcertAnchor ? baseYaw : (ws == 6 ? YawDegFrom(slideFwd) : baseYaw);
 
-            float upperHeight = ws switch
-            {
-                14 => 0.54f, // Spider Mode (suspended chest height matching reference)
-                12 => 0.13f, // LieDown
-                11 => (0.44f + (topGap / rigSc - 0.34f)), // Sit
-                6 => (0.38f + (topGap / rigSc - 0.34f) * 0.58f),  // Slide
-                4 or 5 => (0.86f + (topGap / rigSc - 0.34f)), // Crouch
-                _ => (1.18f + (topGap / rigSc - 0.34f) - kneeBend * 0.6f)
-            };
-            V3 upperPos = isRidePair
+            float upperHeight = useConcertAnchor
+                ? (1.18f + (topGap / rigSc - 0.34f))
+                : ws switch
+                {
+                    14 => 0.54f, // Spider Mode (suspended chest height matching reference)
+                    12 => 0.13f, // LieDown
+                    11 => (0.44f + (topGap / rigSc - 0.34f)), // Sit
+                    6 => (0.38f + (topGap / rigSc - 0.34f) * 0.58f),  // Slide
+                    4 or 5 => (0.86f + (topGap / rigSc - 0.34f)), // Crouch
+                    _ => (1.18f + (topGap / rigSc - 0.34f) - kneeBend * 0.6f)
+                };
+            V3 upperPos = (!useConcertAnchor && isPilotPair)
                 ? new V3(px, anchorPos.y + rideLeadY, pz)
                 : new V3(px, surfY + upperHeight * rigSc, pz);
-            float upperPitch = ws switch
-            {
-                14 => (s.walkSimPitchDeg > 5f ? Math.Min(s.walkSimPitchDeg, 78f) : 76f),
-                12 => (s.walkSimPitchDeg < -5f ? s.walkSimPitchDeg : -86f),
-                11 => -4f,
-                6 => (s.walkSimPitchDeg < -0.5f ? Math.Clamp(s.walkSimPitchDeg, -55f, 0f) : -55f),
-                3 or 4 or 5 or 9 => 6f,
-                2 => 1f,
-                7 => -6f,
-                8 or 10 => 4f,
-                _ => 0f
-            };
+            float upperPitch = useConcertAnchor
+                ? 0f
+                : ws switch
+                {
+                    14 => (s.walkSimPitchDeg > 5f ? Math.Min(s.walkSimPitchDeg, 78f) : 76f),
+                    12 => (s.walkSimPitchDeg < -5f ? s.walkSimPitchDeg : -86f),
+                    11 => -4f,
+                    6 => (s.walkSimPitchDeg < -0.5f ? Math.Clamp(s.walkSimPitchDeg, -55f, 0f) : -55f),
+                    3 or 4 or 5 or 9 => 6f,
+                    2 => 1f,
+                    7 => -6f,
+                    8 or 10 => 4f,
+                    _ => 0f
+                };
             float spLegYaw = pairYaw;
             float spAmp = 0f;
             float upperRoll = 0f;
@@ -8491,7 +9147,7 @@ public sealed class BotFormationCoordinator
 
             Q4 uLRot = ComputeFusedUpperHandRot(upperRot, baseFwd, baseRight, isLeft: true, uLFinger, uLPalm);
             Q4 uRRot = ComputeFusedUpperHandRot(upperRot, baseFwd, baseRight, isLeft: false, uRFinger, uRPalm);
-            bool useSpiderLockerFlat = ws == 14 && !useSpiderSurfPair && p == 0;
+            bool useSpiderLockerFlat = !useConcertAnchor && ws == 14 && !useSpiderSurfPair && p == 0;
             V3 flatSpFL = default, flatSpFR = default, flatSpBL = default, flatSpBR = default;
             if (useSpiderLockerFlat)
             {
@@ -8501,7 +9157,7 @@ public sealed class BotFormationCoordinator
                 UpdateSpiderFootLockerFlat(upperPos, legAnchorPre, pairYaw, spLegYaw, surfY, rigSc, dt,
                     out flatSpFL, out flatSpFR, out flatSpBL, out flatSpBR);
             }
-            if (ws == 14 && s.walkSimGesture == 0)
+            if (!useConcertAnchor && ws == 14 && s.walkSimGesture == 0)
             {
                 if (useSpiderSurfPair)
                 {
@@ -8528,11 +9184,12 @@ public sealed class BotFormationCoordinator
             V3 hipOff = RigMath.Rotate(upperRot, new V3(0f, -legGap, fwdBias));
             V3 legPos = new(upperPos.x + hipOff.x, upperPos.y + hipOff.y, upperPos.z + hipOff.z);
             Q4 legRot = RigMath.Normalize(RigMath.Mul(upperRot, flipZ));
-            float standY = Math.Clamp((legPos.y - (surfY + 0.04f * rigSc)) / rigSc - kneeBend, 0.72f, 0.84f);
+            float standClearance = isPilotPair ? 0.09f : 0.06f;
+            float standY = Math.Clamp((legPos.y - (surfY + standClearance * rigSc)) / rigSc - kneeBend, 0.34f, 0.82f);
             float restZ = 0.04f + kneeBend * 0.45f;
 
-            V3 legBotRPos = new(0.115f, Math.Clamp(standY, 0.76f, 0.84f), 0.02f);
-            V3 legBotLPos = new(-0.115f, Math.Clamp(standY, 0.76f, 0.84f), 0.02f);
+            V3 legBotRPos = new(0.115f, standY, 0.02f);
+            V3 legBotLPos = new(-0.115f, standY, 0.02f);
             Q4 legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, 0f);
             Q4 legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, 0f);
             int upperHandPos = 0;
@@ -8544,11 +9201,197 @@ public sealed class BotFormationCoordinator
                 ref uLPos, ref uLRot, ref uRPos, ref uRRot, ref upperHandPos,
                 ref legPos, ref legRot,
                 ref legBotLPos, ref legBotLRot, ref legBotRPos, ref legBotRRot);
-            if (emoteWelded)
+            bool lpFbtKneeIk = false;
+            V3 lpFbtLeftElbow = s.legIkLeftElbowDir;
+            V3 lpFbtRightElbow = s.legIkRightElbowDir;
+            bool useFbtPair = p == 0 && s.hasFbtLegs && ws is not (14 or 15 or 16 or 17) && !s.puppetWalkSim;
+            if (!useConcertAnchor && ws is 15 or 16 or 17 && !emoteWelded)
+            {
+                V3 crAnchor = new(px, isPilotPair ? (anchorPos.y + rideLeadY) : surfY, pz);
+                if (ws == 15)
+                    ComputeSnakePose(crAnchor, pairYaw, surfY, rigSc, topGap, s.walkSimPhase, wsSpd, flipZ, hasPilotPos: isPilotPair,
+                        out upperPos, out upperRot, out upperHeadRot, out uLPos, out uLRot, out uRPos, out uRRot,
+                        out legPos, out legRot, out legBotLPos, out legBotLRot, out legBotRPos, out legBotRRot);
+                else if (ws == 16)
+                    ComputeDogPose(crAnchor, pairYaw, surfY, rigSc, topGap, s.walkSimPhase, wsSpd, now, flipZ, hasPilotPos: isPilotPair,
+                        out upperPos, out upperRot, out upperHeadRot, out uLPos, out uLRot, out uRPos, out uRRot,
+                        out legPos, out legRot, out legBotLPos, out legBotLRot, out legBotRPos, out legBotRRot);
+                else
+                    ComputeBirdPose(crAnchor, pairYaw, surfY, rigSc, topGap, s.walkSimPhase, wsSpd, now, s.walkSimPitchDeg, -s.walkSimDirX * 16f, s.walkSimDirX, s.walkSimDirZ, flipZ, hasPilotPos: isPilotPair,
+                        out upperPos, out upperRot, out upperHeadRot, out uLPos, out uLRot, out uRPos, out uRRot,
+                        out legPos, out legRot, out legBotLPos, out legBotLRot, out legBotRPos, out legBotRRot);
+            }
+            else if (emoteWelded)
             {
                 // Keep emoteWelded flag set on both upper and lower poses below
             }
-            else if (ws == 14) // Spider Mode (default I) — surface wall/ceiling IK or procedural foot-locking rear legs
+            else if (useFbtPair)
+            {
+                if (s.poseValid)
+                {
+                    upperRot = s.hasLiveBodyRot ? RigMath.Normalize(s.liveBodyRot) : RigMath.Normalize(s.bodyRot);
+                    upperHeadRot = RigMath.Normalize(s.headRot);
+                    uLPos = s.lHandPos;
+                    uLRot = RigMath.Normalize(s.lHandRot);
+                    uRPos = s.rHandPos;
+                    uRRot = RigMath.Normalize(s.rHandRot);
+                }
+                upperHandPos = ComputeLiveVrHandPosition(s);
+                ApplyFullBodyLegs(
+                    upperPos, upperRot, rigSc, legGap, fwdBias, flipZ, s, baseFwd, baseRight,
+                    out legPos, out legRot,
+                    out legBotLPos, out legBotLRot,
+                    out legBotRPos, out legBotRRot,
+                    out lpFbtKneeIk, out lpFbtLeftElbow, out lpFbtRightElbow,
+                    surfY, s.hasLiveGroundY || !s.autoFloorY);
+
+                // Smoothly stride legs while cruising with the VRChat joystick if real FBT feet are standing still on the floor
+                if (ws == 0 && isRidePair)
+                {
+                    float effDt = Math.Clamp(dt, 0.004f, 0.1f);
+                    V3 rideFwd = NormFlat(RigMath.Rotate(upperRot, new V3(0f, 0f, 1f)));
+                    V3 rideRight = new(rideFwd.z, 0f, -rideFwd.x);
+                    float curRideYaw = YawDegFrom(rideFwd);
+                    V3 rawVel = default;
+                    if (s.hasLiveVel && (s.liveVelX * s.liveVelX + s.liveVelZ * s.liveVelZ) > 0.0025f)
+                    {
+                        rawVel = new V3(s.liveVelX, 0f, s.liveVelZ);
+                    }
+                    else if (mode124RideInit)
+                    {
+                        float dx = upperPos.x - mode124RidePrevPos.x;
+                        float dz = upperPos.z - mode124RidePrevPos.z;
+                        if (dx * dx + dz * dz < 9.0f) rawVel = new V3(dx / effDt, 0f, dz / effDt);
+                    }
+                    float vBlend = 1f - (float)Math.Exp(-18.0 * effDt);
+                    mode124RideVel = new V3(mode124RideVel.x + (rawVel.x - mode124RideVel.x) * vBlend, 0f, mode124RideVel.z + (rawVel.z - mode124RideVel.z) * vBlend);
+                    float yawRate = mode124RideInit ? Math.Abs(DeltaAngleDeg(mode124RidePrevYaw, curRideYaw)) / effDt : 0f;
+                    mode124RidePrevPos = upperPos;
+                    mode124RidePrevYaw = curRideYaw;
+                    mode124RideInit = true;
+                    float horizSpd = (float)Math.Sqrt(mode124RideVel.x * mode124RideVel.x + mode124RideVel.z * mode124RideVel.z);
+                    float targetAmp = 0f;
+                    if (horizSpd > 0.14f)
+                    {
+                        mode124RideStepPhase += effDt * Math.Clamp(horizSpd * 0.45f, 0.70f, 2.35f);
+                        targetAmp = Math.Clamp(horizSpd / 2.2f, 0.25f, 1.0f);
+                    }
+                    else if (yawRate > 25f)
+                    {
+                        mode124RideStepPhase += effDt * Math.Clamp(yawRate / 120f, 0.65f, 1.75f);
+                        targetAmp = Math.Clamp(yawRate / 140f, 0.25f, 0.55f);
+                    }
+                    mode124RideAmp += (targetAmp - mode124RideAmp) * (1f - (float)Math.Exp(-12.0 * effDt));
+
+                    float fdx = s.fbtLFootPos.x - s.fbtRFootPos.x;
+                    float fdz = s.fbtLFootPos.z - s.fbtRFootPos.z;
+                    float footSepXZ = (float)Math.Sqrt(fdx * fdx + fdz * fdz);
+                    bool feetFlatStill = Math.Abs(s.fbtLFootPos.y - s.fbtRFootPos.y) < 0.05f * rigSc
+                        && footSepXZ < 0.36f * rigSc;
+                    if (mode124RideAmp > 0.04f && s.hasLiveVel && horizSpd > 0.45f && feetFlatStill)
+                    {
+                        float rideBaseY = Math.Clamp((legPos.y - (surfY + 0.09f * rigSc)) / rigSc - kneeBend, 0.34f, 0.80f);
+                        float dX = (mode124RideVel.x * rideRight.x + mode124RideVel.z * rideRight.z) / horizSpd;
+                        float dZ = (mode124RideVel.x * rideFwd.x + mode124RideVel.z * rideFwd.z) / horizSpd;
+                        bool sprinting = horizSpd > 5.0f * rigSc;
+                        float sf = sprinting ? 0.30f : 0.25f, sb = sprinting ? 0.26f : 0.22f, la = sprinting ? 0.22f : 0.16f;
+                        float minY = Math.Max(0.24f, rideBaseY - la);
+                        EvaluateClassicWalkLeg(mode124RideStepPhase, dX, dZ, mode124RideAmp, sf, sb, la, rideBaseY, minY, true, out float lx, out float ly, out float lz, out float lp);
+                        EvaluateClassicWalkLeg(mode124RideStepPhase + 0.5f, dX, dZ, mode124RideAmp, sf, sb, la, rideBaseY, minY, false, out float rx, out float ry, out float rz, out float rp);
+                        legBotRPos = new(
+                            legBotRPos.x + (lx - legBotRPos.x) * mode124RideAmp,
+                            legBotRPos.y + (ly - legBotRPos.y) * mode124RideAmp,
+                            legBotRPos.z + (lz - legBotRPos.z) * mode124RideAmp);
+                        legBotLPos = new(
+                            legBotLPos.x + (rx - legBotLPos.x) * mode124RideAmp,
+                            legBotLPos.y + (ry - legBotLPos.y) * mode124RideAmp,
+                            legBotLPos.z + (rz - legBotLPos.z) * mode124RideAmp);
+                        Q4 wRRot = ComputeFusedFootRot(legRot, rideFwd, rideRight, isLeftHandBone: false, lp * mode124RideAmp);
+                        Q4 wLRot = ComputeFusedFootRot(legRot, rideFwd, rideRight, isLeftHandBone: true, rp * mode124RideAmp);
+                        legBotRRot = RigMath.Normalize(RigMath.Slerp(legBotRRot, wRRot, mode124RideAmp));
+                        legBotLRot = RigMath.Normalize(RigMath.Slerp(legBotLRot, wLRot, mode124RideAmp));
+                    }
+                }
+            }
+            else if (isRidePair && ws == 0 && s.poseValid)
+            {
+                upperRot = s.hasLiveBodyRot ? RigMath.Normalize(s.liveBodyRot) : RigMath.Normalize(s.bodyRot);
+                upperHeadRot = RigMath.Normalize(s.headRot);
+                uLPos = s.lHandPos;
+                uLRot = RigMath.Normalize(s.lHandRot);
+                uRPos = s.rHandPos;
+                uRRot = RigMath.Normalize(s.rHandRot);
+                upperHandPos = ComputeLiveVrHandPosition(s);
+                Q4 hipOffRot = RigMath.Mul(upperRot, flipZ);
+                V3 rideHipOff = RigMath.Rotate(upperRot, new V3(0f, -legGap, fwdBias));
+                legPos = new V3(upperPos.x + rideHipOff.x, upperPos.y + rideHipOff.y, upperPos.z + rideHipOff.z);
+                legRot = RigMath.Normalize(hipOffRot);
+
+                float effDt = Math.Clamp(dt, 0.004f, 0.1f);
+                V3 rideFwd = NormFlat(RigMath.Rotate(upperRot, new V3(0f, 0f, 1f)));
+                V3 rideRight = new(rideFwd.z, 0f, -rideFwd.x);
+                float curRideYaw = YawDegFrom(rideFwd);
+                V3 rawVel = default;
+                if (s.hasLiveVel && (s.liveVelX * s.liveVelX + s.liveVelZ * s.liveVelZ) > 0.0025f)
+                {
+                    rawVel = new V3(s.liveVelX, 0f, s.liveVelZ);
+                }
+                else if (mode124RideInit)
+                {
+                    float dx = upperPos.x - mode124RidePrevPos.x;
+                    float dz = upperPos.z - mode124RidePrevPos.z;
+                    if (dx * dx + dz * dz < 9.0f) rawVel = new V3(dx / effDt, 0f, dz / effDt);
+                }
+                float vBlend = 1f - (float)Math.Exp(-18.0 * effDt);
+                mode124RideVel = new V3(mode124RideVel.x + (rawVel.x - mode124RideVel.x) * vBlend, 0f, mode124RideVel.z + (rawVel.z - mode124RideVel.z) * vBlend);
+                float yawRate = mode124RideInit ? Math.Abs(DeltaAngleDeg(mode124RidePrevYaw, curRideYaw)) / effDt : 0f;
+                mode124RidePrevPos = upperPos;
+                mode124RidePrevYaw = curRideYaw;
+                mode124RideInit = true;
+                float horizSpd = (float)Math.Sqrt(mode124RideVel.x * mode124RideVel.x + mode124RideVel.z * mode124RideVel.z);
+                float targetAmp = 0f;
+                if (horizSpd > 0.14f)
+                {
+                    mode124RideStepPhase += effDt * Math.Clamp(horizSpd * 0.45f, 0.70f, 2.35f);
+                    targetAmp = Math.Clamp(horizSpd / 2.2f, 0.25f, 1.0f);
+                }
+                else if (yawRate > 25f)
+                {
+                    mode124RideStepPhase += effDt * Math.Clamp(yawRate / 120f, 0.65f, 1.75f);
+                    targetAmp = Math.Clamp(yawRate / 140f, 0.25f, 0.55f);
+                }
+                mode124RideAmp += (targetAmp - mode124RideAmp) * (1f - (float)Math.Exp(-12.0 * effDt));
+
+                float rideBaseY = Math.Clamp((legPos.y - (surfY + 0.09f * rigSc)) / rigSc - kneeBend, 0.34f, 0.80f);
+                if (mode124RideAmp > 0.015f)
+                {
+                    float dX = horizSpd > 0.14f ? (mode124RideVel.x * rideRight.x + mode124RideVel.z * rideRight.z) / horizSpd : 0f;
+                    float dZ = horizSpd > 0.14f ? (mode124RideVel.x * rideFwd.x + mode124RideVel.z * rideFwd.z) / horizSpd : 1f;
+                    bool sprinting = horizSpd > 5.0f * rigSc;
+                    float sf = sprinting ? 0.30f : 0.25f, sb = sprinting ? 0.26f : 0.22f, la = sprinting ? 0.22f : 0.16f;
+                    float minY = Math.Max(0.24f, rideBaseY - la);
+                    EvaluateClassicWalkLeg(mode124RideStepPhase, dX, dZ, mode124RideAmp, sf, sb, la, rideBaseY, minY, true, out float lx, out float ly, out float lz, out float lp);
+                    EvaluateClassicWalkLeg(mode124RideStepPhase + 0.5f, dX, dZ, mode124RideAmp, sf, sb, la, rideBaseY, minY, false, out float rx, out float ry, out float rz, out float rp);
+                    legBotRPos = new(
+                        0.115f + (lx - 0.115f) * mode124RideAmp,
+                        rideBaseY + (ly - rideBaseY) * mode124RideAmp,
+                        0.02f + (lz - 0.02f) * mode124RideAmp);
+                    legBotLPos = new(
+                        -0.115f + (rx - (-0.115f)) * mode124RideAmp,
+                        rideBaseY + (ry - rideBaseY) * mode124RideAmp,
+                        0.02f + (rz - 0.02f) * mode124RideAmp);
+                    legBotRRot = ComputeFusedFootRot(legRot, rideFwd, rideRight, isLeftHandBone: false, lp * mode124RideAmp);
+                    legBotLRot = ComputeFusedFootRot(legRot, rideFwd, rideRight, isLeftHandBone: true, rp * mode124RideAmp);
+                }
+                else
+                {
+                    legBotRPos = new(0.115f, rideBaseY, 0.02f);
+                    legBotLPos = new(-0.115f, rideBaseY, 0.02f);
+                    legBotRRot = ComputeFusedFootRot(legRot, rideFwd, rideRight, isLeftHandBone: false, 0f);
+                    legBotLRot = ComputeFusedFootRot(legRot, rideFwd, rideRight, isLeftHandBone: true, 0f);
+                }
+            }
+            else if (!useConcertAnchor && ws == 14) // Spider Mode (default I) — surface wall/ceiling IK or procedural foot-locking rear legs
             {
                 if (useSpiderSurfPair)
                 {
@@ -8573,6 +9416,34 @@ public sealed class BotFormationCoordinator
                 else
                     ComputeSpiderLowerLimbs(upperPos, upperRot, spLegYaw, upperPitch, upperRoll, surfY, rigSc, legGap, fwdBias, s.walkSimPhase + spiderTurnStepPhase + p * 0.25f, spAmp, flipZ,
                         out legPos, out legRot, out legBotLPos, out legBotLRot, out legBotRPos, out legBotRRot);
+            }
+            else if (ws == 7) // JumpUp
+            {
+                legBotRPos = new(0.115f, 0.64f, 0.16f);
+                legBotLPos = new(-0.115f, 0.76f, -0.10f);
+                legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, 12f);
+                legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, 16f);
+            }
+            else if (ws == 8) // JumpFall
+            {
+                legBotRPos = new(0.115f, 0.80f, 0.06f);
+                legBotLPos = new(-0.115f, 0.80f, 0.06f);
+                legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, -8f);
+                legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, -8f);
+            }
+            else if (ws == 9) // Land
+            {
+                legBotRPos = new(0.14f, 0.66f, 0.06f);
+                legBotLPos = new(-0.14f, 0.66f, 0.06f);
+                legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, -6f);
+                legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, -6f);
+            }
+            else if (ws == 10) // Fly
+            {
+                legBotRPos = new(0.115f, 0.82f, -0.12f);
+                legBotLPos = new(-0.115f, 0.82f, -0.12f);
+                legBotRRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: false, 22f);
+                legBotLRot = ComputeFusedFootRot(legRot, baseFwd, baseRight, isLeftHandBone: true, 22f);
             }
             else if (ws == 11) // Sit
             {
@@ -8659,7 +9530,8 @@ public sealed class BotFormationCoordinator
                 }
             }
 
-            bool upperLockIk = !emoteWelded && s.walkSimGesture == 0 && (ws == 0 || ws == 1 || ws == 2 || ws == 3 || ws == 14);
+            bool upperLockIk = !emoteWelded && !useFbtPair && !(isRidePair && ws == 0) && s.walkSimGesture == 0 && (ws is 0 or 1 or 2 or 3 or 14 or 15 or 16 or 17);
+            float upperIkSign = (!emoteWelded && ws == 15) ? 1f : -1f;
             slotPoses[upperSlot] = new BotFormationPose
             {
                 Valid = true,
@@ -8675,13 +9547,23 @@ public sealed class BotFormationCoordinator
                 IsLowerLimbRole = false,
                 UseForwardKneeIK = upperLockIk && s.hasLegIkData,
                 TargetBodyRot = s.legIkBodyInitRot,
-                LeftElbowDir = new V3(-s.legIkLeftElbowDir.x, -s.legIkLeftElbowDir.y, -s.legIkLeftElbowDir.z),
-                RightElbowDir = new V3(-s.legIkRightElbowDir.x, -s.legIkRightElbowDir.y, -s.legIkRightElbowDir.z),
+                LeftElbowDir = new V3(s.legIkLeftElbowDir.x * upperIkSign, s.legIkLeftElbowDir.y * upperIkSign, s.legIkLeftElbowDir.z * upperIkSign),
+                RightElbowDir = new V3(s.legIkRightElbowDir.x * upperIkSign, s.legIkRightElbowDir.y * upperIkSign, s.legIkRightElbowDir.z * upperIkSign),
                 EmoteHandled = emoteWelded
             };
 
-            bool lpSpiderArch = ws == 14 && !emoteWelded && (!useSpiderSurfPair || s.spiderSurfNormal.y < 0.70f || s.walkSimPitchDeg >= 26f);
-            float lpIkSign = lpSpiderArch ? -1f : 1f;
+            bool lpSpiderArch = !useConcertAnchor && ws == 14 && !emoteWelded &&
+                ((useSpiderSurfPair && (s.spiderSurfNormal.y < 0.70f || s.walkSimPitchDeg >= 26f)) ||
+                 (!useSpiderSurfPair && !s.hasSpiderSurface));
+            bool lpInvertIk = lpSpiderArch || (!useConcertAnchor && ws == 16 && !emoteWelded);
+            float lpIkSign = lpInvertIk ? -1f : 1f;
+            bool lpUseIk = lpFbtKneeIk || (!useConcertAnchor && s.hasLegIkData);
+            V3 lpLeftElbow = lpFbtKneeIk
+                ? lpFbtLeftElbow
+                : new V3(s.legIkLeftElbowDir.x * lpIkSign, s.legIkLeftElbowDir.y * lpIkSign, s.legIkLeftElbowDir.z * lpIkSign);
+            V3 lpRightElbow = lpFbtKneeIk
+                ? lpFbtRightElbow
+                : new V3(s.legIkRightElbowDir.x * lpIkSign, s.legIkRightElbowDir.y * lpIkSign, s.legIkRightElbowDir.z * lpIkSign);
             slotPoses[lowerSlot] = new BotFormationPose
             {
                 Valid = true,
@@ -8695,10 +9577,10 @@ public sealed class BotFormationCoordinator
                 HandPosition = 0,
                 Yaw = lpSpiderArch ? spLegYaw : baseYaw,
                 IsLowerLimbRole = true,
-                UseForwardKneeIK = s.hasLegIkData,
+                UseForwardKneeIK = lpUseIk,
                 TargetBodyRot = s.legIkBodyInitRot,
-                LeftElbowDir = new V3(s.legIkLeftElbowDir.x * lpIkSign, s.legIkLeftElbowDir.y * lpIkSign, s.legIkLeftElbowDir.z * lpIkSign),
-                RightElbowDir = new V3(s.legIkRightElbowDir.x * lpIkSign, s.legIkRightElbowDir.y * lpIkSign, s.legIkRightElbowDir.z * lpIkSign),
+                LeftElbowDir = lpLeftElbow,
+                RightElbowDir = lpRightElbow,
                 EmoteHandled = emoteWelded
             };
         }
@@ -8707,10 +9589,22 @@ public sealed class BotFormationCoordinator
         if (active.Count % 2 == 1)
         {
             int oddSlot = active[active.Count - 1].Slot;
-            float latOff = 1.45f + pairCount * 1.15f;
-            float ox = anchorPos.x + baseRight.x * latOff + baseFwd.x * 0.45f;
-            float oz = anchorPos.z + baseRight.z * latOff + baseFwd.z * 0.45f;
-            float oy = SampleSlotSurfaceY(s, oddSlot, surfaceY) + StandingRigHeight * rigSc;
+            float latOff = useConcertAnchor
+                ? (pairCount == 0 ? 0f : 1.65f * ((pairCount + 1) / 2))
+                : (1.45f + pairCount * 1.15f);
+            float fwdOff = useConcertAnchor ? 0f : 0.45f;
+            float ox = anchorPos.x + baseRight.x * latOff + baseFwd.x * fwdOff;
+            float oz = anchorPos.z + baseRight.z * latOff + baseFwd.z * fwdOff;
+            float oddSurfY = (useConcertAnchor && float.IsFinite(s.concertAnchorGroundY))
+                ? s.concertAnchorGroundY
+                : SampleSlotSurfaceY(s, oddSlot, surfaceY);
+            float oy = oddSurfY + StandingRigHeight * rigSc;
+            if (isConcertEmote && s.emote >= 0 && FortniteEmoteLibrary.TryGetBakedClipAsync(s.emote, out var oddClip) && FortniteEmoteLibrary.IsTravisConcertClip(oddClip))
+            {
+                double oddT = ResolveFormationEmoteSampleTime(s.emoteSeq, s.emote, s.emoteSpeed, s.emoteFreeze, now, ref mode124EmoteFbSeq, ref mode124EmoteFbIdx, ref mode124EmoteFbStart);
+                if (FortniteEmoteLibrary.EvaluateTravisVisibility(oddClip, oddT, out _))
+                    oy = oddSurfY - FortniteEmoteLibrary.TravisUndergroundDepth * rigSc;
+            }
             slotPoses[oddSlot] = new BotFormationPose
             {
                 Valid = true,

@@ -271,6 +271,7 @@ public sealed class BotState
     public float legTorsoGap { get; set; } = 0.34f;
     public float legKneeBend { get; set; } = 0.00f;
     public bool nemesisPuppetRide { get; set; }
+    public bool puppetWalkSim { get; set; }
     public bool hasLegIkData { get; set; }
     public Q4 legIkBodyInitRot { get; set; } = RigMath.Identity;
     public V3 legIkLeftElbowDir { get; set; }
@@ -470,6 +471,35 @@ public sealed class BotState
     public int botCustomTargetFps { get; set; } = 90;
     public int botCustomPing { get; set; } = 32;
     public bool botSpazStats { get; set; }
+
+    // Quest 3 / 3S Full-Body Tracking (FBT) live leg pose
+    public bool hasFbtLegs { get; set; }
+    public V3 fbtHipPos { get; set; }
+    public Q4 fbtHipRot { get; set; } = RigMath.Identity;
+    public V3 fbtLFootPos { get; set; }
+    public V3 fbtLFootFwd { get; set; } = new(0f, 0f, 1f);
+    public V3 fbtLFootUp { get; set; } = new(0f, 1f, 0f);
+    public V3 fbtRFootPos { get; set; }
+    public V3 fbtRFootFwd { get; set; } = new(0f, 0f, 1f);
+    public V3 fbtRFootUp { get; set; } = new(0f, 1f, 0f);
+    public bool fbtHasKnees { get; set; }
+    public V3 fbtLKneePos { get; set; }
+    public V3 fbtRKneePos { get; set; }
+    public bool fbtHasShKneeDirs { get; set; }
+    public V3 fbtShLeftElbowDir { get; set; }
+    public V3 fbtShRightElbowDir { get; set; }
+
+    // Fixed concert stage anchor captured when user clicks Travis Scott / Juice WRLD event
+    public bool hasConcertAnchor { get; set; }
+    public V3 concertAnchorPos { get; set; }
+    public float concertAnchorYaw { get; set; }
+    public float concertAnchorGroundY { get; set; }
+    public int concertAnchorSeq { get; set; }
+    public bool leggedEmotesAtSpawn { get; set; }
+    public bool hasLiveHandPos { get; set; }
+    public int liveHandPos { get; set; }
+    public string aiSpatialContext { get; set; } = "";
+    public string aiLocalModel { get; set; } = "";
 
     public BotState ShallowCopy() => (BotState)MemberwiseClone();
 }

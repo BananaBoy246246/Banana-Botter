@@ -34,6 +34,9 @@ public sealed class Bot
     private int registeredActorNr;
     private double nextRosterSync;
     private int lastEmoteSeq = -1;
+    private int lastConcertAnchorSeq = -1;
+    private bool travisUndergroundHidden;
+    private bool wasTravisUndergroundHidden;
     private int activeEmote = -1;
     private double emoteStartTime;
     private BakedEmoteClip activeEmoteClip;
@@ -1588,6 +1591,13 @@ public sealed class Bot
             questPointsChimeSeq = s.questPointsChimeSeq,
             rainbowImpactBurst = s.rainbowImpactBurst,
             ownerUnlocked = s.ownerUnlocked,
+            hasConcertAnchor = s.hasConcertAnchor,
+            concertAnchorPos = s.concertAnchorPos,
+            concertAnchorYaw = s.concertAnchorYaw,
+            concertAnchorGroundY = s.concertAnchorGroundY,
+            concertAnchorSeq = s.concertAnchorSeq,
+            hasLiveHandPos = s.hasLiveHandPos,
+            liveHandPos = s.liveHandPos,
             updateNativeSizeRpcIndex = s.updateNativeSizeRpcIndex,
             botNativeSizeEnabled = s.botNativeSizeEnabled,
             botNativeSizeScale = s.botNativeSizeScale,
@@ -1942,6 +1952,7 @@ public sealed class Bot
                     {
                         lastImmediateSend = now;
                         nextSerialize = now + 0.14; // safety fallback only if sync ticks stop
+                        immediateMirrorSend = false;
                         SerializeBody(state);
                         try { client.LoadBalancingPeer?.SendOutgoingCommands(); } catch { }
                         try { client.Service(); } catch { }
@@ -1953,6 +1964,7 @@ public sealed class Bot
                     {
                         lastImmediateSend = now;
                         nextSerialize = now + 0.14; // strictly driven together by MainForm lockstep trigger (0.14s safety fallback)
+                        immediateMirrorSend = false;
                         SerializeBody(state);
                         try { client.LoadBalancingPeer?.SendOutgoingCommands(); } catch { }
                     }
@@ -1961,12 +1973,14 @@ public sealed class Bot
                 {
                     lastImmediateSend = now;
                     nextSerialize = now + interval;
+                    immediateMirrorSend = false;
                     SerializeBody(state);
                     try { client.Service(); } catch { }
                 }
                 else if (now >= nextSerialize)
                 {
                     nextSerialize = (now - nextSerialize > interval * 2.0) ? (now + interval) : (nextSerialize + interval);
+                    immediateMirrorSend = false;
                     SerializeBody(state);
                     if (!laggyFx && (wireRate >= 30 || zeroDelayMirrorActive || IsAnyGrabActive))
                     {
@@ -2257,7 +2271,41 @@ public sealed class Bot
     /// Computes authentic Gorilla Tag 6-digit handPosition (Left*1000 + Right; per hand: Thumb*100 + Grip*10 + Index)
     /// for expressive emotes like Take The L (grip held = L shape with thumb &amp; index extended on raised hand by head).
     /// </summary>
-    internal static int ResolveEmoteHandPosition(FortniteEmoteDef def, in EmoteFrame ef)
+    private static int ResolveConcertSingleHandFingers(V3 p, bool isLeft, double t)
+    {
+        float sx = isLeft ? -0.23f : 0.23f;
+        float dx = p.x - sx;
+        float dy = p.y - 0.04f;
+        float reach = (float)Math.Sqrt(dx * dx + dy * dy + p.z * p.z);
+        double beat = Math.Sin(t * 6.8 + (isLeft ? 0.0 : 1.9));
+
+        // Mic grip when hand is near chest/face
+        if (Math.Abs(p.x) < 0.24f && p.y > -0.14f && p.y < 0.36f && p.z > 0.14f && p.z < 0.48f)
+            return beat > 0.55 ? 997 : 999;
+
+        // Pointing at crowd or sky when arm extends forward or high
+        if ((p.z > 0.40f && p.y > -0.10f) || (p.y > 0.34f && reach > 0.48f && Math.Abs(p.x) < 0.56f))
+            return (p.z > 0.50f && beat > 0.45) ? 90 : 990;
+
+        // High wide crowd wave / praise
+        if (p.y > 0.38f && Math.Abs(p.x) >= 0.42f)
+            return beat > 0.20 ? 0 : 33;
+
+        // Low pump / groove
+        if (p.y <= -0.10f)
+        {
+            if (p.z > 0.28f)
+                return beat > 0.55 ? 990 : 999;
+            return beat > 0.30 ? 0 : (beat < -0.30 ? 444 : 220);
+        }
+
+        // Mid-range rap cadence
+        if (p.z > 0.28f)
+            return beat > 0.15 ? 990 : (beat < -0.35 ? 0 : 999);
+        return beat > 0.35 ? 990 : (beat < -0.20 ? 0 : 999);
+    }
+
+    internal static int ResolveEmoteHandPosition(FortniteEmoteDef def, in EmoteFrame ef, double sampleTime = 0.0)
     {
         if (def == null) return 0;
         string raw = $"{def.Title} {def.AnimationName}";
@@ -2267,6 +2315,13 @@ public sealed class Bot
         string key = sb.ToString();
 
         int left = 0, right = 0;
+        if (string.Equals(def.Category, "LIVE EVENTS", StringComparison.OrdinalIgnoreCase)
+            || BotFormationCoordinator.IsConcertEmoteIndex(def.Index))
+        {
+            left = ResolveConcertSingleHandFingers(ef.LHandPos, true, sampleTime);
+            right = ResolveConcertSingleHandFingers(ef.RHandPos, false, sampleTime);
+            return left * 1000 + right;
+        }
         if (key.Contains("takethel") || key.Contains("loser"))
         {
             // Hold Grip (090 = Thumb & Index extended -> L shape) on the raised hand near the head.
@@ -2374,6 +2429,15 @@ public sealed class Bot
     {
         if (s == null) return;
 
+        bool concertAnchorTriggered = s.hasConcertAnchor && s.concertAnchorSeq > 0 && s.concertAnchorSeq != lastConcertAnchorSeq;
+        if (concertAnchorTriggered)
+        {
+            lastConcertAnchorSeq = s.concertAnchorSeq;
+            teleportSendsRemaining = 3;
+            immediateEmotePush = true;
+            hasPositioned = true;
+        }
+
         if (s.poseResetSeq != lastPoseResetSeq)
         {
             lastPoseResetSeq = s.poseResetSeq;
@@ -2433,7 +2497,8 @@ public sealed class Bot
         upperArm2 = 0;
         emoteWorldOffset = new V3(0f, 0f, 0f);
         emoteActive = false;
-        immediateMirrorSend = false;
+        travisUndergroundHidden = false;
+        if (!zeroDelayMirrorActive) immediateMirrorSend = false;
         zeroDelayMirrorActive = false;
 
         int n = activeBots > 0 ? activeBots : Math.Max(1, s.botCount);
@@ -3510,17 +3575,19 @@ public sealed class Bot
                             {
                                 bool legMoved = (dx * dx + dy * dy + dz * dz) > 1e-6f
                                     || Math.Abs(fp.BodyRot.x - bodyRot.x) + Math.Abs(fp.BodyRot.y - bodyRot.y) + Math.Abs(fp.BodyRot.z - bodyRot.z) + Math.Abs(fp.BodyRot.w - bodyRot.w) > 1e-4f
-                                    || Math.Abs(fp.LHandPos.z - lHandPos.z) > 1e-3f
-                                    || Math.Abs(fp.RHandPos.z - rHandPos.z) > 1e-3f;
+                                    || Math.Abs(fp.HeadRot.x - headRot.x) + Math.Abs(fp.HeadRot.y - headRot.y) + Math.Abs(fp.HeadRot.z - headRot.z) + Math.Abs(fp.HeadRot.w - headRot.w) > 1e-4f
+                                    || Math.Abs(fp.LHandPos.x - lHandPos.x) + Math.Abs(fp.LHandPos.y - lHandPos.y) + Math.Abs(fp.LHandPos.z - lHandPos.z) > 1e-3f
+                                    || Math.Abs(fp.RHandPos.x - rHandPos.x) + Math.Abs(fp.RHandPos.y - rHandPos.y) + Math.Abs(fp.RHandPos.z - rHandPos.z) > 1e-3f
+                                    || fp.HandPosition != handPosition;
                                 zeroDelayMirrorActive = true;
                                 if (legMoved)
                                     immediateMirrorSend = true;
                             }
                             if ((s.mode == 120 && fp.IsLowerLimbRole) || IsLockstepBipedalMode(s.mode))
                             {
-                                if (!hasPositioned || targetSwitched || dx * dx + dy * dy + dz * dz > 16.0f)
+                                if (!hasPositioned || targetSwitched || dx * dx + dy * dy + dz * dz > 16.0f || fp.ForceTeleport)
                                 {
-                                    teleportSendsRemaining = 1;
+                                    teleportSendsRemaining = (fp.ForceTeleport || dy * dy > 100.0f) ? 3 : 1;
                                     hasPositioned = true;
                                 }
                             }
@@ -4441,7 +4508,7 @@ public sealed class Bot
         {
             float speed = s.emoteSpeed > 0.05f ? s.emoteSpeed : 1f;
             double rawElapsed = (now - emoteStartTime) * speed;
-            if (!activeEmoteClip.Loop && rawElapsed >= activeEmoteClip.Duration)
+            if (!activeEmoteClip.Loop && rawElapsed >= activeEmoteClip.Duration + (FortniteEmoteLibrary.IsTravisConcertClip(activeEmoteClip) ? FortniteEmoteLibrary.TravisIntroHideSec : 0.0))
             {
                 activeEmote = -1;
                 activeEmoteClip = null;
@@ -4456,7 +4523,33 @@ public sealed class Bot
                 }
                 double rawSampleTime = Math.Max(0.0, rawElapsed - (s.betaUnlocked && s.betaEmoteWaveDelay ? Slot * 0.18 : 0.0));
                 double sampleTime = ResolveEmoteSampleTime(rawSampleTime, s.emoteFreeze, ref wasEmoteFrozen, ref emoteFrozenTime);
-                var ef = activeEmoteClip.Sample(sampleTime, activeEmoteClip.Loop);
+                bool travisHiddenNow = FortniteEmoteLibrary.EvaluateTravisVisibility(activeEmoteClip, sampleTime, out double animSampleTime);
+                if (travisHiddenNow != wasTravisUndergroundHidden)
+                {
+                    wasTravisUndergroundHidden = travisHiddenNow;
+                    teleportSendsRemaining = 3;
+                }
+                if (travisHiddenNow)
+                {
+                    travisUndergroundHidden = true;
+                    emoteActive = true;
+                    float cgY = (s.hasConcertAnchor && float.IsFinite(s.concertAnchorGroundY))
+                        ? s.concertAnchorGroundY
+                        : (TryResolveSurfaceY(s, out float liveSurfY) ? liveSurfY : (pose.y - 1.18f));
+                    float hx = (s.hasConcertAnchor && float.IsFinite(s.concertAnchorPos.x)) ? s.concertAnchorPos.x : pose.x;
+                    float hz = (s.hasConcertAnchor && float.IsFinite(s.concertAnchorPos.z)) ? s.concertAnchorPos.z : pose.z;
+                    pose = new V3(hx, cgY - FortniteEmoteLibrary.TravisUndergroundDepth, hz);
+                    emoteWorldOffset = default;
+                    bodyRot = RigMath.FromYawDeg(yaw);
+                    headRot = RigMath.Identity;
+                    lHandPos = DefaultLHandPos;
+                    rHandPos = DefaultRHandPos;
+                    handPosition = 0;
+                    fullPose = true;
+                }
+                else
+                {
+                var ef = activeEmoteClip.Sample(animSampleTime, activeEmoteClip.Loop);
                 if (isLowerLimbRole)
                 {
                     FortniteEmoteLibrary.ResolveEmoteLegPose(
@@ -4536,6 +4629,20 @@ public sealed class Bot
                         ef.RHandRot = new Q4 { x = oldLr.x, y = -oldLr.y, z = -oldLr.z, w = oldLr.w };
                     }
                     emoteActive = true;
+                    bool isConcertSingle = activeEmoteClip.IsConcertEvent;
+                    bool isAnchoredSingle = isConcertSingle || s.leggedEmotesAtSpawn;
+                    if (isAnchoredSingle && s.hasConcertAnchor && float.IsFinite(s.concertAnchorPos.x)
+                        && float.IsFinite(s.concertAnchorPos.y) && float.IsFinite(s.concertAnchorPos.z))
+                    {
+                        float cgY = float.IsFinite(s.concertAnchorGroundY) ? s.concertAnchorGroundY : (s.concertAnchorPos.y - 1.18f);
+                        pose = new V3(s.concertAnchorPos.x, cgY + 1.18f, s.concertAnchorPos.z);
+                        if (float.IsFinite(s.concertAnchorYaw))
+                        {
+                            yaw = s.concertAnchorYaw;
+                            haveForcedYaw = true;
+                            forcedYaw = yaw;
+                        }
+                    }
                     if (isBodyGrabbed)
                     {
                         // Anchor emote around grabbed root and compose dance tilt onto user-held orientation
@@ -4545,22 +4652,40 @@ public sealed class Bot
                     else
                     {
                         Q4 facing = RigMath.FromYawDeg(yaw);
-                        emoteWorldOffset = RigMath.Rotate(facing, ef.BodyOffset);
+                        V3 effOff = ef.BodyOffset;
+                        if (isAnchoredSingle && activeEmoteClip.Frames != null && activeEmoteClip.Frames.Length > 0)
+                        {
+                            effOff = new V3(
+                                effOff.x - activeEmoteClip.Frames[0].BodyOffset.x,
+                                effOff.y,
+                                effOff.z - activeEmoteClip.Frames[0].BodyOffset.z);
+                        }
+                        emoteWorldOffset = RigMath.Rotate(facing, effOff);
                         if (s.mode == 82 && !activeEmoteClip.HasFullBodyRotation)
                             emoteWorldOffset = new V3(emoteWorldOffset.x, Math.Max(-0.18f, emoteWorldOffset.y), emoteWorldOffset.z);
                         bodyRot = RigMath.Normalize(RigMath.Mul(facing, ef.BodyRot));
                     }
                     headRot = ef.HeadRot;
-                    lHandPos = ef.LHandPos;
-                    lHandRot = ef.LHandRot;
-                    rHandPos = ef.RHandPos;
-                    rHandRot = ef.RHandRot;
+                    if (activeEmoteClip.UsesRawConcertHands)
+                    {
+                        BotFormationCoordinator.ResolveConcertHandPose(
+                            bodyRot, ef.LHandPos, ef.LHandRot, ef.RHandPos, ef.RHandRot, animSampleTime,
+                            out lHandPos, out lHandRot, out rHandPos, out rHandRot);
+                    }
+                    else
+                    {
+                        lHandPos = ef.LHandPos;
+                        lHandRot = ef.LHandRot;
+                        rHandPos = ef.RHandPos;
+                        rHandRot = ef.RHandRot;
+                    }
                     copyUsingNewIK = false;
                     var activeEmoteDef = (s.emote >= 0 && s.emote < FortniteEmoteCatalog.All.Count)
                         ? FortniteEmoteCatalog.All[s.emote]
                         : null;
-                    handPosition = ResolveEmoteHandPosition(activeEmoteDef, ef);
+                    handPosition = ResolveEmoteHandPosition(activeEmoteDef, ef, animSampleTime);
                     fullPose = true;
+                }
                 }
             }
         }
@@ -5066,7 +5191,7 @@ public sealed class Bot
 
     private void EnforceGroundContact(BotState s, float visLevel)
     {
-        if (s == null || IsFlyingModeOrPose(s)) return;
+        if (s == null || IsFlyingModeOrPose(s) || travisUndergroundHidden) return;
         if (isBodyGrabbed || physicsActive || suspendedInAir || hasManualPlacedPos || s.grab != 0 || s.freezeBots) return;
         if (BotFormationCoordinator.IsFormationMode(s.mode)) return; // handled by BotFormationCoordinator ground logic
         if (s.mode is 35 or 42 or 47 or 55 or 66 or 67 or 68 or 94 or 95 or 96 or 97 or 98 or 99 or 100) return; // Party/Ghost/Concert/Beta modes manage their own ground + vertical motion
@@ -5684,7 +5809,6 @@ public sealed class Bot
         fullPose = true;
     }
 
-    private int serializeTick;
     private int lastRefreshSeq;
     private double refreshApplyAt;
     private V3? overridePos;
@@ -5854,15 +5978,16 @@ public sealed class Bot
 
     private void SerializeBody(BotState s, bool forceTeleport = false, bool forceReliable = false)
     {
+        double nowSec = Clock.Now;
         if (s != null && (s.snappy || s.rigFxMode == 3) && !forceTeleport && overridePos == null && trainPulsePos == null)
         {
+            int savedTp = teleportSendsRemaining;
             overridePos = new V3(pose.x, pose.y - 4f, pose.z);
-            SerializeBody(s, true, forceReliable);
+            SerializeBody(s, true, false);
             overridePos = null;
+            teleportSendsRemaining = savedTp;
             forceTeleport = true;
         }
-
-        double nowSec = Clock.Now;
         lastBodySentAt = nowSec;
         bool teleport = forceTeleport || pendingTeleport || firstBody || teleportSendsRemaining > 0;
         if (teleportSendsRemaining > 0) teleportSendsRemaining--;
@@ -6140,8 +6265,11 @@ public sealed class Bot
 
     internal static short PackRelativePos16(V3 dir)
     {
+        if (!float.IsFinite(dir.x) || !float.IsFinite(dir.y) || !float.IsFinite(dir.z))
+            dir = new V3(0f, 0f, 1f);
         float m = (float)Math.Sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-        if (m < 0.001f) return 0;
+        if (!float.IsFinite(m) || m < 0.001f)
+            return (short)((16u << 10) | (16u << 5) | 31u); // safe forward (0,0,1) instead of LUT[0] = (-1,-1,-1)
         float x = Math.Clamp(dir.x / m, -1f, 1f);
         float y = Math.Clamp(dir.y / m, -1f, 1f);
         float z = Math.Clamp(dir.z / m, -1f, 1f);
@@ -6237,7 +6365,7 @@ public sealed class Bot
         }
 
         // #5 Expressive Torso Swagger & Animated Elbow IK (only when not mirroring target IK or lower-limb Mode 120)
-        if (s.expressiveIk && s.mode != 120 && !lastFormationLowerLimb && !s.copyMovement && !isBodyGrabbed && !ragdollActive)
+        if (s.expressiveIk && s.mode != 120 && s.mode != 124 && !emoteActive && !lastFormationLowerLimb && !s.copyMovement && !isBodyGrabbed && !ragdollActive)
         {
             float sway = (float)Math.Sin(now * 3.1 + Slot * 0.9);
             float sway2 = (float)Math.Cos(now * 2.3 + Slot * 0.6);
@@ -8601,8 +8729,11 @@ public sealed class Bot
     // Mirrors BitPackUtils.PackQuaternionForNetwork: pick largest axis, store 3 comps in 9 bits each.
     internal static int PackQuaternionForNetwork(float qx, float qy, float qz, float qw)
     {
+        if (!float.IsFinite(qx) || !float.IsFinite(qy) || !float.IsFinite(qz) || !float.IsFinite(qw))
+        { qx = 0f; qy = 0f; qz = 0f; qw = 1f; }
         float m = (float)Math.Sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
-        if (m > 0f) { qx /= m; qy /= m; qz /= m; qw /= m; }
+        if (float.IsFinite(m) && m > 1e-6f) { qx /= m; qy /= m; qz /= m; qw /= m; }
+        else { qx = 0f; qy = 0f; qz = 0f; qw = 1f; }
 
         float ax = Math.Abs(qx), ay = Math.Abs(qy), az = Math.Abs(qz), aw = Math.Abs(qw);
         float max = ax; int axis = 0;
@@ -8629,6 +8760,9 @@ public sealed class Bot
     // Mirrors BitPackUtils.PackHandPosRotForNetwork.
     internal static long PackHandPosRotForNetwork(float px, float py, float pz, float qx, float qy, float qz, float qw)
     {
+        if (!float.IsFinite(px)) px = 0f;
+        if (!float.IsFinite(py)) py = 0f;
+        if (!float.IsFinite(pz)) pz = 0f;
         long n1 = ClampInt((int)Math.Round(px * 512f) + 1024, 0, 2047);
         long n2 = ClampInt((int)Math.Round(py * 512f) + 1024, 0, 2047);
         long n3 = ClampInt((int)Math.Round(pz * 512f) + 1024, 0, 2047);
@@ -8638,7 +8772,7 @@ public sealed class Bot
 
     // Mirrors BitPackUtils.PackWorldPosForNetwork.
     internal static long PackWorldPosForNetwork(V3 p) => PackAxis(p.x) + (PackAxis(p.y) << 21) + (PackAxis(p.z) << 42);
-    static long PackAxis(float v) => ClampInt((int)Math.Round(v * 1024f) + 1048576, 0, 2097151);
+    static long PackAxis(float v) => float.IsFinite(v) ? ClampInt((int)Math.Round(v * 1024f) + 1048576, 0, 2097151) : 1048576;
 
     static int ClampInt(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
 

@@ -681,7 +681,8 @@ namespace YellowBotMenu
             if (rig == null) return false;
             try
             {
-                string matName = rig.mainSkin?.material != null ? rig.mainSkin.material.name : "";
+                if (rig.setMatIndex > 0) return true;
+                string matName = rig.mainSkin != null && rig.mainSkin.sharedMaterial != null ? rig.mainSkin.sharedMaterial.name : "";
                 if (string.IsNullOrEmpty(matName)) return false;
                 string low = matName.ToLowerInvariant();
                 return low.Contains("infected") || low.Contains("lava") || low.Contains("tagger") || low.Contains("ice");

@@ -34,8 +34,10 @@ public static class RigMath
 
     public static Q4 Normalize(Q4 q)
     {
+        if (!float.IsFinite(q.x) || !float.IsFinite(q.y) || !float.IsFinite(q.z) || !float.IsFinite(q.w))
+            return Identity;
         float m = (float)Math.Sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-        if (m < 1e-6f) return Identity;
+        if (!float.IsFinite(m) || m < 1e-6f) return Identity;
         return new Q4 { x = q.x / m, y = q.y / m, z = q.z / m, w = q.w / m };
     }
 

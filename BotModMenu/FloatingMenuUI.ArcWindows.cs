@@ -1401,8 +1401,21 @@ namespace YellowBotMenu
                 if (HitRect(rightListenRect, rp))
                 {
                     FlashClick("rw_listen");
-                    BananaNullAgentBridge.SetEnabled(!BananaNullAgentBridge.IsAttached);
-                    SaveAllConfig();
+                    if (bridge.AiListenEnabled)
+                    {
+                        bridge.AiListenEnabled = false;
+                        bridge.PushStateImmediate();
+                        SaveAllConfig();
+                    }
+                    else
+                    {
+                        AiLoggingGui.RequestEnableAiWithWarning("AI Voice Listening", config, bridge, console, () =>
+                        {
+                            bridge.AiListenEnabled = true;
+                            bridge.PushStateImmediate();
+                            SaveAllConfig();
+                        });
+                    }
                     RefreshArcWindowsVisuals();
                     return;
                 }
@@ -1538,6 +1551,8 @@ namespace YellowBotMenu
                         {
                             RecordRecent(item.Id);
                             item.OnPrimary();
+                            YellowBotPlugin.MarkConfigDirty();
+                            SaveAllConfig();
                         }
                         else if (item.DropdownFactory != null)
                         {
@@ -1995,8 +2010,8 @@ namespace YellowBotMenu
                     }
                 }
 
-                SetText(rightListenText, BananaNullAgentBridge.IsAttached ? "AI Agent: On" : "AI Agent: Off");
-                StylePill(rightListenBg, rightListenBorder, rightListenText, BananaNullAgentBridge.IsAttached, hoveredId == "rw_listen", IsFlashing("rw_listen"), acc, pri, mut);
+                SetText(rightListenText, bridge.AiListenEnabled ? "AI Listen: On" : "AI Listen: Off");
+                StylePill(rightListenBg, rightListenBorder, rightListenText, bridge.AiListenEnabled, hoveredId == "rw_listen", IsFlashing("rw_listen"), acc, pri, mut);
                 StylePill(rightTtsBg, rightTtsBorder, rightTtsText, activeKeyboard != null, hoveredId == "rw_tts", IsFlashing("rw_tts"), acc, pri, mut);
                 StylePill(rightClearBg, rightClearBorder, rightClearText, false, hoveredId == "rw_clear", IsFlashing("rw_clear"), acc, pri, mut);
             }

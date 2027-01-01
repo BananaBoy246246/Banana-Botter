@@ -33,6 +33,9 @@ namespace YellowBotMenu
             public const int LieDown = 12;
             public const int Flip = 13;
             public const int Spider = 14;
+            public const int Snake = 15;
+            public const int Dog = 16;
+            public const int Bird = 17;
         }
 
         public static class WalkSimGesture
@@ -98,26 +101,311 @@ namespace YellowBotMenu
         private static bool savedLocalRecTransmitForPuppet = true;
         private static int lastPuppetToggleFrame = -1;
 
+        public static bool HasLivePuppetPose { get; private set; }
+        public static Vector3 LivePuppetBodyPos { get; private set; }
+        public static Quaternion LivePuppetBodyRot { get; private set; } = Quaternion.identity;
+        public static Quaternion LivePuppetHeadLocalRot { get; private set; } = Quaternion.identity;
+        public static Vector3 LivePuppetLHandLocalPos { get; private set; } = new Vector3(-0.22f, -0.35f, 0.25f);
+        public static Quaternion LivePuppetLHandLocalRot { get; private set; } = Quaternion.identity;
+        public static Vector3 LivePuppetRHandLocalPos { get; private set; } = new Vector3(0.22f, -0.35f, 0.25f);
+        public static Quaternion LivePuppetRHandLocalRot { get; private set; } = Quaternion.identity;
+        public static int LivePuppetHandPos { get; private set; }
+
+        private static GameObject hiddenPuppetHeadMesh;
+        private static readonly List<KeyValuePair<GameObject, int>> hiddenPuppetHeadLayers = new List<KeyValuePair<GameObject, int>>();
+
         public static bool IsPuppetRideActive => ActiveBridge != null && ActiveBridge.Mode == 124 && ActiveBridge.NemesisPuppetRide;
+        internal static bool ShouldParkLocalRigForPuppet => IsPuppetRideActive && PhotonNetwork.InRoom && hasPuppetParkedPose && puppetParkedPos.sqrMagnitude > 1.0f;
 
         public static Vector3 GetPuppetPilotPosition()
         {
+            if (HasLivePuppetPose)
+                return LivePuppetBodyPos;
             var p = GTPlayer.Instance;
+            if (p != null && p.headCollider != null)
+                return p.headCollider.transform.position - Vector3.up * (0.14f * Mathf.Max(0.25f, p.scale));
             if (p != null && p.bodyCollider != null)
                 return p.bodyCollider.transform.position;
             return VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : Vector3.zero;
+        }
+
+        private static bool TryReadLiveVrHand(VRRig rig, bool isLeft, float rigScale, out Vector3 worldPos, out Quaternion worldRot)
+        {
+            worldPos = Vector3.zero;
+            worldRot = Quaternion.identity;
+            try
+            {
+                VRMap map = rig != null ? (isLeft ? rig.leftHand : rig.rightHand) : null;
+                GTPlayer player = GTPlayer.Instance;
+                GorillaTagger gt = GorillaTagger.Instance;
+                Quaternion mapRotOff = map != null ? Quaternion.Euler(map.trackingRotationOffset) : Quaternion.identity;
+                Vector3 mapPosOff = map != null ? map.trackingPositionOffset : Vector3.zero;
+
+                // Path A: Controller Tracking (primary when controller is active)
+                bool hasHs = player != null;
+                GTPlayer.HandState hs = hasHs ? (isLeft ? player.LeftHand : player.RightHand) : default;
+                bool ctrlValid = player != null && (isLeft ? player.controllerState.LeftValid : player.controllerState.RightValid);
+                bool pollerDevValid = false;
+                try
+                {
+                    var poller = ControllerInputPoller.instance;
+                    if (poller != null)
+                        pollerDevValid = (isLeft ? poller.leftControllerDevice : poller.rightControllerDevice).isValid;
+                }
+                catch { }
+                if ((ctrlValid || pollerDevValid) && hasHs && hs.controllerTransform != null)
+                {
+                    Quaternion hRotOff = Quaternion.Dot(hs.handRotOffset, hs.handRotOffset) > 0.01f
+                        ? hs.handRotOffset
+                        : Quaternion.identity;
+                    Vector3 basePos = hs.controllerTransform.position + hs.controllerTransform.rotation * (hs.handOffset * rigScale);
+                    Quaternion baseRot = Quaternion.Normalize(hs.controllerTransform.rotation * hRotOff);
+                    worldRot = Quaternion.Normalize(baseRot * mapRotOff);
+                    worldPos = basePos + worldRot * (mapPosOff * rigScale);
+                    return true;
+                }
+
+                // Path B: Hand Tracking / Override / Hand Follower Transform (automatic when hand tracking is active)
+                Transform srcTf = (map != null && map.overrideTarget != null)
+                    ? map.overrideTarget
+                    : ((gt != null ? (isLeft ? gt.leftHandTransform : gt.rightHandTransform) : null) ?? (hasHs ? hs.handFollower : null));
+                if (srcTf != null)
+                {
+                    worldRot = Quaternion.Normalize(srcTf.rotation * mapRotOff);
+                    worldPos = srcTf.position + worldRot * (mapPosOff * rigScale);
+                    return true;
+                }
+
+                // Path C: Direct XRNode InputDevice fallback
+                UnityEngine.XR.InputDevice dev = InputDevices.GetDeviceAtXRNode(isLeft ? XRNode.LeftHand : XRNode.RightHand);
+                if (dev.isValid &&
+                    dev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.devicePosition, out Vector3 devPos) &&
+                    dev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.deviceRotation, out Quaternion devRot) &&
+                    rig != null && rig.playerOffsetTransform != null)
+                {
+                    Transform offTf = rig.playerOffsetTransform;
+                    Quaternion parentRot = offTf.parent != null ? offTf.parent.rotation : Quaternion.identity;
+                    worldRot = Quaternion.Normalize(parentRot * devRot * mapRotOff);
+                    worldPos = devPos + worldRot * (mapPosOff * rigScale) + offTf.position;
+                    Quaternion yawRot = Quaternion.AngleAxis(offTf.localEulerAngles.y, offTf.up);
+                    worldPos = offTf.position + yawRot * (worldPos - offTf.position);
+                    worldRot = Quaternion.Normalize(yawRot * worldRot);
+                    return true;
+                }
+
+                // Path D: Pre-parked VRMap rigTarget fallback (skip when local rig is parked on the ground!)
+                if (!ShouldParkLocalRigForPuppet && map != null && map.rigTarget != null)
+                {
+                    map.rigTarget.GetPositionAndRotation(out worldPos, out worldRot);
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        internal static void CaptureLivePuppetPoseFromRig(VRRig rig)
+        {
+            if (rig == null) return;
+            try
+            {
+                float rigScale = rig.scaleFactor > 0.01f ? rig.scaleFactor : 1f;
+
+                // Head-independent torso rotation: turning your head lets you look left/right
+                // and see your own shoulders while the torso only follows waist/hip yaw or right-stick turns.
+                Quaternion liveBodyRot;
+                if (QuestFullBodyTracker.IsTrackingActive && QuestFullBodyTracker.TryComputeHorizontalYawDeg(QuestFullBodyTracker.WorldHipRot, out float hipYaw))
+                {
+                    liveBodyRot = Quaternion.Euler(0f, hipYaw, 0f);
+                }
+                else if (GTPlayer.Instance != null && GTPlayer.Instance.turnParent != null &&
+                         QuestFullBodyTracker.TryComputeHorizontalYawDeg(GTPlayer.Instance.turnParent.transform.rotation, out float turnYaw))
+                {
+                    liveBodyRot = Quaternion.Euler(0f, turnYaw, 0f);
+                }
+                else
+                {
+                    liveBodyRot = Quaternion.Normalize(rig.transform.rotation);
+                }
+
+                // Exact VR eye-inside-top-bot head placement matching Gorilla Tag's VRRig headBodyOffset
+                Transform headSrc = null;
+                try { if (Camera.main != null) headSrc = Camera.main.transform; } catch { }
+                if (headSrc == null && GTPlayer.Instance != null && GTPlayer.Instance.headCollider != null)
+                    headSrc = GTPlayer.Instance.headCollider.transform;
+                if (headSrc == null && rig.head != null)
+                    headSrc = rig.head.rigTarget;
+
+                Vector3 liveBodyPos = rig.transform.position;
+                Quaternion headWorldRot = (rig.head != null && rig.head.rigTarget != null)
+                    ? rig.head.rigTarget.rotation
+                    : liveBodyRot;
+                if (headSrc != null)
+                {
+                    headSrc.GetPositionAndRotation(out Vector3 headWorldPos, out headWorldRot);
+                    Vector3 headTrackOff = rig.head != null ? rig.head.trackingPositionOffset : Vector3.zero;
+                    // Use yaw-only liveBodyRot so looking straight up/down never bobs LivePuppetBodyPos.y into VRChat floor hold
+                    liveBodyPos = headWorldPos + liveBodyRot * ((headTrackOff + rig.headBodyOffset) * rigScale);
+                }
+
+                Quaternion invBody = Quaternion.Inverse(liveBodyRot);
+
+                LivePuppetBodyPos = liveBodyPos;
+                LivePuppetBodyRot = liveBodyRot;
+                Quaternion rawHeadLoc = invBody * headWorldRot;
+                LivePuppetHeadLocalRot = Quaternion.Dot(rawHeadLoc, rawHeadLoc) > 0.0001f ? Quaternion.Normalize(rawHeadLoc) : Quaternion.identity;
+
+                if (TryReadLiveVrHand(rig, isLeft: true, rigScale, out Vector3 lWorldPos, out Quaternion lWorldRot))
+                {
+                    LivePuppetLHandLocalPos = (invBody * (lWorldPos - liveBodyPos)) / rigScale;
+                    Quaternion ql = invBody * lWorldRot;
+                    LivePuppetLHandLocalRot = Quaternion.Dot(ql, ql) > 0.0001f ? Quaternion.Normalize(ql) : Quaternion.identity;
+                }
+                if (TryReadLiveVrHand(rig, isLeft: false, rigScale, out Vector3 rWorldPos, out Quaternion rWorldRot))
+                {
+                    LivePuppetRHandLocalPos = (invBody * (rWorldPos - liveBodyPos)) / rigScale;
+                    Quaternion qr = invBody * rWorldRot;
+                    LivePuppetRHandLocalRot = Quaternion.Dot(qr, qr) > 0.0001f ? Quaternion.Normalize(qr) : Quaternion.identity;
+                }
+                LivePuppetHandPos = ComputeLivePuppetHandPos(rig);
+                HasLivePuppetPose = true;
+            }
+            catch { }
+        }
+
+        private static int ComputeLivePuppetHandPos(VRRig rig)
+        {
+            float lThumb = 0f, lMiddle = 0f, lIndex = 0f;
+            float rThumb = 0f, rMiddle = 0f, rIndex = 0f;
+            try
+            {
+                if (rig != null)
+                {
+                    lThumb = Mathf.Max(lThumb, Mathf.Clamp01(rig.leftThumb.calcT));
+                    lMiddle = Mathf.Max(lMiddle, Mathf.Clamp01(rig.leftMiddle.calcT));
+                    lIndex = Mathf.Max(lIndex, Mathf.Clamp01(rig.leftIndex.calcT));
+                    rThumb = Mathf.Max(rThumb, Mathf.Clamp01(rig.rightThumb.calcT));
+                    rMiddle = Mathf.Max(rMiddle, Mathf.Clamp01(rig.rightMiddle.calcT));
+                    rIndex = Mathf.Max(rIndex, Mathf.Clamp01(rig.rightIndex.calcT));
+                }
+            }
+            catch { }
+            try
+            {
+                var p = ControllerInputPoller.instance;
+                if (p != null)
+                {
+                    lIndex = Mathf.Max(lIndex, Mathf.Clamp01(p.leftControllerIndexFloat));
+                    lMiddle = Mathf.Max(lMiddle, Mathf.Clamp01(p.leftControllerGripFloat));
+                    if (p.leftControllerPrimaryButton || p.leftControllerSecondaryButton ||
+                        p.leftControllerPrimaryButtonTouch || p.leftControllerSecondaryButtonTouch)
+                        lThumb = 1f;
+                    rIndex = Mathf.Max(rIndex, Mathf.Clamp01(p.rightControllerIndexFloat));
+                    rMiddle = Mathf.Max(rMiddle, Mathf.Clamp01(p.rightControllerGripFloat));
+                    if (p.rightControllerPrimaryButton || p.rightControllerSecondaryButton ||
+                        p.rightControllerPrimaryButtonTouch || p.rightControllerSecondaryButtonTouch)
+                        rThumb = 1f;
+                }
+            }
+            catch { }
+            try
+            {
+                var lDev = InputDevices.GetDeviceAtXRNode(XRNode.LeftHand);
+                if (lDev.isValid && lDev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primary2DAxisTouch, out bool lt) && lt)
+                    lThumb = 1f;
+                var rDev = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
+                if (rDev.isValid && rDev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primary2DAxisTouch, out bool rt) && rt)
+                    rThumb = 1f;
+            }
+            catch { }
+
+            int li = Mathf.Clamp(Mathf.RoundToInt(lIndex * 9f), 0, 9);
+            int lm = Mathf.Clamp(Mathf.RoundToInt(lMiddle * 9f), 0, 9);
+            int ltD = Mathf.Clamp(Mathf.RoundToInt(lThumb * 9f), 0, 9);
+            int ri = Mathf.Clamp(Mathf.RoundToInt(rIndex * 9f), 0, 9);
+            int rm = Mathf.Clamp(Mathf.RoundToInt(rMiddle * 9f), 0, 9);
+            int rtD = Mathf.Clamp(Mathf.RoundToInt(rThumb * 9f), 0, 9);
+            return ltD * 100000 + lm * 10000 + li * 1000 + rtD * 100 + rm * 10 + ri;
+        }
+
+        private static void RestorePuppetFirstPersonHeadHide()
+        {
+            if (hiddenPuppetHeadLayers.Count > 0)
+            {
+                for (int i = 0; i < hiddenPuppetHeadLayers.Count; i++)
+                {
+                    var kv = hiddenPuppetHeadLayers[i];
+                    if (kv.Key != null)
+                    {
+                        try { kv.Key.layer = kv.Value; } catch { }
+                    }
+                }
+                hiddenPuppetHeadLayers.Clear();
+            }
+            hiddenPuppetHeadMesh = null;
+        }
+
+        private static void UpdatePuppetFirstPersonHeadHide()
+        {
+            if (!IsPuppetRideActive || !XRSettings.isDeviceActive)
+            {
+                if (hiddenPuppetHeadMesh != null || hiddenPuppetHeadLayers.Count > 0)
+                    RestorePuppetFirstPersonHeadHide();
+                return;
+            }
+            try
+            {
+                VRRig topRig = ResolvePuppetTopBotRig();
+                GameObject mesh = topRig != null ? topRig.headMesh : null;
+                if (mesh == null)
+                {
+                    if (hiddenPuppetHeadMesh != null || hiddenPuppetHeadLayers.Count > 0)
+                        RestorePuppetFirstPersonHeadHide();
+                    return;
+                }
+                int fpHideLayer = (VRRig.LocalRig != null && VRRig.LocalRig.headMesh != null)
+                    ? VRRig.LocalRig.headMesh.layer
+                    : -1;
+                if (fpHideLayer < 0) return;
+
+                if (hiddenPuppetHeadMesh != mesh)
+                {
+                    RestorePuppetFirstPersonHeadHide();
+                    hiddenPuppetHeadMesh = mesh;
+                    Transform[] all = mesh.GetComponentsInChildren<Transform>(true);
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        if (all[i] == null) continue;
+                        GameObject go = all[i].gameObject;
+                        hiddenPuppetHeadLayers.Add(new KeyValuePair<GameObject, int>(go, go.layer));
+                        go.layer = fpHideLayer;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < hiddenPuppetHeadLayers.Count; i++)
+                    {
+                        GameObject go = hiddenPuppetHeadLayers[i].Key;
+                        if (go != null && go.layer != fpHideLayer)
+                            go.layer = fpHideLayer;
+                    }
+                }
+            }
+            catch { }
         }
 
         public static void CapturePuppetParkedGroundPose()
         {
             var p = GTPlayer.Instance;
             var rig = VRRig.LocalRig;
-            float scale = p != null ? Mathf.Max(0.25f, p.scale) : 1f;
-            Vector3 bodyPos = (p != null && p.bodyCollider != null)
-                ? p.bodyCollider.transform.position
-                : (rig != null ? rig.transform.position : Vector3.zero);
+            if (p == null || p.bodyCollider == null || rig == null)
+                return;
+            Vector3 bodyPos = p.bodyCollider.transform.position;
+            if (bodyPos.sqrMagnitude < 1.0f)
+                return;
+            float scale = Mathf.Max(0.25f, p.scale);
             float groundY = bodyPos.y - 0.56f * scale;
-            if (p != null && Physics.Raycast(bodyPos + Vector3.up * (0.6f * scale), Vector3.down, out RaycastHit hit, 4.0f * scale, p.locomotionEnabledLayers, QueryTriggerInteraction.Ignore))
+            if (Physics.Raycast(bodyPos + Vector3.up * (0.6f * scale), Vector3.down, out RaycastHit hit, 4.0f * scale, p.locomotionEnabledLayers, QueryTriggerInteraction.Ignore))
                 groundY = hit.point.y;
             Vector3 fwd = GetWalkSimForward(rig);
             float yaw = Mathf.Atan2(fwd.x, fwd.z) * Mathf.Rad2Deg;
@@ -165,10 +453,13 @@ namespace YellowBotMenu
                     Vector3 targetBody = puppetParkedPos + Vector3.up * (0.18f * scale);
                     rb.transform.position += (targetBody - curBody);
                     rb.linearVelocity = Vector3.zero;
+                    hasLastWalkSimRbPos = false;
                 }
             }
             catch { }
             hasPuppetParkedPose = false;
+            HasLivePuppetPose = false;
+            RestorePuppetFirstPersonHeadHide();
         }
 
         public static void TogglePuppetRideHotkey(BananaConsole console = null)
@@ -198,7 +489,14 @@ namespace YellowBotMenu
                 puppetReturnMode = ActiveBridge.Mode == 124 ? 120 : ActiveBridge.Mode;
                 CapturePuppetParkedGroundPose();
                 SetLocalRecorderMutedForPuppet(true);
-                if (!BotLegsWalkSimEnabled)
+                if (XRSettings.isDeviceActive)
+                {
+                    if (BotLegsWalkSimEnabled)
+                        SetBotLegsWalkSim(false);
+                    puppetAutoEnabledWalkSim = false;
+                    QuestFullBodyTracker.VrChatMoveEnabled = true;
+                }
+                else if (!BotLegsWalkSimEnabled)
                 {
                     SetBotLegsWalkSim(true);
                     puppetAutoEnabledWalkSim = true;
@@ -206,6 +504,11 @@ namespace YellowBotMenu
                 else
                 {
                     puppetAutoEnabledWalkSim = false;
+                }
+                if (puppetWalkSimEnabled)
+                {
+                    puppetWalkSimEnabled = false;
+                    puppetWsInitialized = false;
                 }
                 puppetRideWasActive = true;
                 ActiveBridge.TargetMode = 0;
@@ -239,6 +542,9 @@ namespace YellowBotMenu
         private static Quaternion capturedBodyInitRot = Quaternion.identity;
         private static Vector3 capturedForwardElbowL = Vector3.zero;
         private static Vector3 capturedForwardElbowR = Vector3.zero;
+        private static Quaternion capturedShLRelRot = Quaternion.identity;
+        private static Quaternion capturedShRRelRot = Quaternion.identity;
+        private static bool hasCapturedShoulderRels;
         private static int cachedHoldOwnerViewId;
         private static float nextHoldOwnerScanAt = -10f;
 
@@ -287,6 +593,27 @@ namespace YellowBotMenu
             return hasCapturedIkInit;
         }
 
+        internal static bool TryTransformWorldDirToShoulderLocal(
+            Quaternion rigWorldRot, Vector3 worldDirForLeftArm, Vector3 worldDirForRightArm,
+            out Vector3 shLocalLeft, out Vector3 shLocalRight)
+        {
+            if (!hasCapturedShoulderRels)
+                TryGetForwardKneeIkData(out _, out _, out _);
+            if (!hasCapturedShoulderRels)
+            {
+                shLocalLeft = Vector3.zero;
+                shLocalRight = Vector3.zero;
+                return false;
+            }
+            Quaternion shLWorld = rigWorldRot * capturedShLRelRot;
+            Quaternion shRWorld = rigWorldRot * capturedShRRelRot;
+            Vector3 l = Quaternion.Inverse(shLWorld) * worldDirForLeftArm;
+            Vector3 r = Quaternion.Inverse(shRWorld) * worldDirForRightArm;
+            shLocalLeft = l.sqrMagnitude > 0.0001f ? l.normalized : capturedForwardElbowL;
+            shLocalRight = r.sqrMagnitude > 0.0001f ? r.normalized : capturedForwardElbowR;
+            return true;
+        }
+
         private static void CaptureForwardKneeIkFromRig(GorillaIK ik)
         {
             if (ik == null) return;
@@ -329,6 +656,10 @@ namespace YellowBotMenu
                     : (ik.rightUpperArm != null ? ik.rightUpperArm.parent : null);
                 if (shL == null || shR == null) return;
 
+                capturedShLRelRot = Quaternion.Normalize(Quaternion.Inverse(rigTf.rotation) * shL.rotation);
+                capturedShRRelRot = Quaternion.Normalize(Quaternion.Inverse(rigTf.rotation) * shR.rotation);
+                hasCapturedShoulderRels = true;
+
                 // Under Rz(180°): +rigTf.forward is world forward; pull knee poles inward toward the red lines while keeping knees strongly forward.
                 Vector3 kneeFwdL = (rigTf.forward + rigTf.right * 0.14f).normalized;
                 Vector3 kneeFwdR = (rigTf.forward - rigTf.right * 0.14f).normalized;
@@ -364,12 +695,23 @@ namespace YellowBotMenu
 
         private static bool legsStandaloneEnabled;
         private static bool walkSimEnabled;
+        private static bool puppetWalkSimEnabled;
+        private static bool puppetWsInitialized;
+        private static Vector3 puppetWsPos;
+        private static float puppetWsYaw;
+        private static float puppetWsPitch;
+        private static string lastPuppetWsRoom = "";
+        private static bool puppetRmbDragging;
+        private static float puppetRmbStartYaw;
+        private static float puppetRmbStartPitch;
+        private static Vector2 puppetRmbStartMouseNorm;
         private static bool usingBotLegs;
         private static bool botLegsWalkSimRequested;
         private static bool hasPendingSavedLegs;
         private static bool pendingSavedLegsNotArms;
         private static bool pendingSavedWalkSim;
         private static bool pendingSavedBotLegsWalkSim;
+        private static bool pendingSavedPuppetWalkSim;
         private static string lastPropRoomName = "";
         private static bool patched;
         private static Harmony harmony;
@@ -395,6 +737,7 @@ namespace YellowBotMenu
             FootstepSfxEnabled = cfg.WalkSimFootstepSfx;
             SpiderWallClimbEnabled = cfg.SpiderWallClimb;
             SpiderSkitterSfxEnabled = cfg.SpiderSkitterSfx;
+            QuestFullBodyTracker.LoadFromConfig(cfg);
             LegHeadPosX = Mathf.Clamp(cfg.LegHeadPosX, -0.45f, 0.45f);
             LegHeadPosY = Mathf.Clamp(cfg.LegHeadPosY, -0.45f, 0.45f);
             LegHeadPosZ = Mathf.Clamp(cfg.LegHeadPosZ, -0.45f, 0.45f);
@@ -409,7 +752,8 @@ namespace YellowBotMenu
             pendingSavedLegsNotArms = cfg.LegsNotArmsEnabled;
             pendingSavedWalkSim = cfg.WalkSimLegsEnabled;
             pendingSavedBotLegsWalkSim = cfg.BotLegsWalkSimEnabled;
-            hasPendingSavedLegs = pendingSavedLegsNotArms || pendingSavedWalkSim || pendingSavedBotLegsWalkSim;
+            pendingSavedPuppetWalkSim = cfg.PuppetWalkSimEnabled;
+            hasPendingSavedLegs = pendingSavedLegsNotArms || pendingSavedWalkSim || pendingSavedBotLegsWalkSim || pendingSavedPuppetWalkSim;
         }
 
         public static void WriteToConfig(MenuConfig cfg)
@@ -419,6 +763,7 @@ namespace YellowBotMenu
             cfg.WalkSimFootstepSfx = FootstepSfxEnabled;
             cfg.SpiderWallClimb = SpiderWallClimbEnabled;
             cfg.SpiderSkitterSfx = SpiderSkitterSfxEnabled;
+            QuestFullBodyTracker.WriteToConfig(cfg);
             cfg.LegHeadPosX = Mathf.Clamp(LegHeadPosX, -0.45f, 0.45f);
             cfg.LegHeadPosY = Mathf.Clamp(LegHeadPosY, -0.45f, 0.45f);
             cfg.LegHeadPosZ = Mathf.Clamp(LegHeadPosZ, -0.45f, 0.45f);
@@ -432,17 +777,38 @@ namespace YellowBotMenu
             cfg.LegsNotArmsEnabled = hasPendingSavedLegs ? pendingSavedLegsNotArms : legsStandaloneEnabled;
             cfg.WalkSimLegsEnabled = hasPendingSavedLegs ? pendingSavedWalkSim : walkSimEnabled;
             cfg.BotLegsWalkSimEnabled = hasPendingSavedLegs ? pendingSavedBotLegsWalkSim : botLegsWalkSimRequested;
+            cfg.PuppetWalkSimEnabled = hasPendingSavedLegs ? pendingSavedPuppetWalkSim : puppetWalkSimEnabled;
         }
 
         public static bool LegsNotArmsEnabled => legsStandaloneEnabled;
         public static bool WalkSimLegsEnabled => walkSimEnabled;
+        public static bool PuppetWalkSimEnabled => puppetWalkSimEnabled;
+        public static bool IsPuppetWalkSimActive => puppetWalkSimEnabled && ActiveBridge != null && ActiveBridge.Mode == 124 && !ActiveBridge.CopyMovement && !ActiveBridge.FreezeBots;
+        public static Vector3 PuppetWalkSimPos => puppetWsPos;
+        public static float PuppetWalkSimYaw => puppetWsYaw;
+        public static Vector3 PuppetWalkSimForward
+        {
+            get
+            {
+                Vector3 f = Quaternion.Euler(0f, puppetWsYaw, 0f) * Vector3.forward;
+                f.y = 0f;
+                return f.sqrMagnitude > 0.0001f ? f.normalized : Vector3.forward;
+            }
+        }
         public static bool BotLegsWalkSimEnabled => walkSimEnabled && botLegsWalkSimRequested;
         public static bool NetworkedWalkSimEnabled => walkSimEnabled && !botLegsWalkSimRequested;
         public static bool BotLegsModeRequested => botLegsWalkSimRequested;
-        public static bool IsAnyLegsActive => legsStandaloneEnabled || (walkSimEnabled && !usingBotLegs);
+        public static bool IsAnyLegsActive => !QuestFullBodyTracker.Enabled && (legsStandaloneEnabled || (walkSimEnabled && !usingBotLegs));
         public static int CurrentAnimState { get; private set; }
         public static bool IsSpiderModeActive => isSpiderMode;
         private static bool isSpiderMode;
+        public static bool IsSnakeModeActive => isSnakeMode;
+        private static bool isSnakeMode;
+        public static bool IsDogModeActive => isDogMode;
+        private static bool isDogMode;
+        public static bool IsBirdModeActive => isBirdMode;
+        private static bool isBirdMode;
+        private static float birdFlapPhase;
         private static float spiderTimer;
         private static float spiderLegYaw;
         private static bool hasSpiderLegYaw;
@@ -671,7 +1037,7 @@ namespace YellowBotMenu
         {
             Vector3 surfPt = hipOrigin + idealOffsetAlongSurf;
             float liftOff = (0.04f + stepLift) * scale;
-            float maxReach = 0.82f * scale;
+            float maxReach = (isFront ? 0.96f : 0.84f) * scale;
 
             // Ray 1 (front-legs-first wall/slope reach): catch walls or steep slopes ahead before the body rotates
             if (isFront && SpiderWallClimbEnabled && !spiderWaitForNormalGround)
@@ -803,14 +1169,15 @@ namespace YellowBotMenu
                 ? Mathf.Clamp01((absLat - absFwd * 0.45f) / Mathf.Max(0.4f, speed * 0.55f))
                 : 0f;
             float fwdMove01 = Mathf.Clamp01(fwdSpeed / Mathf.Max(0.5f, 5.5f * scale));
-            float latSpreadF = (Mathf.Lerp(0.44f, 0.52f, stalkBlend) + 0.04f * crabBlend) * scale;
-            float latSpreadB = (Mathf.Lerp(0.44f, 0.52f, stalkBlend) + 0.05f * crabBlend) * scale;
-            float frontRestFwd = Mathf.Lerp(0.44f, 0.50f, stalkBlend) * scale;
+            float latSpreadF = (Mathf.Lerp(0.44f, 0.48f, stalkBlend) + 0.04f * crabBlend) * scale;
+            float latSpreadB = (Mathf.Lerp(0.44f, 0.48f, stalkBlend) + 0.05f * crabBlend) * scale;
+            float frontRestFwd = Mathf.Lerp(0.44f, 0.46f, stalkBlend) * scale;
             float backRestFwd = Mathf.Lerp(Mathf.Lerp(-0.18f, 0.04f, fwdMove01), -0.08f, crabBlend) * scale - 0.04f * stalkBlend * scale;
             float yawLead = Mathf.Clamp(yawRateDeg * 0.0035f, -0.18f, 0.18f) * scale;
             float leadFactor = Mathf.Lerp(0.14f, 0.17f, crabBlend);
-            Vector3 frontVelLead = Vector3.ClampMagnitude(planarVel * leadFactor, Mathf.Lerp(0.32f, 0.36f, crabBlend) * scale);
-            Vector3 backVelLead = Vector3.ClampMagnitude(Vector3.ProjectOnPlane(bodyVel, nBack) * leadFactor, Mathf.Lerp(0.28f, 0.34f, crabBlend) * scale);
+            float leadScale = Mathf.Lerp(1f, 0.70f, stalkBlend);
+            Vector3 frontVelLead = Vector3.ClampMagnitude(planarVel * (leadFactor * leadScale), Mathf.Lerp(0.32f, 0.36f, crabBlend) * leadScale * scale);
+            Vector3 backVelLead = Vector3.ClampMagnitude(Vector3.ProjectOnPlane(bodyVel, nBack) * (leadFactor * leadScale), Mathf.Lerp(0.28f, 0.34f, crabBlend) * leadScale * scale);
 
             // Compute 4 ideal world surface targets (FL=0, FR=1, BL=2, BR=3) — coil tighter on pounce wind-up, splay during lunge
             Vector3[] idealPos = new Vector3[4];
@@ -936,9 +1303,9 @@ namespace YellowBotMenu
                 : Mathf.Lerp(0.045f, 0.022f, spWalkNorm);
             if (stalkBlend > 0.01f)
             {
-                stepDur = Mathf.Lerp(stepDur, 0.32f, stalkBlend);
-                diagDelay = stepDur * Mathf.Lerp(0.26f, 0.34f, stalkBlend);
-                groupPause = Mathf.Lerp(groupPause, 0.085f, stalkBlend);
+                stepDur = Mathf.Lerp(stepDur, 0.235f, stalkBlend);
+                diagDelay = stepDur * Mathf.Lerp(0.26f, 0.30f, stalkBlend);
+                groupPause = Mathf.Lerp(groupPause, 0.032f, stalkBlend);
             }
             if (crabBlend > 0.01f && stalkBlend < 0.5f)
             {
@@ -1067,7 +1434,7 @@ namespace YellowBotMenu
 
             if (canStartGroup)
             {
-                float thresh = settleMode ? (0.065f * scale) : (0.24f * scale);
+                float thresh = settleMode ? (0.065f * scale) : (Mathf.Lerp(0.24f, 0.16f, stalkBlend) * scale);
                 float[] errs =
                 {
                     Vector3.Distance(spiderPlantedPos[0], idealPos[0]),
@@ -1109,7 +1476,7 @@ namespace YellowBotMenu
                         spiderStepDur[fIdx] = dur;
                         spiderStepStartAt[fIdx] = spiderSimClock;
                         float rawLiftF = Mathf.Clamp(liftMin + distF * 0.30f, liftMin, liftMax) * scale;
-                        spiderStepLiftMax[fIdx] = Mathf.Lerp(rawLiftF, 0.13f * scale, stalkBlend * 0.5f);
+                        spiderStepLiftMax[fIdx] = Mathf.Lerp(rawLiftF, 0.11f * scale, stalkBlend * 0.5f);
                     }
                     if (stepB)
                     {
@@ -1123,12 +1490,15 @@ namespace YellowBotMenu
                         spiderStepDur[bIdx] = dur;
                         spiderStepStartAt[bIdx] = spiderSimClock;
                         float rawLiftB = Mathf.Clamp(liftMin + distB * 0.30f, liftMin, liftMax) * scale;
-                        spiderStepLiftMax[bIdx] = Mathf.Lerp(rawLiftB, 0.13f * scale, stalkBlend * 0.5f);
+                        spiderStepLiftMax[bIdx] = Mathf.Lerp(rawLiftB, 0.11f * scale, stalkBlend * 0.5f);
                     }
                     spiderNextGroup = 1 - chosenG;
                     spiderLastGroupAt = spiderSimClock;
                 }
             }
+
+            // Weld lower body rotation 1:1 to upper body (zero twist/lag between torsos) before transition blend reads it
+            SpiderLowerBodyRot = Quaternion.Normalize(SpiderUpperBodyRot * Quaternion.Euler(0f, 0f, 180f));
 
             // Blend smoothly between standing rest limbs (spEase=0) and spider surface contacts (spEase=1)
             float spEase = spiderTransitionBlend * spiderTransitionBlend * (3f - 2f * spiderTransitionBlend);
@@ -1159,10 +1529,8 @@ namespace YellowBotMenu
             SpiderNormBL = outNorm[2];
             SpiderNormBR = outNorm[3];
 
-            // Weld lower body rotation 1:1 to upper body (zero twist/lag between torsos)
             SpiderBackNormal = nFront;
             spiderBackForward = fFront;
-            SpiderLowerBodyRot = Quaternion.Normalize(SpiderUpperBodyRot * Quaternion.Euler(0f, 0f, 180f));
             SpiderSurfNormal = nFront;
             HasSpiderSurfaceData = true;
         }
@@ -1182,6 +1550,9 @@ namespace YellowBotMenu
             spiderJumpChargeReadyPlayed = false;
             if (isSpiderMode)
             {
+                isSnakeMode = false;
+                isDogMode = false;
+                isBirdMode = false;
                 isSitting = false;
                 isLyingDown = false;
                 isSliding = false;
@@ -1201,10 +1572,71 @@ namespace YellowBotMenu
                 if (spiderTransitionBlend <= 0.001f)
                 {
                     ResetSpiderSurfaceState();
-                    ResetLocalHeadRigRotation();
+                    if (!IsPuppetWalkSimActive && (walkSimEnabled || localHeadDirtyByEmote))
+                        ResetLocalHeadRigRotation();
                 }
             }
             (console ?? ActiveConsole)?.ShowToast(isSpiderMode ? $"Spider Mode ON ({BananaKeybinds.GetDisplayLabel(BindAction.WalkSimSpider)})" : "Spider Mode OFF", 1.8f);
+        }
+
+        private static void ClearCreatureConflictsForToggle()
+        {
+            isSpiderMode = false;
+            spiderTransitionBlend = 0f;
+            hasSpiderLegYaw = false;
+            spiderTurnStepPhase = 0f;
+            spiderPounceState = 0;
+            spiderPounceTimer = 0f;
+            spiderWaitForNormalGround = false;
+            spiderJumpCharging = false;
+            spiderJumpChargeTime = 0f;
+            spiderPendingJumpCharge = 0f;
+            spiderJumpChargeReadyPlayed = false;
+            ResetSpiderSurfaceState();
+            isSitting = false;
+            isLyingDown = false;
+            isSliding = false;
+            isFlying = false;
+            isFlipping = false;
+            CurrentFlipPitchDeg = 0f;
+            CurrentFlipRollDeg = 0f;
+        }
+
+        public static void ToggleSnakeMode(BananaConsole console = null)
+        {
+            isSnakeMode = !isSnakeMode;
+            if (isSnakeMode)
+            {
+                isDogMode = false;
+                isBirdMode = false;
+                ClearCreatureConflictsForToggle();
+            }
+            (console ?? ActiveConsole)?.ShowToast(isSnakeMode ? $"Snake Mode ON ({BananaKeybinds.GetDisplayLabel(BindAction.WalkSimSnake)})" : "Snake Mode OFF", 1.8f);
+        }
+
+        public static void ToggleDogMode(BananaConsole console = null)
+        {
+            isDogMode = !isDogMode;
+            if (isDogMode)
+            {
+                isSnakeMode = false;
+                isBirdMode = false;
+                ClearCreatureConflictsForToggle();
+            }
+            (console ?? ActiveConsole)?.ShowToast(isDogMode ? $"Dog (4-Leg) Mode ON ({BananaKeybinds.GetDisplayLabel(BindAction.WalkSimDog)})" : "Dog Mode OFF", 1.8f);
+        }
+
+        public static void ToggleBirdMode(BananaConsole console = null)
+        {
+            isBirdMode = !isBirdMode;
+            if (isBirdMode)
+            {
+                isSnakeMode = false;
+                isDogMode = false;
+                birdFlapPhase = 0f;
+                ClearCreatureConflictsForToggle();
+            }
+            (console ?? ActiveConsole)?.ShowToast(isBirdMode ? $"Bird Mode ON ({BananaKeybinds.GetDisplayLabel(BindAction.WalkSimBird)})" : "Bird Mode OFF", 1.8f);
         }
         public static int CurrentGesture { get; private set; }
         public static int CurrentHeadGesture { get; private set; }
@@ -1222,8 +1654,16 @@ namespace YellowBotMenu
         public static float CurrentCrouchBlend { get; private set; }
         public static bool CurrentSlideLeftLead => slideLeftLead;
         public static Vector3 CurrentSlideDir => slideDir;
-        public static Vector3 CurrentVelocity => walkSimEnabled ? (horizVelocity + Vector3.up * verticalVelocity) : Vector3.zero;
-        public static bool TryGetWalkSimGroundY(out float groundY) { groundY = lastWalkSimGroundY; return hasWalkSimGroundY; }
+        public static Vector3 CurrentVelocity => (walkSimEnabled || IsPuppetWalkSimActive) ? (horizVelocity + Vector3.up * verticalVelocity) : Vector3.zero;
+        public static bool TryGetWalkSimGroundY(out float groundY)
+        {
+            if (hasWalkSimGroundY)
+            {
+                groundY = lastWalkSimGroundY;
+                return true;
+            }
+            return QuestFullBodyTracker.TryGetVrChatGroundY(out groundY);
+        }
 
         private static readonly Dictionary<VRRig, RigLegBones> leggyRigs = new Dictionary<VRRig, RigLegBones>();
         private static float nextRigRefreshAt = -10f;
@@ -1292,10 +1732,11 @@ namespace YellowBotMenu
         private static float nextJumpAt;
         private static float jumpBufferUntil = -10f;
         private static float lastGroundedAt = -10f;
+        private static Vector3 lastWalkSimRbPos;
+        private static bool hasLastWalkSimRbPos;
         private static float jumpLockoutUntil = -10f;
         private static float jumpTakeoffAt = -10f;
         private static float landingSquashTimer;
-        private static bool prevVrJumpBtn;
         private static bool walkWasMoving;
         private static bool walkWasGrounded;
         private static float walkPhase;
@@ -1680,12 +2121,128 @@ namespace YellowBotMenu
             SetWalkSimLegs(enable);
         }
 
+        public static void SetPuppetWalkSim(bool enable, BananaConsole console = null)
+        {
+            hasPendingSavedLegs = false;
+            if (enable)
+            {
+                if (walkSimEnabled)
+                    SetWalkSimLegs(false);
+                if (ActiveBridge != null)
+                {
+                    if (ActiveBridge.NemesisPuppetRide || puppetRideWasActive)
+                    {
+                        ActiveBridge.NemesisPuppetRide = false;
+                        SetLocalRecorderMutedForPuppet(false);
+                        RestorePuppetFirstPersonHeadHide();
+                        RestorePuppetThirdPersonCamera();
+                        if (puppetRideWasActive)
+                        {
+                            puppetRideWasActive = false;
+                            ReturnPlayerToParkedPose();
+                        }
+                    }
+                    ActiveBridge.TargetMode = 0;
+                    ActiveBridge.FormationControlMode = 0;
+                    ActiveBridge.Mode = 124;
+                }
+                puppetWalkSimEnabled = true;
+                InitializeWalkSimState(skipLookParent: true);
+                ResetPuppetWalkSimAnchorToPlayer();
+                ActiveBridge?.PushStateImmediate();
+                (console ?? ActiveConsole)?.ShowToast("Puppet WalkSim + Spider ON (WASD, Arrows/RMB turn, I=Spider — VR Free)", 2.4f);
+            }
+            else
+            {
+                if (!puppetWalkSimEnabled) return;
+                puppetWalkSimEnabled = false;
+                puppetWsInitialized = false;
+                puppetRmbDragging = false;
+                if (!walkSimEnabled)
+                    ResetWalkSimPose(skipLookParent: true);
+                ActiveBridge?.PushStateImmediate();
+                if (console != null)
+                    console.ShowToast("Puppet WalkSim OFF", 1.8f);
+            }
+        }
+
+        private static void ResetPuppetWalkSimAnchorToPlayer()
+        {
+            var player = GTPlayer.Instance;
+            var rig = VRRig.LocalRig;
+            float scale = player != null ? Mathf.Max(0.25f, player.scale) : 1f;
+            Vector3 basePos = (player != null && player.bodyCollider != null)
+                ? player.bodyCollider.transform.position
+                : (rig != null ? rig.transform.position : Vector3.zero);
+            Vector3 fwd = rig != null ? GetWalkSimForward(rig) : Vector3.forward;
+            fwd.y = 0f;
+            if (fwd.sqrMagnitude < 0.0001f) fwd = Vector3.forward;
+            fwd.Normalize();
+            float standHeight = (1.18f + (LegTorsoGap - 0.34f) - LegKneeBend * 0.6f) * scale;
+            Vector3 spawnPos = basePos + fwd * (1.5f * scale);
+            LayerMask layers = player != null ? player.locomotionEnabledLayers : (LayerMask)(~0);
+            if (Physics.Raycast(spawnPos + Vector3.up * (1.2f * scale), Vector3.down, out RaycastHit hit, 5.0f * scale, layers, QueryTriggerInteraction.Ignore))
+            {
+                spawnPos.y = hit.point.y + standHeight;
+                lastWalkSimGroundY = hit.point.y;
+                hasWalkSimGroundY = true;
+            }
+            else
+            {
+                spawnPos.y = basePos.y + standHeight * 0.35f;
+            }
+            puppetWsPos = spawnPos;
+            puppetWsYaw = Mathf.Atan2(fwd.x, fwd.z) * Mathf.Rad2Deg;
+            puppetWsPitch = 0f;
+            puppetWsInitialized = true;
+            puppetRmbDragging = false;
+            lastPuppetWsRoom = PhotonNetwork.InRoom ? (PhotonNetwork.CurrentRoom?.Name ?? "") : "";
+        }
+
+        private static void UpdatePuppetWalkSimLook(Keyboard kb, Mouse mouse, float dt, bool allowMouseDrag)
+        {
+            float turnSpeed = 165f;
+            if (kb != null)
+            {
+                if (kb.leftArrowKey.isPressed) puppetWsYaw -= turnSpeed * dt;
+                if (kb.rightArrowKey.isPressed) puppetWsYaw += turnSpeed * dt;
+                if (kb.upArrowKey.isPressed) puppetWsPitch -= turnSpeed * dt;
+                if (kb.downArrowKey.isPressed) puppetWsPitch += turnSpeed * dt;
+            }
+            if (allowMouseDrag && mouse != null && mouse.rightButton.isPressed)
+            {
+                Vector2 mNorm = new Vector2(
+                    mouse.position.ReadValue().x / Mathf.Max(1f, Screen.width),
+                    mouse.position.ReadValue().y / Mathf.Max(1f, Screen.height));
+                if (!puppetRmbDragging)
+                {
+                    puppetRmbDragging = true;
+                    puppetRmbStartYaw = puppetWsYaw;
+                    puppetRmbStartPitch = puppetWsPitch;
+                    puppetRmbStartMouseNorm = mNorm;
+                }
+                puppetWsYaw = puppetRmbStartYaw + (mNorm.x - puppetRmbStartMouseNorm.x) * 360f * 1.25f;
+                puppetWsPitch = puppetRmbStartPitch - (mNorm.y - puppetRmbStartMouseNorm.y) * 360f * 1.0f;
+            }
+            else
+            {
+                puppetRmbDragging = false;
+            }
+            puppetWsPitch = Mathf.Clamp(puppetWsPitch, -75f, 75f);
+        }
+
         public static void SetWalkSimLegs(bool enable)
         {
             hasPendingSavedLegs = false;
             if (walkSimEnabled == enable) return;
             if (enable)
             {
+                if (puppetWalkSimEnabled)
+                {
+                    puppetWalkSimEnabled = false;
+                    puppetWsInitialized = false;
+                    puppetRmbDragging = false;
+                }
                 walkSimEnabled = true;
                 EnsurePatched();
                 SyncNetworkProperty(IsAnyLegsActive);
@@ -1709,6 +2266,10 @@ namespace YellowBotMenu
         public static void Dispose()
         {
             walkSimEnabled = false;
+            puppetWalkSimEnabled = false;
+            puppetWsInitialized = false;
+            puppetRmbDragging = false;
+            lastPuppetWsRoom = "";
             legsStandaloneEnabled = false;
             botLegsWalkSimRequested = false;
             usingBotLegs = false;
@@ -1726,11 +2287,14 @@ namespace YellowBotMenu
             SetLocalRecorderMutedForPuppet(false);
             puppetRideWasActive = false;
             hasPuppetParkedPose = false;
+            HasLivePuppetPose = false;
+            RestorePuppetFirstPersonHeadHide();
             SyncNetworkProperty(false);
             RestoreAllRigs();
+            QuestFullBodyTracker.Dispose();
         }
 
-        private static void InitializeWalkSimState()
+        private static void InitializeWalkSimState(bool skipLookParent = false)
         {
             horizVelocity = Vector3.zero;
             verticalVelocity = 0f;
@@ -1757,10 +2321,10 @@ namespace YellowBotMenu
             walkWasGrounded = false;
             jumpBufferUntil = -10f;
             lastGroundedAt = -10f;
+            hasLastWalkSimRbPos = false;
             jumpLockoutUntil = -10f;
             jumpTakeoffAt = -10f;
             landingSquashTimer = 0f;
-            prevVrJumpBtn = false;
             leftFoot.Placed = false;
             rightFoot.Placed = false;
             leftFoot.Planted = true;
@@ -1777,19 +2341,22 @@ namespace YellowBotMenu
             CurrentCrouchBlend = 0f;
             targetBodyPitchDeg = 0f;
             targetBodyRollDeg = 0f;
-            try
+            if (!skipLookParent)
             {
-                var parent = GetLookParent();
-                if (parent != null)
+                try
                 {
-                    float p = parent.eulerAngles.x;
-                    lookPitchDeg = p > 180f ? p - 360f : p;
+                    var parent = GetLookParent();
+                    if (parent != null)
+                    {
+                        float p = parent.eulerAngles.x;
+                        lookPitchDeg = p > 180f ? p - 360f : p;
+                    }
                 }
+                catch { }
             }
-            catch { }
         }
 
-        private static void ResetWalkSimPose()
+        private static void ResetWalkSimPose(bool skipLookParent = false)
         {
             CurrentAnimState = WalkSimAnimState.Off;
             CurrentWalkPhase = 0f;
@@ -1817,6 +2384,12 @@ namespace YellowBotMenu
             CurrentFlipPitchDeg = 0f;
             CurrentFlipRollDeg = 0f;
             isFlying = false;
+            isSpiderMode = false;
+            isSnakeMode = false;
+            isDogMode = false;
+            isBirdMode = false;
+            birdFlapPhase = 0f;
+            spiderTransitionBlend = 0f;
             rmbDragging = false;
             horizVelocity = Vector3.zero;
             prevHorizVelocity = Vector3.zero;
@@ -1824,37 +2397,40 @@ namespace YellowBotMenu
             verticalVelocity = 0f;
             jumpBufferUntil = -10f;
             lastGroundedAt = -10f;
+            hasLastWalkSimRbPos = false;
             jumpLockoutUntil = -10f;
             jumpTakeoffAt = -10f;
             landingSquashTimer = 0f;
-            prevVrJumpBtn = false;
             walkWasMoving = false;
             walkWasGrounded = false;
             leftFoot.Placed = false;
             rightFoot.Placed = false;
             hasWalkSimGroundY = false;
             ResetSpiderSurfaceState();
-            lastFirstPersonToggleFrame = -1;
-            SetFirstPersonView(false);
-            RestorePuppetThirdPersonCamera();
-            if (walkSimOwnsCursorLock)
+            if (!skipLookParent)
             {
+                lastFirstPersonToggleFrame = -1;
+                SetFirstPersonView(false);
+                RestorePuppetThirdPersonCamera();
+                if (walkSimOwnsCursorLock)
+                {
+                    try
+                    {
+                        Cursor.lockState = CursorLockMode.None;
+                        Cursor.visible = true;
+                    }
+                    catch { }
+                    walkSimOwnsCursorLock = false;
+                    skipNextMouseDeltaFrames = 0;
+                }
                 try
                 {
-                    Cursor.lockState = CursorLockMode.None;
-                    Cursor.visible = true;
+                    var parent = GetLookParent();
+                    if (parent != null)
+                        parent.rotation = Quaternion.Euler(0f, parent.eulerAngles.y, 0f);
                 }
                 catch { }
-                walkSimOwnsCursorLock = false;
-                skipNextMouseDeltaFrames = 0;
             }
-            try
-            {
-                var parent = GetLookParent();
-                if (parent != null)
-                    parent.rotation = Quaternion.Euler(0f, parent.eulerAngles.y, 0f);
-            }
-            catch { }
         }
 
         private static void UpdateWalkSimCursorLock(bool unlockMouse)
@@ -2352,20 +2928,39 @@ namespace YellowBotMenu
             leggyRigs.Clear();
         }
 
-        public static void Tick(bool suppressKeyboard, bool hasBotLegs = false, int legBotActorNr = 0, bool unlockMouse = false)
+        public static void Tick(bool suppressKeyboard, bool hasBotLegs = false, int legBotActorNr = 0, bool unlockMouse = false, bool suppressVrLocomotion = false)
         {
+            try { QuestFullBodyTracker.Tick(); } catch { }
+            try { QuestFullBodyTracker.TickVrChatLocomotion(suppressVrLocomotion); } catch { }
+            if (QuestFullBodyTracker.Enabled)
+            {
+                EnsurePatched();
+                if (VRRig.LocalRig != null)
+                {
+                    if (leggyRigs.ContainsKey(VRRig.LocalRig))
+                        RestoreSingleRig(VRRig.LocalRig);
+                    if (!BananaEmoteWheel.IsLocalSoloEmoteActive && !IsLocalEmotePlaying && !IsPuppetRideActive && !VRRig.LocalRig.enabled)
+                        VRRig.LocalRig.enabled = true;
+                }
+            }
             if (hasPendingSavedLegs && VRRig.LocalRig != null && GTPlayer.Instance != null)
             {
                 bool wantStandalone = pendingSavedLegsNotArms;
                 bool wantWalkSim = pendingSavedWalkSim;
                 bool wantBotLegs = pendingSavedBotLegsWalkSim;
+                bool wantPuppetWs = pendingSavedPuppetWalkSim;
                 hasPendingSavedLegs = false;
-                if (wantStandalone)
-                    SetLegsNotArms(true);
-                if (wantBotLegs)
-                    SetBotLegsWalkSim(true);
-                else if (wantWalkSim)
-                    SetNetworkedWalkSimLegs(true);
+                if (!QuestFullBodyTracker.Enabled)
+                {
+                    if (wantStandalone)
+                        SetLegsNotArms(true);
+                    if (wantBotLegs)
+                        SetBotLegsWalkSim(true);
+                    else if (wantWalkSim)
+                        SetNetworkedWalkSimLegs(true);
+                    else if (wantPuppetWs && ActiveBridge != null && ActiveBridge.Mode == 124)
+                        SetPuppetWalkSim(true);
+                }
             }
             ActiveLegBotActorNr = hasBotLegs ? legBotActorNr : 0;
             if (ActiveLegBotActorNr > 0)
@@ -2436,31 +3031,49 @@ namespace YellowBotMenu
                 }
             }
 
-            if (IsPuppetRideActive)
+            if (IsPuppetRideActive && PhotonNetwork.InRoom)
             {
                 if (!puppetRideWasActive)
-                {
                     puppetRideWasActive = true;
-                    if (!hasPuppetParkedPose)
-                        CapturePuppetParkedGroundPose();
+                if (!hasPuppetParkedPose || puppetParkedPos.sqrMagnitude < 1.0f)
+                    CapturePuppetParkedGroundPose();
+                if (ShouldParkLocalRigForPuppet)
+                {
+                    SetLocalRecorderMutedForPuppet(true);
+                    UpdatePuppetFirstPersonHeadHide();
+                    if (!walkSimFirstPerson)
+                        UpdatePuppetThirdPersonCamera();
                 }
-                SetLocalRecorderMutedForPuppet(true);
-                if (!walkSimFirstPerson)
-                    UpdatePuppetThirdPersonCamera();
+            }
+            else if (IsPuppetRideActive && !PhotonNetwork.InRoom)
+            {
+                // Keep real local rig live outside rooms so Stump/Forest triggers & lobby joins work normally.
+                hasPuppetParkedPose = false;
+                HasLivePuppetPose = false;
+                RestorePuppetFirstPersonHeadHide();
+                SetLocalRecorderMutedForPuppet(false);
+                RestorePuppetThirdPersonCamera();
             }
             else if (puppetRideWasActive)
             {
                 puppetRideWasActive = false;
+                HasLivePuppetPose = false;
+                RestorePuppetFirstPersonHeadHide();
                 SetLocalRecorderMutedForPuppet(false);
                 RestorePuppetThirdPersonCamera();
                 ReturnPlayerToParkedPose();
+            }
+            else if (HasLivePuppetPose || hiddenPuppetHeadMesh != null)
+            {
+                HasLivePuppetPose = false;
+                RestorePuppetFirstPersonHeadHide();
             }
 
             if (!HasLocalEmoteRigRot && !BananaEmoteWheel.IsLocalSoloEmoteActive && !localHeadDirtyByEmote)
                 CaptureDefaultLocalHeadRot();
 
             // Global Spider Mode hotkey (default I, rebindable in Keybinds) — works in ANY leg or walk-leg mode!
-            bool spiderContext = walkSimEnabled || BotLegsModeRequested || IsAnyLegsActive
+            bool spiderContext = walkSimEnabled || IsPuppetWalkSimActive || BotLegsModeRequested || IsAnyLegsActive
                 || (ActiveBridge != null && (ActiveBridge.Mode == 120 || ActiveBridge.Mode == 124
                     || ActiveBridge.Mode == 78 || ActiveBridge.Mode == 79
                     || ActiveBridge.Mode == 92 || ActiveBridge.Mode == 93));
@@ -2470,10 +3083,20 @@ namespace YellowBotMenu
                     ToggleSpiderMode();
                 if (isSpiderMode && BananaKeybinds.IsDown(BindAction.WalkSimSpiderPounce))
                     TriggerSpiderPounce();
+                if (BananaKeybinds.IsDown(BindAction.WalkSimSnake))
+                    ToggleSnakeMode();
+                if (BananaKeybinds.IsDown(BindAction.WalkSimDog))
+                    ToggleDogMode();
+                if (BananaKeybinds.IsDown(BindAction.WalkSimBird))
+                    ToggleBirdMode();
             }
-            else if (!spiderContext && isSpiderMode)
+            else if (!spiderContext && (isSpiderMode || isSnakeMode || isDogMode || isBirdMode))
             {
                 isSpiderMode = false;
+                isSnakeMode = false;
+                isDogMode = false;
+                isBirdMode = false;
+                birdFlapPhase = 0f;
                 spiderTimer = 0f;
                 hasSpiderLegYaw = false;
                 spiderTurnStepPhase = 0f;
@@ -2490,7 +3113,7 @@ namespace YellowBotMenu
                 CurrentFlipPitchDeg = 0f;
                 CurrentFlipRollDeg = 0f;
                 bool soloMoveCancel = false;
-                if (walkSimEnabled && !suppressKeyboard && Keyboard.current != null)
+                if ((walkSimEnabled || IsPuppetWalkSimActive) && !suppressKeyboard && Keyboard.current != null)
                 {
                     var kb = Keyboard.current;
                     soloMoveCancel = kb.wKey.isPressed || kb.aKey.isPressed || kb.sKey.isPressed || kb.dKey.isPressed || kb.spaceKey.wasPressedThisFrame;
@@ -2502,7 +3125,8 @@ namespace YellowBotMenu
                     return;
                 }
                 BananaEmoteWheel.StopLocalSoloEmote();
-                try { ActiveBridge?.StopEmote(); } catch { }
+                if (ActiveBridge == null || !ActiveBridge.ShouldSuppressLocalPlayerEmote(ActiveBridge.ActiveEmote))
+                    try { ActiveBridge?.StopEmote(); } catch { }
             }
 
             bool emotePlaying = IsLocalEmotePlaying;
@@ -2528,7 +3152,8 @@ namespace YellowBotMenu
                     return;
                 }
                 ClearLocalEmoteFrame();
-                try { ActiveBridge?.StopEmote(); } catch { }
+                if (ActiveBridge == null || !ActiveBridge.ShouldSuppressLocalPlayerEmote(ActiveBridge.ActiveEmote))
+                    try { ActiveBridge?.StopEmote(); } catch { }
                 wasLocalEmotePlaying = false;
                 emotePlaying = false;
             }
@@ -2546,7 +3171,11 @@ namespace YellowBotMenu
 
             if (walkSimEnabled)
             {
-                TickWalkSim(suppressKeyboard, unlockMouse, now);
+                TickWalkSim(suppressKeyboard, unlockMouse, now, puppetVirtualMode: false);
+            }
+            else if (IsPuppetWalkSimActive)
+            {
+                TickWalkSim(suppressKeyboard, unlockMouse, now, puppetVirtualMode: true);
             }
             else if (isSpiderMode || spiderTransitionBlend > 0.001f)
             {
@@ -2556,7 +3185,8 @@ namespace YellowBotMenu
                 if (!isSpiderMode && spiderTransitionBlend <= 0.001f)
                 {
                     ResetSpiderSurfaceState();
-                    ResetLocalHeadRigRotation();
+                    if (!IsPuppetWalkSimActive && (walkSimEnabled || localHeadDirtyByEmote))
+                        ResetLocalHeadRigRotation();
                     CurrentBodyPitchDeg = 0f;
                     CurrentBodyRollDeg = 0f;
                     CurrentAnimState = WalkSimAnimState.Off;
@@ -2596,6 +3226,34 @@ namespace YellowBotMenu
                     ResetSpiderSurfaceState();
                 }
             }
+            else if (isSnakeMode || isDogMode || isBirdMode)
+            {
+                float cDt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f);
+                float cyc = isBirdMode ? 2.4f : 1.9f;
+                CurrentWalkPhase = (CurrentWalkPhase + cDt * cyc) % 1f;
+                CurrentWalkCycleSpeed = cyc;
+                CurrentHorizSpeedNorm = 0.75f;
+                if (isSnakeMode)
+                {
+                    CurrentBodyPitchDeg = 86f;
+                    CurrentBodyRollDeg = Mathf.Sin(CurrentWalkPhase * Mathf.PI * 2f) * 8f;
+                    CurrentAnimState = WalkSimAnimState.Snake;
+                }
+                else if (isDogMode)
+                {
+                    CurrentBodyPitchDeg = 82f;
+                    CurrentBodyRollDeg = 0f;
+                    CurrentAnimState = WalkSimAnimState.Dog;
+                }
+                else
+                {
+                    birdFlapPhase = (birdFlapPhase + cDt * 2.8f) % 1f;
+                    CurrentWalkPhase = birdFlapPhase;
+                    CurrentBodyPitchDeg = 84f;
+                    CurrentBodyRollDeg = 0f;
+                    CurrentAnimState = WalkSimAnimState.Bird;
+                }
+            }
             else if (Mathf.Abs(CurrentBodyPitchDeg) > 0.01f || Mathf.Abs(CurrentBodyRollDeg) > 0.01f || CurrentAnimState != WalkSimAnimState.Off)
             {
                 ResetSpiderSurfaceState();
@@ -2611,6 +3269,45 @@ namespace YellowBotMenu
             }
         }
 
+        private static void RecordWalkSimRbPos(Rigidbody rb)
+        {
+            if (rb == null) return;
+            rb.linearVelocity = Vector3.zero;
+            rb.angularVelocity = Vector3.zero;
+            lastWalkSimRbPos = rb.transform.position;
+            hasLastWalkSimRbPos = true;
+        }
+
+        private static void SuppressExternalPhysicsKick()
+        {
+            if (BananaEmoteWheel.IsLocalSoloEmoteActive || IsStreamedLocalEmoteActive)
+                return;
+            bool vrMove = QuestFullBodyTracker.IsVrChatLocomotionActive;
+            if (!walkSimEnabled && !vrMove)
+                return;
+            var player = GTPlayer.Instance;
+            Rigidbody rb = player != null ? player.playerRigidBody : null;
+            if (rb == null) return;
+            rb.linearVelocity = Vector3.zero;
+            rb.angularVelocity = Vector3.zero;
+            if (!walkSimEnabled)
+                return;
+            if (hasLastWalkSimRbPos && (rb.transform.position - lastWalkSimRbPos).sqrMagnitude < 16f)
+            {
+                rb.transform.position = lastWalkSimRbPos;
+            }
+            else
+            {
+                lastWalkSimRbPos = rb.transform.position;
+                hasLastWalkSimRbPos = true;
+            }
+        }
+
+        internal static void FixedTick()
+        {
+            SuppressExternalPhysicsKick();
+        }
+
         internal static void LateTick()
         {
             if (BananaEmoteWheel.IsLocalSoloEmoteActive)
@@ -2622,15 +3319,17 @@ namespace YellowBotMenu
             if (IsStreamedLocalEmoteActive)
             {
                 TickLocalPlayerEmote();
+                return;
             }
+            SuppressExternalPhysicsKick();
         }
 
-        private static void TickWalkSim(bool suppressKeyboard, bool unlockMouse, float now)
+        private static void TickWalkSim(bool suppressKeyboard, bool unlockMouse, float now, bool puppetVirtualMode = false)
         {
             var player = GTPlayer.Instance;
             if (player == null) return;
             Rigidbody rb = player.playerRigidBody;
-            if (rb == null) return;
+            if (!puppetVirtualMode && rb == null) return;
 
             float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f);
             float scale = Mathf.Max(0.25f, player.scale);
@@ -2641,21 +3340,79 @@ namespace YellowBotMenu
             var mouse = Mouse.current;
             bool allowInput = !suppressKeyboard && kb != null;
 
-            // Camera look (locked FPS mouse, RMB drag fallback, or Arrow keys)
-            Transform lookParent = GetLookParent();
-            if (lookParent != null && !suppressKeyboard)
-                UpdateLook(lookParent, kb, mouse, dt, !unlockMouse);
-            if (walkSimFirstPerson)
-                UpdateFirstPersonCameraTransform();
+            Transform lookParent = null;
+            Transform refTf = null;
+            Vector3 fwd, right, aimForward;
 
-            // Compute horizontal forward/right from look parent or head
-            Transform refTf = lookParent != null
-                ? lookParent
-                : (player.headCollider != null ? player.headCollider.transform : rb.transform);
-            Vector3 fwd = Vector3.ProjectOnPlane(refTf.forward, Vector3.up);
-            if (fwd.sqrMagnitude < 0.0001f) fwd = Vector3.forward;
-            fwd.Normalize();
-            Vector3 right = Vector3.Cross(Vector3.up, fwd).normalized;
+            if (puppetVirtualMode)
+            {
+                string curRoom = PhotonNetwork.InRoom ? (PhotonNetwork.CurrentRoom?.Name ?? "") : "";
+                if (!puppetWsInitialized ||
+                    !string.Equals(curRoom, lastPuppetWsRoom, StringComparison.Ordinal) ||
+                    float.IsNaN(puppetWsPos.x) || float.IsNaN(puppetWsPos.y) || float.IsNaN(puppetWsPos.z) ||
+                    puppetWsPos.y < -150f)
+                {
+                    ResetPuppetWalkSimAnchorToPlayer();
+                }
+                if (!suppressKeyboard)
+                    UpdatePuppetWalkSimLook(kb, mouse, dt, !unlockMouse);
+                Quaternion yawQ = Quaternion.Euler(0f, puppetWsYaw, 0f);
+                fwd = yawQ * Vector3.forward;
+                fwd.y = 0f;
+                if (fwd.sqrMagnitude < 0.0001f) fwd = Vector3.forward;
+                fwd.Normalize();
+                right = Vector3.Cross(Vector3.up, fwd).normalized;
+                aimForward = (Quaternion.Euler(puppetWsPitch, puppetWsYaw, 0f) * Vector3.forward).normalized;
+            }
+            else
+            {
+                // Camera look (locked FPS mouse, RMB drag fallback, or Arrow keys)
+                lookParent = GetLookParent();
+                if (lookParent != null && !suppressKeyboard)
+                    UpdateLook(lookParent, kb, mouse, dt, !unlockMouse);
+                if (walkSimFirstPerson)
+                    UpdateFirstPersonCameraTransform();
+
+                // Compute horizontal forward/right from actual VR camera in VR (TurnParent does NOT rotate with physical head turns!),
+                // or from lookParent on desktop.
+                refTf = XRSettings.isDeviceActive
+                    ? (QuestFullBodyTracker.ResolveVrLookTransform() ?? (lookParent != null ? lookParent : rb.transform))
+                    : (lookParent != null
+                        ? lookParent
+                        : (player.headCollider != null ? player.headCollider.transform : rb.transform));
+                if (XRSettings.isDeviceActive)
+                {
+                    QuestFullBodyTracker.ComputeHorizontalMoveBasis(
+                        refTf,
+                        lookParent != null ? lookParent : rb.transform,
+                        out fwd, out right);
+                }
+                else
+                {
+                    fwd = Vector3.ProjectOnPlane(refTf.forward, Vector3.up);
+                    if (fwd.sqrMagnitude < 0.0001f) fwd = Vector3.forward;
+                    fwd.Normalize();
+                    right = Vector3.Cross(Vector3.up, fwd).normalized;
+                }
+
+                if (XRSettings.isDeviceActive && !suppressKeyboard && QuestFullBodyTracker.VrChatMoveEnabled)
+                {
+                    Vector2 rStick = QuestFullBodyTracker.ReadVrStick(isLeft: false);
+                    float absRx = Mathf.Abs(rStick.x);
+                    if (absRx > 0.18f)
+                    {
+                        float norm = Mathf.Clamp01((absRx - 0.18f) / 0.82f);
+                        float curved = Mathf.Sign(rStick.x) * Mathf.Pow(norm, 1.15f);
+                        try { player.Turn(curved * 145f * dt); } catch { }
+                        QuestFullBodyTracker.ComputeHorizontalMoveBasis(
+                            QuestFullBodyTracker.ResolveVrLookTransform(),
+                            lookParent != null ? lookParent : rb.transform,
+                            out fwd, out right);
+                    }
+                }
+                aimForward = (refTf != null && refTf.forward.sqrMagnitude > 0.01f) ? refTf.forward.normalized : fwd;
+            }
+            bool useBotLegHeights = usingBotLegs || puppetVirtualMode;
 
             bool keyW = allowInput && kb.wKey.isPressed;
             bool keyS = allowInput && kb.sKey.isPressed;
@@ -2673,21 +3430,12 @@ namespace YellowBotMenu
             {
                 if (kb != null && kb.spaceKey.wasPressedThisFrame) jumpPressed = true;
                 try { if (Input.GetKeyDown(KeyCode.Space)) jumpPressed = true; } catch { }
-                try
-                {
-                    var poller = ControllerInputPoller.instance;
-                    bool vrBtn = poller != null && poller.rightControllerPrimaryButton;
-                    if (vrBtn && !prevVrJumpBtn) jumpPressed = true;
-                    prevVrJumpBtn = vrBtn;
-                }
-                catch { prevVrJumpBtn = false; }
             }
             bool jumpHeld = false;
             if (!suppressKeyboard)
             {
                 if (kb != null && kb.spaceKey.isPressed) jumpHeld = true;
                 try { if (Input.GetKey(KeyCode.Space)) jumpHeld = true; } catch { }
-                try { if (ControllerInputPoller.instance != null && ControllerInputPoller.instance.rightControllerPrimaryButton) jumpHeld = true; } catch { }
             }
             if ((!isSpiderMode || isFlying || spiderPounceState != 0) &&
                 (jumpPressed || (jumpHeld && isGrounded && now >= nextJumpAt)))
@@ -2737,13 +3485,13 @@ namespace YellowBotMenu
                 {
                     CurrentHeadGesture = WalkSimHeadGesture.NodYes;
                     headGestureTimer = 0f;
-                    CaptureDefaultLocalHeadRot();
+                    if (!puppetVirtualMode) CaptureDefaultLocalHeadRot();
                 }
                 if (BananaKeybinds.IsDown(BindAction.WalkSimShakeNo))
                 {
                     CurrentHeadGesture = WalkSimHeadGesture.ShakeNo;
                     headGestureTimer = 0f;
-                    CaptureDefaultLocalHeadRot();
+                    if (!puppetVirtualMode) CaptureDefaultLocalHeadRot();
                 }
             }
 
@@ -2763,7 +3511,7 @@ namespace YellowBotMenu
                 {
                     CurrentHeadGesture = WalkSimHeadGesture.None;
                     headGestureTimer = 0f;
-                    ResetLocalHeadRigRotation();
+                    if (!puppetVirtualMode) ResetLocalHeadRigRotation();
                 }
             }
 
@@ -2773,26 +3521,18 @@ namespace YellowBotMenu
             if (keyD) inputDir += right;
             if (keyA) inputDir -= right;
             bool hasMoveInput = inputDir.sqrMagnitude > 0.001f;
-            if (!hasMoveInput && !suppressKeyboard)
+            if (!puppetVirtualMode && !hasMoveInput && !suppressKeyboard)
             {
                 try
                 {
                     if (XRSettings.isDeviceActive)
                     {
-                        Vector2 vrStick = Vector2.zero;
-                        try
+                        Vector2 vrStick = QuestFullBodyTracker.ReadVrStick(isLeft: true);
+                        float mag = vrStick.magnitude;
+                        if (mag > 0.15f)
                         {
-                            vrStick = SteamVR_Actions.gorillaTag_LeftJoystick2DAxis.GetAxis(SteamVR_Input_Sources.LeftHand);
-                        }
-                        catch { }
-                        if (vrStick.sqrMagnitude < 0.01f && ControllerInputPoller.instance != null)
-                        {
-                            ControllerInputPoller.instance.leftControllerDevice.TryGetFeatureValue(
-                                UnityEngine.XR.CommonUsages.primary2DAxis, out vrStick);
-                        }
-                        if (vrStick.sqrMagnitude >= 0.04f)
-                        {
-                            inputDir = fwd * vrStick.y + right * vrStick.x;
+                            Vector2 dirStick = vrStick / mag;
+                            inputDir = fwd * dirStick.y + right * dirStick.x;
                             hasMoveInput = inputDir.sqrMagnitude > 0.001f;
                         }
                     }
@@ -2801,14 +3541,17 @@ namespace YellowBotMenu
             }
             if (hasMoveInput) inputDir.Normalize();
             if ((hasMoveInput || jumpPressed || keyE || keyQ || (keyShift && keyCtrl)) &&
-                (IsPuppetRideActive || usingBotLegs) &&
-                ActiveBridge != null && ActiveBridge.ActiveEmote >= 0)
+                (IsPuppetRideActive || usingBotLegs || puppetVirtualMode) &&
+                ActiveBridge != null && ActiveBridge.ActiveEmote >= 0 &&
+                !ActiveBridge.ShouldAnchorEmoteAtSpawn(ActiveBridge.ActiveEmote))
             {
                 try { ActiveBridge.StopEmote(); } catch { }
             }
 
             // Probe ground underneath player body
-            Vector3 bodyPos = player.bodyCollider != null ? player.bodyCollider.transform.position : rb.transform.position;
+            Vector3 bodyPos = puppetVirtualMode
+                ? puppetWsPos
+                : (player.bodyCollider != null ? player.bodyCollider.transform.position : rb.transform.position);
             float rayStartUp = 0.5f * scale;
             float rayMaxDist = 2.4f * scale;
             bool hitGround = Physics.Raycast(
@@ -2824,11 +3567,11 @@ namespace YellowBotMenu
                 hasWalkSimGroundY = true;
             }
 
-            float standHeight = (usingBotLegs ? (1.18f + (LegTorsoGap - 0.34f) - LegKneeBend * 0.6f) : 0.74f) * scale;
-            float crouchHeight = (usingBotLegs ? (0.86f + (LegTorsoGap - 0.34f)) : 0.42f) * scale;
-            float slideHeight = (usingBotLegs ? (0.38f + (LegTorsoGap - 0.34f) * 0.58f) : 0.32f) * scale;
-            float sitHeight = (usingBotLegs ? (0.44f + (LegTorsoGap - 0.34f)) : 0.36f) * scale;
-            float lieHeight = (usingBotLegs ? 0.13f : 0.18f) * scale;
+            float standHeight = (useBotLegHeights ? (1.18f + (LegTorsoGap - 0.34f) - LegKneeBend * 0.6f) : 0.74f) * scale;
+            float crouchHeight = (useBotLegHeights ? (0.86f + (LegTorsoGap - 0.34f)) : 0.42f) * scale;
+            float slideHeight = (useBotLegHeights ? (0.38f + (LegTorsoGap - 0.34f) * 0.58f) : 0.32f) * scale;
+            float sitHeight = (useBotLegHeights ? (0.44f + (LegTorsoGap - 0.34f)) : 0.36f) * scale;
+            float lieHeight = (useBotLegHeights ? 0.13f : 0.18f) * scale;
 
             if ((isSitting || isLyingDown) && (hasMoveInput || keyE || keyQ || jumpPressed))
             {
@@ -2861,7 +3604,8 @@ namespace YellowBotMenu
 
             // Baseball Slide trigger: Left Shift + Left Ctrl while moving fast
             float curHorizSpeed = horizVelocity.magnitude;
-            if (!isSliding && isGrounded && !isFlying && !isSpiderMode && keyShift && keyCtrl && now >= slideCooldownUntil && (hasMoveInput || curHorizSpeed >= 2.2f * speedMult))
+            bool anyCreatureMode = isSpiderMode || isSnakeMode || isDogMode || isBirdMode;
+            if (!isSliding && isGrounded && !isFlying && !anyCreatureMode && keyShift && keyCtrl && now >= slideCooldownUntil && (hasMoveInput || curHorizSpeed >= 2.2f * speedMult))
             {
                 isSliding = true;
                 slideTimer = 1.15f;
@@ -2936,7 +3680,7 @@ namespace YellowBotMenu
             if (!spiderActive && HasSpiderSurfaceData)
             {
                 ResetSpiderSurfaceState();
-                ResetLocalHeadRigRotation();
+                if (!puppetVirtualMode) ResetLocalHeadRigRotation();
             }
 
             // Buffered Jump with Coyote Time + Slide-Jump boost (Spider Wall-Climb handles Space directly below)
@@ -2963,7 +3707,10 @@ namespace YellowBotMenu
                         if (!spiderStalking)
                             EmitSpiderSkitterTap(true, true, 0.14f);
                     }
-                    rb.transform.position += Vector3.up * (0.08f * scale);
+                    if (puppetVirtualMode)
+                        puppetWsPos += Vector3.up * (0.08f * scale);
+                    else
+                        rb.transform.position += Vector3.up * (0.08f * scale);
                     spiderFootInit = false;
                 }
                 if (isSliding)
@@ -2978,7 +3725,7 @@ namespace YellowBotMenu
             // Mid-air 360° flip (X key while airborne, or second Space tap within 0.36s of jump takeoff)
             bool xFlipPressed = hotkeyOk && BananaKeybinds.IsDown(BindAction.WalkSimFlip);
             bool airDoubleSpace = jumpPressed && !isGrounded && !isFlying && (now - jumpTakeoffAt) >= 0.08f && (now - jumpTakeoffAt) <= 0.36f;
-            if (!isFlipping && !isGrounded && !isFlying && !spiderClimbHandlesJump && (xFlipPressed || airDoubleSpace))
+            if (!isFlipping && !isGrounded && !isFlying && !anyCreatureMode && !spiderClimbHandlesJump && (xFlipPressed || airDoubleSpace))
             {
                 isFlipping = true;
                 flipTimer = 0f;
@@ -3024,7 +3771,7 @@ namespace YellowBotMenu
 
             if (isSpiderMode)
                 spiderTimer += dt;
-            bool crouching = keyCtrl && !isSpiderMode && !isSliding && !isFlying && !isSitting && !isLyingDown;
+            bool crouching = keyCtrl && !anyCreatureMode && !isSliding && !isFlying && !isSitting && !isLyingDown;
             float targetCrouch = crouching ? 1f : 0f;
             CurrentCrouchBlend = Mathf.Lerp(CurrentCrouchBlend, targetCrouch, 1f - Mathf.Exp(-14f * dt));
 
@@ -3056,7 +3803,7 @@ namespace YellowBotMenu
                 float slideSpeed = Mathf.Max(0f, horizVelocity.magnitude - 7.4f * dt * scale + slopeBoost);
                 horizVelocity = slideDir * slideSpeed;
                 targetBodyPitchDeg = -55f;
-                targetBodyRollDeg = usingBotLegs ? 0f : (slideLeftLead ? -10f : 10f);
+                targetBodyRollDeg = useBotLegHeights ? 0f : (slideLeftLead ? -10f : 10f);
 
                 if (FootstepSfxEnabled && isGrounded && now >= nextSlideSfxAt && slideSpeed > 1.8f)
                 {
@@ -3086,7 +3833,7 @@ namespace YellowBotMenu
                 }
 
                 bool brakeTriggerF = isGrounded && spiderSkidTimer <= 0f && spiderFastSprintTimer > 0f && !spiderStalking &&
-                                     (!hasMoveInput || Vector3.Dot(inputDir, spiderLastFastDir) < -0.50f || keyCtrl);
+                                     (!hasMoveInput || Vector3.Dot(inputDir, spiderLastFastDir) < -0.50f);
                 if (brakeTriggerF)
                 {
                     spiderSkidTimer = 0.36f;
@@ -3098,7 +3845,7 @@ namespace YellowBotMenu
 
                 if (spiderSkidTimer > 0f)
                 {
-                    if (!isGrounded || (keyShift && hasMoveInput && Vector3.Dot(inputDir, spiderSkidDir) > 0.5f))
+                    if (!isGrounded || spiderStalking || (keyShift && hasMoveInput && Vector3.Dot(inputDir, spiderSkidDir) > 0.5f))
                     {
                         spiderSkidTimer = 0f;
                         spiderFootInit = false;
@@ -3132,7 +3879,7 @@ namespace YellowBotMenu
                     horizVelocity = Vector3.Lerp(horizVelocity, Vector3.zero, 1f - Mathf.Exp(-14f * dt));
                 }
                 float skidBlendF = Mathf.Clamp01(spiderSkidTimer / 0.36f);
-                float spPitch = (Mathf.Lerp(76f, 82f, spiderStalkBlend) - 12f * skidBlendF + 8f * spiderChargeCoil) * spEaseNow;
+                float spPitch = (Mathf.Lerp(76f, 80f, spiderStalkBlend) - 12f * skidBlendF + 8f * spiderChargeCoil) * spEaseNow;
                 float spMoveAmp = Mathf.Clamp01(Mathf.Max(hasMoveInput || horizVelocity.magnitude > 0.2f * scale ? 1f : 0f, Mathf.Abs(spYawDelta) / 24f));
                 targetBodyPitchDeg = spPitch;
                 float strafeMoveX = Vector3.Dot(inputDir, right);
@@ -3152,13 +3899,13 @@ namespace YellowBotMenu
                 bool fastSprint = keyShift && !crouching && !isFlying && isGrounded;
                 if (fastSprint)
                 {
-                    targetBodyPitchDeg = usingBotLegs ? 8f : 11f;
+                    targetBodyPitchDeg = useBotLegHeights ? 8f : 11f;
                     targetBodyRollDeg = 0f;
                 }
                 else if (crouching)
                 {
-                    targetBodyPitchDeg = usingBotLegs ? 6f : 9f;
-                    targetBodyRollDeg = usingBotLegs ? 0f : Mathf.Sin(walkPhase * Mathf.PI * 2f) * 3.5f;
+                    targetBodyPitchDeg = useBotLegHeights ? 6f : 9f;
+                    targetBodyRollDeg = useBotLegHeights ? 0f : Mathf.Sin(walkPhase * Mathf.PI * 2f) * 3.5f;
                 }
                 else if (!isGrounded && !isFlying)
                 {
@@ -3177,7 +3924,7 @@ namespace YellowBotMenu
                 horizVelocity = Vector3.Lerp(horizVelocity, Vector3.zero, 1f - Mathf.Exp(-decel * dt));
                 if (crouching)
                 {
-                    targetBodyPitchDeg = usingBotLegs ? 6f : 9f;
+                    targetBodyPitchDeg = useBotLegHeights ? 6f : 9f;
                     targetBodyRollDeg = 0f;
                 }
                 else if (!isGrounded && !isFlying)
@@ -3203,8 +3950,8 @@ namespace YellowBotMenu
             }
             if (isSpiderMode && !isFlying && spiderPounceState != 0)
             {
-                Vector3 curPosW = rb.transform.position;
-                Vector3 bodyOffP = bodyPos - curPosW;
+                Vector3 curPosW = puppetVirtualMode ? puppetWsPos : rb.transform.position;
+                Vector3 bodyOffP = puppetVirtualMode ? Vector3.zero : (bodyPos - curPosW);
                 Vector3 curNormP = SpiderSurfNormal.sqrMagnitude > 0.001f ? SpiderSurfNormal.normalized : Vector3.up;
                 spiderPounceTimer += dt;
                 float pHeight = spiderPounceState == 1 ? (0.34f * scale) : (0.54f * scale);
@@ -3219,13 +3966,15 @@ namespace YellowBotMenu
                     {
                         Vector3 snapC = coilHit.point + curNormP * pHeight;
                         bodyPos = Vector3.Lerp(bodyPos, snapC, 1f - Mathf.Exp(-18f * dt));
-                        rb.transform.position = bodyPos - bodyOffP;
+                        if (puppetVirtualMode) puppetWsPos = bodyPos;
+                        else rb.transform.position = bodyPos - bodyOffP;
                     }
                     else if (hitGround)
                     {
                         Vector3 snapC = new Vector3(bodyPos.x, groundHit.point.y + pHeight, bodyPos.z);
                         bodyPos = Vector3.Lerp(bodyPos, snapC, 1f - Mathf.Exp(-18f * dt));
-                        rb.transform.position = bodyPos - bodyOffP;
+                        if (puppetVirtualMode) puppetWsPos = bodyPos;
+                        else rb.transform.position = bodyPos - bodyOffP;
                     }
                     if (spiderPounceTimer >= 0.14f)
                     {
@@ -3233,7 +3982,7 @@ namespace YellowBotMenu
                         spiderPounceTimer = 0f;
                         isGrounded = false;
                         spiderWaitForNormalGround = false;
-                        spiderPounceAimDir = (refTf != null && refTf.forward.sqrMagnitude > 0.01f) ? refTf.forward.normalized : fwd;
+                        spiderPounceAimDir = aimForward;
                         spiderPounceVel = spiderPounceAimDir * (13.2f * scale) + Vector3.up * (3.2f * scale) + (useSpiderWallClimb ? curNormP * (2.4f * scale) : Vector3.zero);
                         spiderSurfVelocity = spiderPounceVel;
                         verticalVelocity = spiderPounceVel.y;
@@ -3247,8 +3996,9 @@ namespace YellowBotMenu
                     float pDist = pDelta.magnitude;
                     bool stuck = false;
                     RaycastHit pHit = default;
-                    if (spiderPounceTimer >= 0.05f && pDist > 0.001f &&
-                        Physics.SphereCast(bodyPos, 0.22f * scale, pDelta / pDist, out pHit, pDist + 0.10f * scale, layers, QueryTriggerInteraction.Ignore))
+                    if (pDist > 0.001f &&
+                        Physics.SphereCast(bodyPos, 0.22f * scale, pDelta / pDist, out pHit, pDist + 0.10f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                        !(spiderPounceTimer < 0.03f && Vector3.Angle(pHit.normal, curNormP) < 35f))
                     {
                         if (useSpiderWallClimb || pHit.normal.y >= 0.70f)
                         {
@@ -3277,7 +4027,8 @@ namespace YellowBotMenu
                         spiderSurfForward = ProjectTangent(spiderPounceAimDir, newN, fwd);
                         spiderBackForward = spiderSurfForward;
                         bodyPos = pHit.point + newN * (0.54f * scale);
-                        rb.transform.position = bodyPos - bodyOffP;
+                        if (puppetVirtualMode) puppetWsPos = bodyPos;
+                        else rb.transform.position = bodyPos - bodyOffP;
                         spiderSurfVelocity = Vector3.zero;
                         horizVelocity = Vector3.zero;
                         verticalVelocity = 0f;
@@ -3294,7 +4045,8 @@ namespace YellowBotMenu
                     else
                     {
                         bodyPos += pDelta;
-                        rb.transform.position = bodyPos - bodyOffP;
+                        if (puppetVirtualMode) puppetWsPos = bodyPos;
+                        else rb.transform.position = bodyPos - bodyOffP;
                         spiderSurfVelocity = spiderPounceVel;
                         horizVelocity = new Vector3(spiderPounceVel.x, 0f, spiderPounceVel.z);
                         verticalVelocity = spiderPounceVel.y;
@@ -3303,6 +4055,7 @@ namespace YellowBotMenu
                         {
                             spiderPounceState = 0;
                             spiderPounceTimer = 0f;
+                            spiderFootInit = false;
                         }
                     }
                 }
@@ -3311,24 +4064,27 @@ namespace YellowBotMenu
                 CurrentBodyRollDeg = 0f;
                 CurrentAnimState = WalkSimAnimState.Spider;
                 currentHeightOffset = pHeight;
-                rb.linearVelocity = Vector3.zero;
-                Vector3 pOrigin = IsPuppetRideActive ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
+                if (!puppetVirtualMode) RecordWalkSimRbPos(rb);
+                Vector3 pOrigin = (IsPuppetRideActive || puppetVirtualMode) ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
                 float pGap = Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f) * scale;
                 UpdateSpiderSurfaceFrameAndFeet(pOrigin, curNormP, spiderSurfForward, CurrentBodyPitchDeg, CurrentBodyRollDeg,
                     walkPhase + spiderTurnStepPhase, 0.8f, pGap, scale, layers, dt);
-                if (usingBotLegs)
-                    AnimateUpperArmsForBotLegs(refTf, spiderSurfForward, Vector3.Cross(curNormP, spiderSurfForward).normalized, scale, false, false, false, dt, now);
-                else
-                    AnimateFeet(refTf, spiderSurfForward, Vector3.Cross(curNormP, spiderSurfForward).normalized, layers, scale, false, false, false, dt, now);
+                if (!puppetVirtualMode)
+                {
+                    if (usingBotLegs)
+                        AnimateUpperArmsForBotLegs(refTf, spiderSurfForward, Vector3.Cross(curNormP, spiderSurfForward).normalized, scale, false, false, false, dt, now);
+                    else
+                        AnimateFeet(refTf, spiderSurfForward, Vector3.Cross(curNormP, spiderSurfForward).normalized, layers, scale, false, false, false, dt, now);
+                }
                 return;
             }
 
             if (useSpiderWallClimb)
             {
-                float spPitch = Mathf.Lerp(76f, 82f, spiderStalkBlend) * spEaseNow;
-                float spHeight = Mathf.Lerp(standHeight, Mathf.Lerp(0.54f, 0.37f, spiderStalkBlend) * scale, spEaseNow);
-                Vector3 curPosW = rb.transform.position;
-                Vector3 bodyOff = bodyPos - curPosW;
+                float spPitch = Mathf.Lerp(76f, 80f, spiderStalkBlend) * spEaseNow;
+                float spHeight = Mathf.Lerp(standHeight, Mathf.Lerp(0.54f, 0.43f, spiderStalkBlend) * scale, spEaseNow);
+                Vector3 curPosW = puppetVirtualMode ? puppetWsPos : rb.transform.position;
+                Vector3 bodyOff = puppetVirtualMode ? Vector3.zero : (bodyPos - curPosW);
 
                 // Smoothly unwind from wall/ceiling back to upright standing when exiting Spider Mode
                 if (spiderExiting)
@@ -3336,8 +4092,11 @@ namespace YellowBotMenu
                     if (now <= jumpBufferUntil && now >= nextJumpAt)
                     {
                         spiderTransitionBlend = 0f;
+                        spiderActive = false;
+                        spiderExiting = false;
+                        spPitch = 0f;
                         ResetSpiderSurfaceState();
-                        ResetLocalHeadRigRotation();
+                        if (!puppetVirtualMode) ResetLocalHeadRigRotation();
                     }
                     else
                     {
@@ -3355,26 +4114,30 @@ namespace YellowBotMenu
                             float targetY = groundHit.point.y + spHeight;
                             nextExitPos.y = Mathf.Lerp(nextExitPos.y, targetY, 1f - Mathf.Exp(-14f * dt));
                         }
-                        else if (spiderExitStartNorm.y < 0.35f && spEaseNow < 0.50f)
+                        else if (!hitGround)
                         {
                             verticalVelocity = Mathf.Max(-20f * scale, verticalVelocity - 16f * scale * dt);
                             nextExitPos.y += verticalVelocity * dt;
                         }
-                        rb.transform.position = nextExitPos - bodyOff;
+                        if (puppetVirtualMode) puppetWsPos = nextExitPos;
+                        else rb.transform.position = nextExitPos - bodyOff;
                         bodyPos = nextExitPos;
                         CurrentBodyPitchDeg = spPitch;
                         CurrentBodyRollDeg = 0f;
                         CurrentAnimState = WalkSimAnimState.Spider;
                         currentHeightOffset = spHeight;
-                        rb.linearVelocity = Vector3.zero;
-                        Vector3 exitOrigin = IsPuppetRideActive ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
+                        if (!puppetVirtualMode) RecordWalkSimRbPos(rb);
+                        Vector3 exitOrigin = (IsPuppetRideActive || puppetVirtualMode) ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
                         float exitGap = Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f) * scale;
                         UpdateSpiderSurfaceFrameAndFeet(exitOrigin, exitNorm, exitFwd, CurrentBodyPitchDeg, 0f,
                             walkPhase + spiderTurnStepPhase, 0f, exitGap, scale, layers, dt);
-                        if (usingBotLegs)
-                            AnimateUpperArmsForBotLegs(refTf, exitFwd, Vector3.Cross(exitNorm, exitFwd).normalized, scale, false, false, false, dt, now);
-                        else
-                            AnimateFeet(refTf, exitFwd, Vector3.Cross(exitNorm, exitFwd).normalized, layers, scale, false, false, false, dt, now);
+                        if (!puppetVirtualMode)
+                        {
+                            if (usingBotLegs)
+                                AnimateUpperArmsForBotLegs(refTf, exitFwd, Vector3.Cross(exitNorm, exitFwd).normalized, scale, false, false, false, dt, now);
+                            else
+                                AnimateFeet(refTf, exitFwd, Vector3.Cross(exitNorm, exitFwd).normalized, layers, scale, false, false, false, dt, now);
+                        }
                         return;
                     }
                 }
@@ -3400,10 +4163,10 @@ namespace YellowBotMenu
                     if (prevNorm.y < 0.72f)
                     {
                         spiderDetachUntil = now + Mathf.Lerp(0.18f, 0.22f, ch);
-                        if ((hasMoveInput || ch >= 0.20f) && Vector3.Dot(refTf.forward, prevNorm) > 0.15f)
+                        if ((hasMoveInput || ch >= 0.20f) && Vector3.Dot(aimForward, prevNorm) > 0.15f)
                         {
                             // Wall-to-wall / wall-to-ceiling aimed leap (charge boosts range & height)
-                            spiderSurfVelocity = refTf.forward.normalized * (Mathf.Lerp(6.8f, 13.5f, ch) * scale)
+                            spiderSurfVelocity = aimForward * (Mathf.Lerp(6.8f, 13.5f, ch) * scale)
                                                + Vector3.up * (Mathf.Lerp(4.4f, 8.2f, ch) * scale)
                                                + prevNorm * (Mathf.Lerp(2.0f, 2.8f, ch) * scale);
                             wallPush = prevNorm;
@@ -3424,7 +4187,7 @@ namespace YellowBotMenu
                         float targetH = (ch >= 0.20f ? Mathf.Lerp(5.8f, 9.2f, ch) : (keyShift ? 8.2f : 5.6f)) * speedMult * scale;
                         Vector3 launchHoriz = hasMoveInput
                             ? Vector3.Lerp(new Vector3(spiderSurfVelocity.x, 0f, spiderSurfVelocity.z), inputDir * targetH, 0.65f)
-                            : (ch >= 0.20f && refTf.forward.y < 0.75f
+                            : (ch >= 0.20f && aimForward.y < 0.75f
                                 ? fwd * (Mathf.Lerp(0f, 4.5f, ch) * scale)
                                 : new Vector3(spiderSurfVelocity.x * 0.90f, 0f, spiderSurfVelocity.z * 0.90f));
                         spiderSurfVelocity = new Vector3(launchHoriz.x, jumpVy, launchHoriz.z);
@@ -3432,7 +4195,8 @@ namespace YellowBotMenu
                     verticalVelocity = spiderSurfVelocity.y;
                     Vector3 clearOff = Vector3.up * (0.08f * scale) + (wallPush.sqrMagnitude > 0.01f ? wallPush.normalized * (0.08f * scale) : Vector3.zero);
                     bodyPos += clearOff;
-                    rb.transform.position = bodyPos - bodyOff;
+                    if (puppetVirtualMode) puppetWsPos = bodyPos;
+                    else rb.transform.position = bodyPos - bodyOff;
                     if (ch >= 0.20f && !spiderStalking)
                         EmitSpiderSkitterTap(true, true, 0.14f);
                     else if (FootstepSfxEnabled)
@@ -3444,7 +4208,7 @@ namespace YellowBotMenu
                 Vector3 curNorm = SpiderSurfNormal.sqrMagnitude > 0.001f ? SpiderSurfNormal.normalized : Vector3.up;
 
                 // Project look direction onto current crawl surface; if staring straight at a wall, climb UP it when pressing W
-                Vector3 surfFwdIn = Vector3.ProjectOnPlane(refTf.forward, curNorm);
+                Vector3 surfFwdIn = Vector3.ProjectOnPlane(aimForward, curNorm);
                 if (surfFwdIn.sqrMagnitude < (Mathf.Abs(curNorm.y) < 0.5f ? 0.16f : 0.09f))
                     surfFwdIn = Vector3.ProjectOnPlane(Vector3.up, curNorm);
                 surfFwdIn = ProjectTangent(surfFwdIn, curNorm, spiderSurfForward);
@@ -3505,11 +4269,51 @@ namespace YellowBotMenu
                     if (!uHit)
                         uHit = Physics.SphereCast(bodyPos + curNorm * (0.35f * scale), 0.16f * scale, -curNorm, out underHit, 1.50f * scale, layers, QueryTriggerInteraction.Ignore);
 
-                    // 3) Convex edge-wrap probe when stepping over a ledge or corner
-                    if (!uHit && hasCrawlInput && !wallMatched)
+                    // 3) Convex edge-wrap probes when cresting a ledge, table rim, box, rock, or corner
+                    bool wrappedEdge = false;
+                    if (!uHit && !wallMatched)
                     {
-                        Vector3 wrapOrigin = bodyPos + desiredCrawlDir * (0.38f * scale) - curNorm * (0.55f * scale);
-                        uHit = Physics.Raycast(wrapOrigin, -desiredCrawlDir, out underHit, 1.15f * scale, layers, QueryTriggerInteraction.Ignore);
+                        Vector3 wrapDir = hasCrawlInput
+                            ? desiredCrawlDir
+                            : (spiderSurfVelocity.sqrMagnitude > 0.04f
+                                ? Vector3.ProjectOnPlane(spiderSurfVelocity, curNorm).normalized
+                                : ProjectTangent(spiderSurfForward, curNorm, surfFwdIn));
+                        if (wrapDir.sqrMagnitude > 0.001f)
+                        {
+                            // a) Multi-depth back-sweep SphereCast/Raycast
+                            float[] wrapDepths = { spHeight + 0.24f * scale, spHeight + 0.58f * scale };
+                            for (int dIdx = 0; dIdx < wrapDepths.Length && !uHit; dIdx++)
+                            {
+                                Vector3 wrapOrigin = bodyPos + wrapDir * (0.34f * scale) - curNorm * wrapDepths[dIdx];
+                                if (Physics.SphereCast(wrapOrigin, 0.14f * scale, -wrapDir, out underHit, 1.20f * scale, layers, QueryTriggerInteraction.Ignore) ||
+                                    Physics.Raycast(wrapOrigin, -wrapDir, out underHit, 1.20f * scale, layers, QueryTriggerInteraction.Ignore))
+                                {
+                                    uHit = true;
+                                    wrappedEdge = true;
+                                }
+                            }
+                            // b) Diagonal wrap-around SphereCast
+                            if (!uHit)
+                            {
+                                Vector3 diagOrigin = bodyPos + wrapDir * (0.28f * scale) - curNorm * (0.22f * scale);
+                                Vector3 diagDir = (-curNorm * 0.78f - wrapDir * 0.62f).normalized;
+                                if (Physics.SphereCast(diagOrigin, 0.14f * scale, diagDir, out underHit, 1.35f * scale, layers, QueryTriggerInteraction.Ignore))
+                                {
+                                    uHit = true;
+                                    wrappedEdge = true;
+                                }
+                            }
+                        }
+                        // c) Top-of-object downward catch
+                        if (!uHit && (curNorm.y < 0.72f || spiderSurfVelocity.y > 0.05f))
+                        {
+                            if (Physics.SphereCast(bodyPos + Vector3.up * (0.28f * scale), 0.16f * scale, Vector3.down, out underHit, spHeight + 0.80f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                                underHit.normal.y >= 0.45f)
+                            {
+                                uHit = true;
+                                wrappedEdge = true;
+                            }
+                        }
                     }
 
                     if (uHit || wallMatched)
@@ -3517,20 +4321,23 @@ namespace YellowBotMenu
                         isGrounded = true;
                         lastGroundedAt = now;
                         verticalVelocity = 0f;
-                        // Smoothly blend torso normal with under-surface + 4-foot average (never fight a wall climb)
+                        // Smoothly blend torso normal with under-surface + 4-foot average (never fight a wall climb or edge wrap)
                         if (uHit && !wallMatched)
                         {
-                            Vector3 underTargetN = HasSpiderSurfaceData
-                                ? Vector3.Slerp(underHit.normal.normalized, footAvgNorm, 0.30f).normalized
-                                : underHit.normal.normalized;
-                            Vector3 newN = Vector3.Slerp(curNorm, underTargetN, 1f - Mathf.Exp(-8.5f * dt)).normalized;
+                            Vector3 underTargetN = (wrappedEdge || !HasSpiderSurfaceData)
+                                ? underHit.normal.normalized
+                                : Vector3.Slerp(underHit.normal.normalized, footAvgNorm, 0.30f).normalized;
+                            float blendRate = wrappedEdge ? 12.5f : 8.5f;
+                            Vector3 newN = Vector3.Slerp(curNorm, underTargetN, 1f - Mathf.Exp(-blendRate * dt)).normalized;
                             Quaternion rotN = Quaternion.FromToRotation(curNorm, newN);
                             spiderSurfForward = ProjectTangent(rotN * spiderSurfForward, newN, rotN * surfFwdIn);
-                            spiderSurfVelocity = rotN * spiderSurfVelocity;
+                            spiderSurfVelocity = wrappedEdge
+                                ? Vector3.ProjectOnPlane(spiderSurfVelocity, newN)
+                                : rotN * spiderSurfVelocity;
                             curNorm = newN;
                         }
 
-                        surfFwdIn = ProjectTangent(refTf.forward.sqrMagnitude > 0.01f && Vector3.ProjectOnPlane(refTf.forward, curNorm).sqrMagnitude >= (Mathf.Abs(curNorm.y) < 0.5f ? 0.16f : 0.09f) ? refTf.forward : Vector3.up, curNorm, spiderSurfForward);
+                        surfFwdIn = ProjectTangent(Vector3.ProjectOnPlane(aimForward, curNorm).sqrMagnitude >= (Mathf.Abs(curNorm.y) < 0.5f ? 0.16f : 0.09f) ? aimForward : Vector3.up, curNorm, spiderSurfForward);
                         surfRightIn = Vector3.Cross(curNorm, surfFwdIn).normalized;
                         desiredCrawlDir = surfFwdIn * moveZ + surfRightIn * moveX;
                         bool hasDesCrawl = desiredCrawlDir.sqrMagnitude > 0.002f;
@@ -3548,7 +4355,7 @@ namespace YellowBotMenu
                             spiderFastSprintTimer = Mathf.Max(0f, spiderFastSprintTimer - dt);
                         }
                         bool brakeTriggerW = spiderSkidTimer <= 0f && spiderFastSprintTimer > 0f && !spiderStalking &&
-                                             (!hasDesCrawl || Vector3.Dot(desiredCrawlDir, spiderLastFastDir) < -0.50f || keyCtrl);
+                                             (!hasDesCrawl || Vector3.Dot(desiredCrawlDir, spiderLastFastDir) < -0.50f);
                         if (brakeTriggerW)
                         {
                             spiderSkidTimer = 0.36f;
@@ -3560,7 +4367,7 @@ namespace YellowBotMenu
 
                         if (spiderSkidTimer > 0f)
                         {
-                            if (keyShift && hasDesCrawl && Vector3.Dot(desiredCrawlDir, spiderSkidDir) > 0.5f)
+                            if (spiderStalking || (keyShift && hasDesCrawl && Vector3.Dot(desiredCrawlDir, spiderSkidDir) > 0.5f))
                             {
                                 spiderSkidTimer = 0f;
                                 spiderFootInit = false;
@@ -3634,19 +4441,44 @@ namespace YellowBotMenu
                             Vector3 snapBodyPos = underHit.point + curNorm * spHeight + moveDelta;
                             targetBodyPos = Vector3.Lerp(targetBodyPos, snapBodyPos, 1f - Mathf.Exp(-12f * dt));
                         }
-                        rb.transform.position = targetBodyPos - bodyOff;
+                        if (puppetVirtualMode) puppetWsPos = targetBodyPos;
+                        else rb.transform.position = targetBodyPos - bodyOff;
                         bodyPos = targetBodyPos;
                     }
                     else
                     {
-                        // Mid-air fallback: gravity pulls down while smoothly uprighting
+                        // Mid-air fallback (non-jump): never auto-launch upward when losing surface contact
                         isGrounded = false;
+                        if (spiderSurfVelocity.y > 0f)
+                            spiderSurfVelocity.y = 0f;
+                        if (curNorm.y < 0.60f)
+                        {
+                            float horizDamp = 1f - Mathf.Exp(-10f * dt);
+                            spiderSurfVelocity.x = Mathf.Lerp(spiderSurfVelocity.x, 0f, horizDamp);
+                            spiderSurfVelocity.z = Mathf.Lerp(spiderSurfVelocity.z, 0f, horizDamp);
+                        }
                         spiderSurfVelocity.y = Mathf.Max(-26f * scale, spiderSurfVelocity.y - 18.5f * scale * dt);
-                        verticalVelocity = spiderSurfVelocity.y;
-                        curNorm = Vector3.Slerp(curNorm, Vector3.up, 1f - Mathf.Exp(-5f * dt)).normalized;
-                        spiderSurfForward = ProjectTangent(spiderSurfForward, curNorm, fwd);
                         Vector3 nextAirBody = bodyPos + spiderSurfVelocity * dt;
-                        rb.transform.position = nextAirBody - bodyOff;
+                        if (Physics.Raycast(nextAirBody + Vector3.up * (0.35f * scale), Vector3.down, out RaycastHit dropHit, spHeight + 0.45f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                            nextAirBody.y <= dropHit.point.y + spHeight + 0.08f * scale)
+                        {
+                            Vector3 dropN = dropHit.normal.normalized;
+                            curNorm = Vector3.Slerp(curNorm, dropN, 1f - Mathf.Exp(-14f * dt)).normalized;
+                            spiderSurfForward = ProjectTangent(spiderSurfForward, curNorm, fwd);
+                            nextAirBody = dropHit.point + dropN * spHeight;
+                            spiderSurfVelocity = Vector3.ProjectOnPlane(spiderSurfVelocity, dropN);
+                            verticalVelocity = 0f;
+                            isGrounded = true;
+                            lastGroundedAt = now;
+                        }
+                        else
+                        {
+                            verticalVelocity = spiderSurfVelocity.y;
+                            curNorm = Vector3.Slerp(curNorm, Vector3.up, 1f - Mathf.Exp(-5f * dt)).normalized;
+                            spiderSurfForward = ProjectTangent(spiderSurfForward, curNorm, fwd);
+                        }
+                        if (puppetVirtualMode) puppetWsPos = nextAirBody;
+                        else rb.transform.position = nextAirBody - bodyOff;
                         bodyPos = nextAirBody;
                     }
                 }
@@ -3729,7 +4561,7 @@ namespace YellowBotMenu
                                 float alignRate = Mathf.Lerp(6.5f, 22f, closeness);
                                 Vector3 newN = Vector3.Slerp(curNorm, targetN, 1f - Mathf.Exp(-alignRate * dt)).normalized;
                                 Quaternion rotDelta = Quaternion.FromToRotation(curNorm, newN);
-                                Vector3 aimDir = hasMoveInput ? inputDir : (refTf != null && refTf.forward.sqrMagnitude > 0.01f ? refTf.forward : fwd);
+                                Vector3 aimDir = hasMoveInput ? inputDir : aimForward;
                                 Vector3 rotFwd = ProjectTangent(rotDelta * spiderSurfForward, newN, aimDir);
                                 Vector3 targetFwd = ProjectTangent(aimDir, newN, rotFwd);
                                 spiderSurfForward = Vector3.Slerp(rotFwd, targetFwd, 1f - Mathf.Exp(-alignRate * 0.7f * dt)).normalized;
@@ -3747,15 +4579,15 @@ namespace YellowBotMenu
                     }
                     else
                     {
-                        // During brief takeoff clearance window, prevent clipping through adjacent walls
-                        Vector3 horizDeltaAir = new Vector3(airDelta.x, 0f, airDelta.z);
-                        float horizDistAir = horizDeltaAir.magnitude;
-                        if (horizDistAir > 0.001f &&
-                            Physics.SphereCast(bodyPos, 0.20f * scale, horizDeltaAir / horizDistAir, out RaycastHit airWallHit, horizDistAir + 0.04f * scale, layers, QueryTriggerInteraction.Ignore))
+                        // During brief takeoff clearance window, prevent clipping through adjacent walls AND ceilings
+                        float airDistFull = airDelta.magnitude;
+                        if (airDistFull > 0.001f &&
+                            Physics.SphereCast(bodyPos, 0.20f * scale, airDelta / airDistFull, out RaycastHit airWallHit, airDistFull + 0.04f * scale, layers, QueryTriggerInteraction.Ignore) &&
+                            Vector3.Angle(airWallHit.normal, curNorm) > 35f)
                         {
-                            horizDeltaAir = Vector3.ProjectOnPlane(horizDeltaAir, airWallHit.normal);
-                            airDelta.x = horizDeltaAir.x;
-                            airDelta.z = horizDeltaAir.z;
+                            airDelta = Vector3.ProjectOnPlane(airDelta, airWallHit.normal);
+                            spiderSurfVelocity = Vector3.ProjectOnPlane(spiderSurfVelocity, airWallHit.normal);
+                            verticalVelocity = spiderSurfVelocity.y;
                             nextAirBody = bodyPos + airDelta;
                         }
                     }
@@ -3766,7 +4598,7 @@ namespace YellowBotMenu
                         float remAng = Vector3.Angle(curNorm, hitN);
                         Vector3 landN = remAng <= 14f ? hitN : Vector3.Slerp(curNorm, hitN, remAng > 40f ? 0.45f : 0.35f).normalized;
                         Quaternion landRot = Quaternion.FromToRotation(curNorm, landN);
-                        Vector3 aimFwd = hasMoveInput ? inputDir : (refTf != null && refTf.forward.sqrMagnitude > 0.01f ? refTf.forward : fwd);
+                        Vector3 aimFwd = hasMoveInput ? inputDir : aimForward;
                         Vector3 carriedFwd = ProjectTangent(landRot * spiderSurfForward, landN, aimFwd);
                         spiderSurfForward = Vector3.Slerp(carriedFwd, ProjectTangent(aimFwd, landN, carriedFwd), 0.35f).normalized;
                         curNorm = landN;
@@ -3793,7 +4625,8 @@ namespace YellowBotMenu
                         SpiderBackNormal = curNorm;
                         spiderBackForward = spiderSurfForward;
                     }
-                    rb.transform.position = nextAirBody - bodyOff;
+                    if (puppetVirtualMode) puppetWsPos = nextAirBody;
+                    else rb.transform.position = nextAirBody - bodyOff;
                     bodyPos = nextAirBody;
                 }
 
@@ -3829,16 +4662,20 @@ namespace YellowBotMenu
                 CurrentBodyRollDeg = Mathf.Lerp(CurrentBodyRollDeg, skidBlendW > 0.05f ? 0f : (Mathf.Sin(walkPhase * Mathf.PI * 2f) * (spiderStalking ? 2.5f : 5.0f) * spAmp + crabLeanW), 1f - Mathf.Exp(-12f * dt));
                 CurrentAnimState = WalkSimAnimState.Spider;
 
-                rb.linearVelocity = Vector3.zero;
-                Vector3 spiderOriginNow = IsPuppetRideActive ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
+                if (!puppetVirtualMode) RecordWalkSimRbPos(rb);
+                Vector3 spiderOriginNow = (IsPuppetRideActive || puppetVirtualMode) ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
                 float topGapNow = Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f) * scale;
+                bool spiderAirAnimW = !isGrounded && (spiderWaitForNormalGround || now < spiderDetachUntil || (now - lastGroundedAt) > 0.15f);
                 UpdateSpiderSurfaceFrameAndFeet(spiderOriginNow, curNorm, spiderSurfForward, CurrentBodyPitchDeg, CurrentBodyRollDeg,
-                    walkPhase + spiderTurnStepPhase, spAmp, topGapNow, scale, layers, dt, isAirborne: !isGrounded, isStalking: spiderStalking, stalkBlend: spiderStalkBlend, skidBlend: skidBlendW, skidDir: spiderSkidDir, chargeCoil: spiderChargeCoil);
+                    walkPhase + spiderTurnStepPhase, spAmp, topGapNow, scale, layers, dt, isAirborne: spiderAirAnimW, isStalking: spiderStalking, stalkBlend: spiderStalkBlend, skidBlend: skidBlendW, skidDir: spiderSkidDir, chargeCoil: spiderChargeCoil);
 
-                if (usingBotLegs)
-                    AnimateUpperArmsForBotLegs(refTf, spiderSurfForward, Vector3.Cross(curNorm, spiderSurfForward).normalized, scale, spMoving, keyShift, false, dt, now);
-                else
-                    AnimateFeet(refTf, spiderSurfForward, Vector3.Cross(curNorm, spiderSurfForward).normalized, layers, scale, hasCrawlInput, keyShift, false, dt, now);
+                if (!puppetVirtualMode)
+                {
+                    if (usingBotLegs)
+                        AnimateUpperArmsForBotLegs(refTf, spiderSurfForward, Vector3.Cross(curNorm, spiderSurfForward).normalized, scale, spMoving, keyShift, false, dt, now);
+                    else
+                        AnimateFeet(refTf, spiderSurfForward, Vector3.Cross(curNorm, spiderSurfForward).normalized, layers, scale, hasCrawlInput, keyShift, false, dt, now);
+                }
                 return;
             }
 
@@ -3867,6 +4704,17 @@ namespace YellowBotMenu
                              ((!hasMoveInput && !isSliding) || Vector3.Dot(horizVelocity, horizDeltaVel) < -0.35f);
             prevHorizVelocity = horizVelocity;
 
+            bool birdFlapping = isBirdMode && !isFlying && jumpHeld && !suppressKeyboard;
+            if (isBirdMode && !isFlying)
+            {
+                birdFlapPhase = (birdFlapPhase + dt * (birdFlapping ? 4.2f : (!isGrounded ? 2.8f : 2.2f))) % 1f;
+                if (birdFlapping)
+                {
+                    verticalVelocity = Mathf.Lerp(verticalVelocity, 5.4f * scale, 1f - Mathf.Exp(-10f * dt));
+                    isGrounded = false;
+                    jumpLockoutUntil = now + 0.10f;
+                }
+            }
             bool moving = hasMoveInput || horizSpeed > 0.20f * scale;
             bool sprinting = keyShift && hasMoveInput && !crouching && !isSliding && !isFlying;
             idleBreathPhase = (idleBreathPhase + dt * 1.4f) % (Mathf.PI * 2f);
@@ -3877,23 +4725,50 @@ namespace YellowBotMenu
                 float speedRatio = Mathf.Clamp(horizSpeed / Mathf.Max(0.2f, 4.8f * speedMult * scale), 0f, 2.2f);
                 activeCycleSpeed = isSpiderMode
                     ? Mathf.Clamp(1.5f + speedRatio * 2.1f, 1.5f, 5.2f)
-                    : (usingBotLegs
-                        ? Mathf.Clamp(0.65f + speedRatio * 1.05f, 0.65f, 2.55f)
-                        : Mathf.Clamp(horizSpeed / Mathf.Max(0.4f, strideRef * 1.45f), 0.65f, 3.8f));
+                    : (isSnakeMode
+                        ? Mathf.Clamp(1.8f + speedRatio * 2.4f, 1.8f, 4.8f)
+                        : (isDogMode
+                            ? Mathf.Clamp(1.5f + speedRatio * 2.6f, 1.5f, 4.6f)
+                            : (isBirdMode
+                                ? Mathf.Clamp(1.6f + speedRatio * 1.8f, 1.6f, 3.8f)
+                                : (useBotLegHeights
+                                    ? Mathf.Clamp(0.65f + speedRatio * 1.05f, 0.65f, 2.55f)
+                                    : Mathf.Clamp(horizSpeed / Mathf.Max(0.4f, strideRef * 1.45f), 0.65f, 3.8f)))));
                 // Always keep walkPhase advancing forward [0, 1) so stance/swing lift timing stays upright;
                 // actual backup reversal & lateral strafing apply via CurrentMoveDirX/Z in the stride evaluator!
                 walkPhase = (walkPhase + activeCycleSpeed * dt) % 1f;
             }
             CurrentWalkCycleSpeed = activeCycleSpeed;
-            CurrentWalkPhase = walkPhase;
+            CurrentWalkPhase = isBirdMode ? birdFlapPhase : walkPhase;
             CurrentHorizSpeedNorm = Mathf.Clamp(horizSpeed / Mathf.Max(0.1f, 8.8f * speedMult * scale), 0f, 1.5f);
 
+            // Apply creature mode posture (pitch/roll) smoothly
+            if (isSnakeMode && !isFlying)
+            {
+                CurrentBodyPitchDeg = Mathf.Lerp(CurrentBodyPitchDeg, 86f, 1f - Mathf.Exp(-14f * dt));
+                CurrentBodyRollDeg = Mathf.Sin(walkPhase * Mathf.PI * 2f) * (moving ? 8f : 2.5f);
+            }
+            else if (isDogMode && !isFlying)
+            {
+                float dogPitch = 82f + (sprinting && moving ? Mathf.Sin(walkPhase * Mathf.PI * 2f) * 8f : 0f);
+                CurrentBodyPitchDeg = Mathf.Lerp(CurrentBodyPitchDeg, dogPitch, 1f - Mathf.Exp(-14f * dt));
+                CurrentBodyRollDeg = Mathf.Sin(walkPhase * Mathf.PI * 2f) * (moving ? 4f : 0f);
+            }
+            else if (isBirdMode && !isFlying)
+            {
+                float birdTargetPitch = !isGrounded ? 86f : 84f;
+                CurrentBodyPitchDeg = Mathf.Lerp(CurrentBodyPitchDeg, birdTargetPitch, 1f - Mathf.Exp(-10f * dt));
+                float birdBank = Mathf.Clamp(-CurrentMoveDirX * (!isGrounded ? 22f : 6f), -24f, 24f);
+                CurrentBodyRollDeg = Mathf.Lerp(CurrentBodyRollDeg, birdBank, 1f - Mathf.Exp(-10f * dt));
+            }
+
             // Zero physics velocity so Gorilla Tag gravity/forces never fight us
-            rb.linearVelocity = Vector3.zero;
+            if (!puppetVirtualMode)
+                rb.linearVelocity = Vector3.zero;
 
             // Wall-aware horizontal move (SphereCast)
-            Vector3 curPos = rb.transform.position;
-            Vector3 horizDelta = horizVelocity * dt;
+            Vector3 curPos = puppetVirtualMode ? puppetWsPos : rb.transform.position;
+            Vector3 horizDelta = (isBirdMode && !isGrounded && !isFlying) ? (horizVelocity * (1.30f * dt)) : (horizVelocity * dt);
             float horizDist = horizDelta.magnitude;
             if (horizDist > 0.0005f)
             {
@@ -3917,8 +4792,13 @@ namespace YellowBotMenu
                 : 0f;
 
             float skidBlendNow = Mathf.Clamp01(spiderSkidTimer / 0.36f);
-            float spiderHeight = Mathf.Lerp(standHeight, (Mathf.Lerp(0.54f, 0.37f, spiderStalkBlend) - 0.11f * skidBlendNow - 0.20f * spiderChargeCoil) * scale, spEaseNow);
-            float targetHeight = (spiderActive ? spiderHeight : (isLyingDown ? lieHeight : (isSitting ? sitHeight : (isSliding ? slideHeight : (crouching ? crouchHeight : standHeight))))) - squashDip + bobY;
+            float spiderHeight = Mathf.Lerp(standHeight, (Mathf.Lerp(0.54f, 0.43f, spiderStalkBlend) - 0.11f * skidBlendNow - 0.20f * spiderChargeCoil) * scale, spEaseNow);
+            float creatureHeight = isSnakeMode
+                ? (0.16f * scale)
+                : (isDogMode
+                    ? ((0.76f + (sprinting && moving ? Mathf.Abs(Mathf.Sin(walkPhase * Mathf.PI * 2f)) * 0.06f : 0f)) * scale)
+                    : (0.72f * scale));
+            float targetHeight = (spiderActive ? spiderHeight : ((isSnakeMode || isDogMode || isBirdMode) ? creatureHeight : (isLyingDown ? lieHeight : (isSitting ? sitHeight : (isSliding ? slideHeight : (crouching ? crouchHeight : standHeight)))))) - squashDip + bobY;
             currentHeightOffset = Mathf.Lerp(currentHeightOffset, targetHeight, 1f - Mathf.Exp(-14f * dt));
 
             bool wasGrounded = isGrounded;
@@ -3940,7 +4820,10 @@ namespace YellowBotMenu
             else
             {
                 isGrounded = false;
-                verticalVelocity = Mathf.Max(-26f * scale, verticalVelocity - 18.5f * scale * dt);
+                if (isBirdMode && !birdFlapping)
+                    verticalVelocity = Mathf.Max((keyCtrl ? -10f : -2.6f) * scale, verticalVelocity - (keyCtrl ? 16f : 4.2f) * scale * dt);
+                else if (!birdFlapping)
+                    verticalVelocity = Mathf.Max(-26f * scale, verticalVelocity - 18.5f * scale * dt);
                 nextPos.y += verticalVelocity * dt;
                 // Catch floor landing
                 if (hitGround && now >= jumpLockoutUntil && verticalVelocity < 0f)
@@ -3961,7 +4844,15 @@ namespace YellowBotMenu
                 if (FootstepSfxEnabled) PlayLocalFootTap(false, 0.26f);
             }
 
-            rb.transform.position = nextPos;
+            if (puppetVirtualMode)
+            {
+                puppetWsPos = nextPos;
+            }
+            else
+            {
+                rb.transform.position = nextPos;
+                RecordWalkSimRbPos(rb);
+            }
 
             // Update public animation state for both Mode 120 bot legs and solo leg mode
             if (isFlipping)
@@ -3970,6 +4861,12 @@ namespace YellowBotMenu
                 CurrentAnimState = WalkSimAnimState.LieDown;
             else if (spiderActive)
                 CurrentAnimState = WalkSimAnimState.Spider;
+            else if (isSnakeMode)
+                CurrentAnimState = WalkSimAnimState.Snake;
+            else if (isDogMode)
+                CurrentAnimState = WalkSimAnimState.Dog;
+            else if (isBirdMode)
+                CurrentAnimState = WalkSimAnimState.Bird;
             else if (isSitting)
                 CurrentAnimState = WalkSimAnimState.Sit;
             else if (isSliding)
@@ -3991,22 +4888,30 @@ namespace YellowBotMenu
 
             if (CurrentAnimState == WalkSimAnimState.Spider && !isFlying)
             {
-                Vector3 spiderOriginNow = IsPuppetRideActive ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
+                Vector3 spiderOriginNow = (IsPuppetRideActive || puppetVirtualMode) ? bodyPos : (VRRig.LocalRig != null ? VRRig.LocalRig.transform.position : bodyPos);
                 float topGapNow = Mathf.Clamp(LegTorsoGap, 0.24f, 0.52f) * scale;
                 float spAmpNow = moving ? Mathf.Clamp(CurrentHorizSpeedNorm * 1.15f, 0.35f, 1.25f) : 0f;
+                bool spiderAirAnimF = !isGrounded && (now < jumpLockoutUntil || verticalVelocity > 0.5f * scale || (now - lastGroundedAt) > 0.15f);
                 UpdateSpiderSurfaceFrameAndFeet(spiderOriginNow, Vector3.up, fwd, CurrentBodyPitchDeg, CurrentBodyRollDeg,
-                    walkPhase + spiderTurnStepPhase, spAmpNow, topGapNow, scale, layers, dt, isAirborne: !isGrounded, isStalking: spiderStalking, stalkBlend: spiderStalkBlend, skidBlend: skidBlendNow, skidDir: spiderSkidDir, chargeCoil: spiderChargeCoil);
+                    walkPhase + spiderTurnStepPhase, spAmpNow, topGapNow, scale, layers, dt, isAirborne: spiderAirAnimF, isStalking: spiderStalking, stalkBlend: spiderStalkBlend, skidBlend: skidBlendNow, skidDir: spiderSkidDir, chargeCoil: spiderChargeCoil);
+            }
+            else if (HasSpiderSurfaceData)
+            {
+                ResetSpiderSurfaceState();
             }
 
-            if (usingBotLegs)
+            if (!puppetVirtualMode)
             {
-                // Real arms stay on top while Mode 120 bot animates legs beneath
-                AnimateUpperArmsForBotLegs(refTf, fwd, right, scale, moving, sprinting, crouching, dt, now);
-            }
-            else
-            {
-                // Solo Legs Not Arms mode: drive networked bipedal feet on floor
-                AnimateFeet(refTf, fwd, right, layers, scale, hasMoveInput, sprinting, crouching, dt, now);
+                if (usingBotLegs)
+                {
+                    // Real arms stay on top while Mode 120 bot animates legs beneath
+                    AnimateUpperArmsForBotLegs(refTf, fwd, right, scale, moving, sprinting, crouching, dt, now);
+                }
+                else
+                {
+                    // Solo Legs Not Arms mode: drive networked bipedal feet on floor
+                    AnimateFeet(refTf, fwd, right, layers, scale, hasMoveInput, sprinting, crouching, dt, now);
+                }
             }
         }
 
@@ -4149,6 +5054,39 @@ namespace YellowBotMenu
                             float targetY = Mathf.Lerp(origin.y - 0.46f * scale, floorY + (0.04f + sl) * scale, sBlend);
                             desired = new Vector3(rawTarget.x, targetY, rawTarget.z);
                             fingerDir = (fwd * 0.82f + right * (sideSign * 0.45f) + Vector3.down * 0.25f).normalized;
+                            palmDir = Vector3.down;
+                            break;
+                        }
+                    case WalkSimAnimState.Snake:
+                        {
+                            float w = Mathf.Sin(phaseRad) * (moving ? 0.025f : 0.01f);
+                            desired = origin + (-fwd * 0.64f + right * (sideSign * (0.06f + w)) + Vector3.down * 0.12f) * scale;
+                            fingerDir = (-fwd * 0.90f + Vector3.down * 0.35f).normalized;
+                            palmDir = inwardPalm;
+                            break;
+                        }
+                    case WalkSimAnimState.Dog:
+                        {
+                            float floorY = hasWalkSimGroundY ? lastWalkSimGroundY : (origin.y - 0.76f * scale);
+                            bool gallop = sprint && moving;
+                            float legPhase = gallop ? walkPhase : (walkPhase + (limb.Left ? 0f : 0.50f));
+                            float sw = Mathf.Sin(legPhase * Mathf.PI * 2f) * (moving ? (gallop ? 0.24f : 0.18f) : 0f);
+                            float lift = Mathf.Max(0f, Mathf.Cos(legPhase * Mathf.PI * 2f)) * (moving ? (gallop ? 0.14f : 0.09f) : 0f);
+                            Vector3 raw = origin + right * (sideSign * 0.20f * scale) + fwd * ((0.22f + sw) * scale);
+                            desired = new Vector3(raw.x, floorY + (0.05f + lift) * scale, raw.z);
+                            fingerDir = (fwd * 0.92f + Vector3.down * 0.25f).normalized;
+                            palmDir = Vector3.down;
+                            break;
+                        }
+                    case WalkSimAnimState.Bird:
+                        {
+                            float wingLen = 0.86f * scale;
+                            float flapAng = Mathf.Sin(birdFlapPhase * Mathf.PI * 2f) * (isGrounded ? 0.95f : 1.12f);
+                            float wingOut = Mathf.Cos(flapAng) * wingLen;
+                            float wingUp = Mathf.Sin(flapAng) * wingLen;
+                            float wingFwd = (-0.06f - Mathf.Cos(birdFlapPhase * Mathf.PI * 2f) * 0.14f) * scale;
+                            desired = origin + right * (sideSign * wingOut) + Vector3.up * wingUp + fwd * wingFwd;
+                            fingerDir = (right * (sideSign * Mathf.Cos(flapAng)) + Vector3.up * Mathf.Sin(flapAng) - fwd * 0.25f).normalized;
                             palmDir = Vector3.down;
                             break;
                         }
@@ -4325,7 +5263,11 @@ namespace YellowBotMenu
                         break;
                 }
 
-                if (!limb.Left && usingBotLegs && !isTwoHandGesture && CurrentAnimState != WalkSimAnimState.Spider)
+                if (!limb.Left && usingBotLegs && !isTwoHandGesture &&
+                    CurrentAnimState != WalkSimAnimState.Spider &&
+                    CurrentAnimState != WalkSimAnimState.Snake &&
+                    CurrentAnimState != WalkSimAnimState.Dog &&
+                    CurrentAnimState != WalkSimAnimState.Bird)
                 {
                     // Lock right hand strictly to a relaxed natural pose across held states
                     // so rightHandHoldsPlayer (holdOff) stays rock-solid constant on all remote clients.
@@ -4390,6 +5332,59 @@ namespace YellowBotMenu
             }
 
             // Slide pose: lead leg extended far forward skimming floor, trail leg tucked back & outward
+            if (isSnakeMode)
+            {
+                float wave = Mathf.Sin(walkPhase * Mathf.PI * 2f - 2.2f) * 0.22f * scale;
+                for (int i = 0; i < limbs.Length; i++)
+                {
+                    WalkLimb limb = limbs[i];
+                    float side = limb.Left ? -1f : 1f;
+                    Vector3 desired = headRef.position - fwd * (0.95f * scale) + right * (side * 0.05f * scale + wave) + Vector3.down * (0.14f * scale);
+                    limb.Position = limb.Placed ? Vector3.Lerp(limb.Position, desired, 1f - Mathf.Exp(-18f * dt)) : desired;
+                    limb.Placed = true;
+                    limb.Planted = false;
+                    ApplyFootTransform(limb, limb.Position, -fwd, Vector3.up);
+                }
+                walkWasMoving = hasMoveInput || horizVelocity.magnitude > 0.2f * scale;
+                return;
+            }
+            if (isDogMode)
+            {
+                bool dMoving = hasMoveInput || horizVelocity.magnitude > 0.2f * scale;
+                bool gallop = sprint && dMoving;
+                for (int i = 0; i < limbs.Length; i++)
+                {
+                    WalkLimb limb = limbs[i];
+                    float side = limb.Left ? -1f : 1f;
+                    float legPhase = gallop ? (walkPhase + 0.42f) : (walkPhase + (limb.Left ? 0.50f : 0f));
+                    float sw = Mathf.Sin(legPhase * Mathf.PI * 2f) * (dMoving ? (gallop ? 0.26f : 0.20f) : 0f);
+                    float lift = Mathf.Max(0f, Mathf.Cos(legPhase * Mathf.PI * 2f)) * (dMoving ? (gallop ? 0.16f : 0.10f) : 0f);
+                    Vector3 targetWorld = headRef.position - fwd * ((0.52f - sw) * scale) + right * (side * 0.17f * scale) + Vector3.down * (0.48f * scale);
+                    var floor = RaycastFootFloor(targetWorld, limb, layers, scale);
+                    Vector3 desired = new Vector3(floor.point.x, floor.point.y + (0.05f + lift) * scale, floor.point.z);
+                    limb.Position = limb.Placed ? Vector3.Lerp(limb.Position, desired, 1f - Mathf.Exp(-20f * dt)) : desired;
+                    limb.Placed = true;
+                    limb.Planted = false;
+                    ApplyFootTransform(limb, limb.Position, fwd, floor.normal);
+                }
+                walkWasMoving = dMoving;
+                return;
+            }
+            if (isBirdMode && !isGrounded)
+            {
+                for (int i = 0; i < limbs.Length; i++)
+                {
+                    WalkLimb limb = limbs[i];
+                    float side = limb.Left ? -1f : 1f;
+                    Vector3 desired = headRef.position - fwd * (0.46f * scale) + right * (side * 0.11f * scale) + Vector3.down * (0.34f * scale);
+                    limb.Position = limb.Placed ? Vector3.Lerp(limb.Position, desired, 1f - Mathf.Exp(-14f * dt)) : desired;
+                    limb.Placed = true;
+                    limb.Planted = false;
+                    ApplyFootTransform(limb, limb.Position, -fwd, Vector3.up);
+                }
+                walkWasMoving = true;
+                return;
+            }
             if (isSpiderMode)
             {
                 if (HasSpiderSurfaceData)
@@ -4436,6 +5431,22 @@ namespace YellowBotMenu
                     ApplyFootTransform(limb, limb.Position, toeFwd, floor.normal);
                 }
                 walkWasMoving = spMoving;
+                return;
+            }
+            if (QuestFullBodyTracker.IsTrackingActive && !isSliding && !isSitting && !isLyingDown)
+            {
+                for (int i = 0; i < limbs.Length; i++)
+                {
+                    WalkLimb limb = limbs[i];
+                    Vector3 desired = limb.Left ? QuestFullBodyTracker.WorldLeftFootPos : QuestFullBodyTracker.WorldRightFootPos;
+                    Vector3 toeFwd = limb.Left ? QuestFullBodyTracker.WorldLeftFootFwd : QuestFullBodyTracker.WorldRightFootFwd;
+                    Vector3 footUp = limb.Left ? QuestFullBodyTracker.WorldLeftFootUp : QuestFullBodyTracker.WorldRightFootUp;
+                    limb.Position = limb.Placed ? Vector3.Lerp(limb.Position, desired, 1f - Mathf.Exp(-26f * dt)) : desired;
+                    limb.Placed = true;
+                    limb.Planted = false;
+                    ApplyFootTransform(limb, limb.Position, toeFwd, footUp);
+                }
+                walkWasMoving = hasMoveInput || horizVelocity.magnitude > 0.25f * scale;
                 return;
             }
             if (isSliding)
@@ -4646,6 +5657,7 @@ namespace YellowBotMenu
 
         private static void ApplyHandPose(WalkLimb limb, Vector3 pos, Vector3 fingerDir, Vector3 palmDir)
         {
+            if (QuestFullBodyTracker.Enabled) return;
             Transform ctrl = GetHandControllerTransform(limb.Left);
             if (ctrl == null) return;
             ctrl.position = pos;
@@ -4666,6 +5678,7 @@ namespace YellowBotMenu
 
         private static void ApplyFootTransform(WalkLimb limb, Vector3 pos, Vector3 forward, Vector3 up)
         {
+            if (QuestFullBodyTracker.Enabled) return;
             Transform ctrl = GetHandControllerTransform(limb.Left);
             if (ctrl == null) return;
             ctrl.position = pos;
@@ -5238,6 +6251,34 @@ namespace YellowBotMenu
             // Local +Y = world DOWN, Local +Z = world FORWARD.
             Quaternion flipZ = Quaternion.Euler(0f, 0f, 180f);
 
+            if (QuestFullBodyTracker.IsTrackingActive && animState != WalkSimAnimState.Spider)
+            {
+                // Keep lower body rigidly welded to upper body (matches BotFormations.ApplyFullBodyLegs bit-for-bit);
+                // FBT height calibration only scales foot/knee tracking relative to legPos.
+                legPos = userPos + localRig.transform.rotation * new Vector3(0f, -topGap, fwdBias);
+                legBodyRot = Quaternion.Normalize(Quaternion.Normalize(localRig.transform.rotation) * flipZ);
+                Quaternion invLegRotFbt = Quaternion.Inverse(legBodyRot);
+                Vector3 lFootWorld = legPos + (QuestFullBodyTracker.WorldLeftFootPos - QuestFullBodyTracker.WorldHipPos);
+                Vector3 rFootWorld = legPos + (QuestFullBodyTracker.WorldRightFootPos - QuestFullBodyTracker.WorldHipPos);
+                // Under Rz(180°), bot.rightHand (legBotRPos) is world Left Foot; bot.leftHand (legBotLPos) is world Right Foot.
+                legBotRPos = Vector3.ClampMagnitude(invLegRotFbt * (lFootWorld - legPos) / rigSc, 0.96f);
+                legBotLPos = Vector3.ClampMagnitude(invLegRotFbt * (rFootWorld - legPos) / rigSc, 0.96f);
+                Vector3 lUp = QuestFullBodyTracker.WorldLeftFootUp.sqrMagnitude > 1e-4f ? QuestFullBodyTracker.WorldLeftFootUp.normalized : Vector3.up;
+                Vector3 rUp = QuestFullBodyTracker.WorldRightFootUp.sqrMagnitude > 1e-4f ? QuestFullBodyTracker.WorldRightFootUp.normalized : Vector3.up;
+                Vector3 lFwdRaw = Vector3.ProjectOnPlane(QuestFullBodyTracker.WorldLeftFootFwd, lUp);
+                Vector3 rFwdRaw = Vector3.ProjectOnPlane(QuestFullBodyTracker.WorldRightFootFwd, rUp);
+                Vector3 lFwd = lFwdRaw.sqrMagnitude > 1e-4f ? lFwdRaw.normalized : fwd;
+                Vector3 rFwd = rFwdRaw.sqrMagnitude > 1e-4f ? rFwdRaw.normalized : fwd;
+                Vector3 lRightRaw = Vector3.Cross(lUp, lFwd);
+                Vector3 rRightRaw = Vector3.Cross(rUp, rFwd);
+                Vector3 lRight = lRightRaw.sqrMagnitude > 1e-4f ? lRightRaw.normalized : right;
+                Vector3 rRight = rRightRaw.sqrMagnitude > 1e-4f ? rRightRaw.normalized : right;
+                legBotRRot = ComputeHandLocalRotFromWorld(legBodyRot, lFwd, lRight, false, lFwd, -lUp);
+                legBotLRot = ComputeHandLocalRotFromWorld(legBodyRot, rFwd, rRight, true, rFwd, -rUp);
+                legHeadRot = Quaternion.Euler(LegHeadRotX, LegHeadRotY, LegHeadRotZ);
+                return true;
+            }
+
             if (animState > 0)
             {
                 float predPhase = (leadTimeSec > 0.001f && CurrentWalkCycleSpeed > 0.001f)
@@ -5651,7 +6692,7 @@ namespace YellowBotMenu
 
         internal static bool TryApplyParkedGroundPose(VRRig rig)
         {
-            if (rig == null || !hasPuppetParkedPose) return false;
+            if (rig == null || !hasPuppetParkedPose || !PhotonNetwork.InRoom || puppetParkedPos.sqrMagnitude < 1.0f) return false;
             try
             {
                 rig.transform.SetPositionAndRotation(puppetParkedPos, puppetParkedRot);
@@ -5667,13 +6708,7 @@ namespace YellowBotMenu
                 }
                 if (rig.head != null && rig.head.rigTarget != null)
                 {
-                    Vector3 pilotPos = GetPuppetPilotPosition();
-                    Vector3 lookDir = pilotPos - (puppetParkedPos + Vector3.up * 0.25f);
-                    if (lookDir.sqrMagnitude > 0.04f)
-                    {
-                        Quaternion targetHeadRot = Quaternion.LookRotation(lookDir.normalized, Vector3.up);
-                        rig.head.rigTarget.rotation = Quaternion.Slerp(rig.head.rigTarget.rotation, targetHeadRot, 0.25f);
-                    }
+                    rig.head.rigTarget.rotation = puppetParkedRot;
                 }
                 return true;
             }
@@ -5729,7 +6764,7 @@ namespace YellowBotMenu
         [HarmonyPostfix]
         private static void Postfix(ref JobHandle ___jobXformHandle)
         {
-            if (!BananaLegsWalkSim.IsAnyLegsActive || BananaLegsWalkSim.BotLegsModeRequested || InProcessPhotonBot.IsJoined) return;
+            if (!BananaLegsWalkSim.IsAnyLegsActive || BananaLegsWalkSim.BotLegsModeRequested || InProcessPhotonBot.IsJoined || QuestFullBodyTracker.IsTrackingActive) return;
             try
             {
                 ___jobXformHandle.Complete();
@@ -5768,6 +6803,17 @@ namespace YellowBotMenu
                     if (!XRSettings.isDeviceActive && BananaLegsWalkSim.LocalHeadDirtyByEmote)
                         BananaLegsWalkSim.ResetLocalHeadRigRotation();
                 }
+                if (!BananaEmoteWheel.IsLocalSoloEmoteActive &&
+                    QuestFullBodyTracker.IsTrackingActive &&
+                    !BananaLegsWalkSim.IsPuppetWalkSimActive &&
+                    BananaLegsWalkSim.CurrentAnimState != BananaLegsWalkSim.WalkSimAnimState.Spider)
+                {
+                    try { QuestFullBodyTracker.ApplyUpperBodyToLocalRig(__instance); } catch { }
+                }
+                else
+                {
+                    try { QuestFullBodyTracker.RestoreLocalRigIkIfNeeded(__instance); } catch { }
+                }
                 if (BananaLegsWalkSim.WalkSimLegsEnabled)
                 {
                     if (BananaLegsWalkSim.HasSpiderSurfaceData && BananaLegsWalkSim.CurrentAnimState == BananaLegsWalkSim.WalkSimAnimState.Spider)
@@ -5804,13 +6850,17 @@ namespace YellowBotMenu
                     }
                 }
             }
-            if (BananaLegsWalkSim.IsPuppetRideActive && BananaLegsWalkSim.TryApplyParkedGroundPose(__instance))
+            if (BananaLegsWalkSim.ShouldParkLocalRigForPuppet)
             {
-                if (!InProcessPhotonBot.IsActive)
+                BananaLegsWalkSim.CaptureLivePuppetPoseFromRig(__instance);
+                if (BananaLegsWalkSim.TryApplyParkedGroundPose(__instance))
                 {
-                    try { BananaLegsWalkSim.ActiveBridge?.PushLegStatePostTick(); } catch { }
+                    if (!InProcessPhotonBot.IsActive)
+                    {
+                        try { BananaLegsWalkSim.ActiveBridge?.PushLegStatePostTick(); } catch { }
+                    }
+                    return;
                 }
-                return;
             }
             if (!InProcessPhotonBot.IsActive)
             {
@@ -5826,6 +6876,21 @@ namespace YellowBotMenu
         private static void Prefix(VRRig __instance)
         {
             if (__instance == null || __instance != VRRig.LocalRig) return;
+            if (BananaLegsWalkSim.ShouldParkLocalRigForPuppet)
+            {
+                try { BananaLegsWalkSim.TryApplyParkedGroundPose(__instance); } catch { }
+            }
+            else if (!BananaLegsWalkSim.HasLocalEmoteRigRot &&
+                !BananaEmoteWheel.IsLocalSoloEmoteActive &&
+                QuestFullBodyTracker.IsTrackingActive &&
+                BananaLegsWalkSim.CurrentAnimState != BananaLegsWalkSim.WalkSimAnimState.Spider)
+            {
+                try { QuestFullBodyTracker.ApplyUpperBodyToLocalRig(__instance); } catch { }
+            }
+            else
+            {
+                try { QuestFullBodyTracker.RestoreLocalRigIkIfNeeded(__instance); } catch { }
+            }
             if (!InProcessPhotonBot.IsActive)
             {
                 try { BananaLegsWalkSim.ActiveBridge?.PushLegStatePostTick(networkSyncTick: true); } catch { }

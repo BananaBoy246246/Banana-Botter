@@ -10,6 +10,7 @@
     <RootNamespace>BotEngine</RootNamespace>
     <InvariantGlobalization>false</InvariantGlobalization>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <BundleSingleFileAssets Condition="'$(BundleSingleFileAssets)' == '' and '$(PublishSingleFile)' == 'true'">true</BundleSingleFileAssets>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="AssetsTools.NET" Version="3.0.0" />
@@ -32,6 +33,12 @@
     <EmbeddedResource Include="EmbeddedEmotes\tetowiggle.fsb" LogicalName="BotEngine.EmbeddedEmotes.tetowiggle.fsb" Condition="Exists('EmbeddedEmotes\tetowiggle.fsb')" />
     <EmbeddedResource Include="EmbeddedEmotes\birdbrain.baked" LogicalName="BotEngine.EmbeddedEmotes.birdbrain.baked" Condition="Exists('EmbeddedEmotes\birdbrain.baked')" />
     <EmbeddedResource Include="EmbeddedEmotes\birdbrain.ogg" LogicalName="BotEngine.EmbeddedEmotes.birdbrain.ogg" Condition="Exists('EmbeddedEmotes\birdbrain.ogg')" />
+    <EmbeddedResource Include="EmbeddedEmotes\travis_concert.baked" LogicalName="BotEngine.EmbeddedEmotes.travis_concert.baked" Condition="Exists('EmbeddedEmotes\travis_concert.baked')" />
+    <EmbeddedResource Include="EmbeddedEmotes\travis_concert.fsb" LogicalName="BotEngine.EmbeddedEmotes.travis_concert.fsb" Condition="Exists('EmbeddedEmotes\travis_concert.fsb')" />
+    <EmbeddedResource Include="EmbeddedEmotes\juicewrld_concert.baked" LogicalName="BotEngine.EmbeddedEmotes.juicewrld_concert.baked" Condition="Exists('EmbeddedEmotes\juicewrld_concert.baked')" />
+    <EmbeddedResource Include="EmbeddedEmotes\juicewrld_concert.fsb" LogicalName="BotEngine.EmbeddedEmotes.juicewrld_concert.fsb" Condition="Exists('EmbeddedEmotes\juicewrld_concert.fsb')" />
+    <EmbeddedResource Include="EmbeddedEmotes\carti_concert.baked" LogicalName="BotEngine.EmbeddedEmotes.carti_concert.baked" Condition="Exists('EmbeddedEmotes\carti_concert.baked')" />
+    <EmbeddedResource Include="EmbeddedEmotes\carti_concert.fsb" LogicalName="BotEngine.EmbeddedEmotes.carti_concert.fsb" Condition="Exists('EmbeddedEmotes\carti_concert.fsb')" />
   </ItemGroup>
   <ItemGroup Condition="'$(BundleSingleFileAssets)' == 'true'">
     <Content Include="..\..\BotEngine\fn" Link="fn" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="false" Condition="Exists('..\..\BotEngine\fn')" />
@@ -39,5 +46,8 @@
     <Content Include="..\..\BotEngine\colossalemotes" Link="colossalemotes" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="false" Condition="Exists('..\..\BotEngine\colossalemotes')" />
     <Content Include="..\..\BotEngine\Sounds\**\*.mp3" Link="Sounds\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="false" Condition="Exists('..\..\BotEngine\Sounds')" />
   </ItemGroup>
+  <Target Name="HeavyObfuscateEngine" AfterTargets="CoreCompile" Condition="'$(ObfuscateBuild)' == 'true'">
+    <Exec Command="dotnet &quot;$(MSBuildThisFileDirectory)..\..\Obfuscator\bin\Release\net8.0\HeavyObfuscator.dll&quot; --mode engine --in &quot;$(IntermediateOutputPath)$(TargetName)$(TargetExt)&quot; --out &quot;$(IntermediateOutputPath)$(TargetName)$(TargetExt)&quot; $(ObfuscateExtraArgs)" />
+  </Target>
 </Project>
 

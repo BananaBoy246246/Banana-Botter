@@ -749,6 +749,23 @@ namespace YellowBotMenu
             christmasStarTf = null;
             if (christmasTreeRoot != null)
             {
+                try
+                {
+                    var mfs = christmasTreeRoot.GetComponentsInChildren<MeshFilter>(true);
+                    for (int i = 0; i < mfs.Length; i++)
+                    {
+                        var mf = mfs[i];
+                        if (mf != null && mf.sharedMesh != null && mf.sharedMesh.name.StartsWith("BananaCone", StringComparison.Ordinal))
+                            Destroy(mf.sharedMesh);
+                    }
+                    var rnds = christmasTreeRoot.GetComponentsInChildren<Renderer>(true);
+                    for (int i = 0; i < rnds.Length; i++)
+                    {
+                        if (rnds[i] != null && rnds[i].material != null)
+                            Destroy(rnds[i].material);
+                    }
+                }
+                catch { }
                 StopAndMuteHierarchyAudio(christmasTreeRoot);
                 Destroy(christmasTreeRoot);
                 christmasTreeRoot = null;

@@ -85,6 +85,7 @@ namespace YellowBotMenu
         }
 
         private static readonly Dictionary<int, AppliedInstance> activeInstances = new Dictionary<int, AppliedInstance>();
+        private static readonly Dictionary<int, int> actorApplyGen = new Dictionary<int, int>();
         private static readonly Dictionary<string, AssetBundle> gtBundleCache = new Dictionary<string, AssetBundle>(StringComparer.OrdinalIgnoreCase);
 
         private static Shader cachedUberShader;
@@ -161,6 +162,8 @@ namespace YellowBotMenu
 
         public static void RemoveFromActor(int actorNr)
         {
+            actorApplyGen.TryGetValue(actorNr, out int g);
+            actorApplyGen[actorNr] = g + 1;
             if (!activeInstances.TryGetValue(actorNr, out var inst) || inst == null)
                 return;
             activeInstances.Remove(actorNr);
@@ -172,6 +175,11 @@ namespace YellowBotMenu
             var keys = new List<int>(activeInstances.Keys);
             for (int i = 0; i < keys.Count; i++)
                 RemoveFromActor(keys[i]);
+            foreach (var kv in gtBundleCache)
+            {
+                try { if (kv.Value != null) kv.Value.Unload(true); } catch { }
+            }
+            gtBundleCache.Clear();
         }
 
         private static void RestoreInstance(AppliedInstance inst)
@@ -210,6 +218,7 @@ namespace YellowBotMenu
         {
             if (rig == null || string.IsNullOrWhiteSpace(modelId)) yield break;
             RemoveFromActor(actorNr);
+            int myGen = actorApplyGen.TryGetValue(actorNr, out int curG) ? curG : 0;
 
             ModelEntry entry = FindEntry(modelId);
 
@@ -258,6 +267,8 @@ namespace YellowBotMenu
                             var fileReq = AssetBundle.LoadFromFileAsync(localPath);
                             yield return fileReq;
                             bundle = fileReq.assetBundle;
+                            if (actorApplyGen.TryGetValue(actorNr, out int postGen) && postGen != myGen)
+                                yield break;
                         }
                     }
 

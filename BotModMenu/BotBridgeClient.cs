@@ -853,9 +853,118 @@ namespace YellowBotMenu
             "What is your favorite map?"
         };
 
+        public static readonly string[] AiQuickPrompts =
+        {
+            "What's up? Who's near you?",
+            "Tell me a quick joke!",
+            "Roast me!",
+            "How do you Lucio run?",
+            "Tell me a fun fact!",
+            "Flip a coin!",
+            "What is your favorite map?"
+        };
+
+        public sealed class NearbyPlayerInfo
+        {
+            public int ActorNr;
+            public string Name;
+            public Vector3 Position;
+            public float Distance;
+            public string RelativeDesc;
+            public bool IsLava;
+        }
+
+        public sealed class AiNavDebugSnapshot
+        {
+            public Vector3 LeadBotPos;
+            public Vector3 LeadBotForward = Vector3.forward;
+            public bool HasLeadBot;
+            public Vector3 GoalPos;
+            public bool HasGoal;
+            public readonly List<Vector3> Waypoints = new List<Vector3>(32);
+            public string StateLabel = "idle";
+            public string MapAlertText = "";
+            public float GoalDistMeters;
+            public float StuckTimer;
+            public int PathCount;
+            public float LastPlanMs;
+            public readonly List<NearbyPlayerInfo> NearbyPlayers = new List<NearbyPlayerInfo>(16);
+        }
+
+        public readonly AiNavDebugSnapshot AiNavDebug = new AiNavDebugSnapshot();
+        public int ManualWalkToActorNr = -1;
+        public string ManualWalkToName = "";
+        public volatile bool AiEngineOnline;
+        public volatile bool AiIsThinking;
+        public volatile bool AiIsSpeaking;
+        public volatile string AiActiveModel = "";
+        public volatile string AiActiveBackend = "Local Ollama";
+        public volatile int AiLastLatencyMs;
+        public volatile bool AiModelWarm;
+        public volatile bool AiIsPulling;
+        public volatile string AiPullStatus = "";
+        public volatile float AiAudioLevel;
+        public volatile string AiLastSpeaker = "";
+        public volatile string AiLastHeard = "";
+        public volatile string AiLastReply = "";
+        public volatile string AiSpatialContext = "";
+        public float AiLastSpeakerAt = -999f;
+        public string[] AiInstalledModels = Array.Empty<string>();
+        private readonly object aiStatusLock = new object();
+
+        public void SetAiLocalModel(string model)
+        {
+            string clean = (model ?? "").Trim();
+            string esc = clean.Replace("\\", "\\\\").Replace("\"", "\\\"");
+            BroadcastLine($"{{\"t\":\"ai_set_model\",\"model\":\"{esc}\"}}\n");
+            AiLoggingGui.AddSystemLog(string.IsNullOrEmpty(clean) ? "Switched local model to Auto Fastest" : $"Selected local model: {clean}");
+            PushStateImmediate();
+        }
+
+        public void PullFastAiModel(string model = "qwen2.5:0.5b")
+        {
+            string clean = string.IsNullOrWhiteSpace(model) ? "qwen2.5:0.5b" : model.Trim();
+            string esc = clean.Replace("\\", "\\\\").Replace("\"", "\\\"");
+            BroadcastLine($"{{\"t\":\"ai_pull_model\",\"model\":\"{esc}\"}}\n");
+            AiLoggingGui.AddSystemLog($"Requested fast local model download: {clean}");
+        }
+
+        public void WarmupAiModel()
+        {
+            BroadcastLine("{\"t\":\"ai_warmup\"}\n");
+        }
+
+        public void SetAiWakeWord(string wake)
+        {
+            string clean = (wake ?? "").Trim();
+            string esc = clean.Replace("\\", "\\\\").Replace("\"", "\\\"");
+            BroadcastLine($"{{\"t\":\"ai_set_wake\",\"wake\":\"{esc}\"}}\n");
+        }
+
+        public void SetAiManualWalkTarget(int actorNr, string name)
+        {
+            ManualWalkToActorNr = actorNr;
+            ManualWalkToName = name ?? "";
+            if (actorNr > 0)
+            {
+                AiLoggingGui.AddSystemLog($"Pathfinding target locked: {ManualWalkToName}");
+                if (Mode != 30 && Mode != 79 && Mode != 38)
+                {
+                    ClearConflictingMovementForModeSwitch();
+                    Mode = 30;
+                    PushStateImmediate();
+                }
+            }
+            else
+            {
+                AiLoggingGui.AddSystemLog("Pathfinding target cleared — resuming free roam");
+            }
+        }
+
         private sealed class AiNavAgent
         {
             public Vector3 GoalPos;
+            public Vector3 LastPlannedGoal;
             public bool HasGoal;
             public float NextGoalAt;
             public float NextPathAt;
@@ -863,6 +972,8 @@ namespace YellowBotMenu
             public int WpIndex;
             public Vector3 LastPos;
             public float StuckTimer;
+            public string StateLabel = "wandering";
+            public float LastPlanMs;
         }
         private readonly Dictionary<int, AiNavAgent> aiNavAgents = new Dictionary<int, AiNavAgent>();
         private static readonly int[] AiNbrDx = { 1, -1, 0, 0, 1, 1, -1, -1 };
@@ -914,6 +1025,12 @@ namespace YellowBotMenu
         public bool LocalPlayerEmote;
         public int EmoteSeq = 0;
         public bool EmoteAudio = true;
+        public bool ConcertAnchorActive = false;
+        public bool LeggedEmotesAnchorAtSpawn = false;
+        public Vector3 ConcertAnchorPos = Vector3.zero;
+        public float ConcertAnchorYaw = 0f;
+        public float ConcertAnchorGroundY = 0f;
+        public int ConcertAnchorSeq = 0;
 
         // New Rig Poses, Gestures, Owl Stare, Rig FX, Live Appearance, Visualizer & Per-Bot Overrides
         public int RigPosePreset = 0;
@@ -5695,7 +5812,8 @@ namespace YellowBotMenu
             BananaLegsWalkSim.LegTorsoGap = cfg.LegTorsoGap <= 0.05f ? 0.34f : Mathf.Clamp(cfg.LegTorsoGap, 0.24f, 0.52f);
             BananaLegsWalkSim.LegKneeBend = Mathf.Clamp(cfg.LegKneeBend, 0.00f, 0.16f);
             BananaLegsWalkSim.MainRigSyncBufferMs = Mathf.Clamp(cfg.MainRigSyncBufferMs, 0f, 50f);
-            NemesisPuppetRide = cfg.NemesisPuppetRide;
+            // Always launch on the user's real main rig in Stump; never strand a launch pre-parked before spawn.
+            NemesisPuppetRide = false;
             TagAuraRadius = Mathf.Clamp(cfg.TagAuraRadius <= 0f ? 4.5f : cfg.TagAuraRadius, 1.5f, 10f);
             TagNeverMe = cfg.TagNeverMe;
             CustomFormationOffsets = cfg.CustomFormationOffsets != null ? new List<Vector3>(cfg.CustomFormationOffsets) : new List<Vector3>();
@@ -5760,6 +5878,8 @@ namespace YellowBotMenu
             // custom Visual Mods Suite
             VisualArrayListEnabled = cfg.VisualArrayListEnabled;
             QuickRoomJoinHudEnabled = cfg.QuickRoomJoinHud;
+            QuickRoomJoinExistingOnly = cfg.QuickRoomJoinExistingOnly;
+            LeggedEmotesAnchorAtSpawn = cfg.LeggedEmotesAnchorAtSpawn;
             VisualArrayListLowercase = cfg.VisualArrayListLowercase;
             VisualArrayListRightSide = cfg.VisualArrayListRightSide;
             VisualWatermarkEnabled = cfg.VisualWatermarkEnabled;
@@ -6054,7 +6174,7 @@ namespace YellowBotMenu
             cfg.LegTorsoGap = Mathf.Clamp(BananaLegsWalkSim.LegTorsoGap, 0.24f, 0.52f);
             cfg.LegKneeBend = Mathf.Clamp(BananaLegsWalkSim.LegKneeBend, 0.00f, 0.16f);
             cfg.MainRigSyncBufferMs = Mathf.Clamp(BananaLegsWalkSim.MainRigSyncBufferMs, 0f, 50f);
-            cfg.NemesisPuppetRide = NemesisPuppetRide;
+            cfg.NemesisPuppetRide = false;
             cfg.TagAuraRadius = Mathf.Clamp(TagAuraRadius, 1.5f, 10f);
             cfg.TagNeverMe = TagNeverMe;
             cfg.CustomFormationOffsets = CustomFormationOffsets != null ? new List<Vector3>(CustomFormationOffsets) : new List<Vector3>();
@@ -6103,6 +6223,8 @@ namespace YellowBotMenu
             // custom Visual Mods Suite
             cfg.VisualArrayListEnabled = VisualArrayListEnabled;
             cfg.QuickRoomJoinHud = QuickRoomJoinHudEnabled;
+            cfg.QuickRoomJoinExistingOnly = QuickRoomJoinExistingOnly;
+            cfg.LeggedEmotesAnchorAtSpawn = LeggedEmotesAnchorAtSpawn;
             cfg.VisualArrayListLowercase = VisualArrayListLowercase;
             cfg.VisualArrayListRightSide = VisualArrayListRightSide;
             cfg.VisualWatermarkEnabled = VisualWatermarkEnabled;
@@ -6457,20 +6579,27 @@ namespace YellowBotMenu
                 {
                     if (msg.on)
                     {
-                        bool hasLegPose = msg.lly > 0.05f || msg.rly > 0.05f;
-                        BananaLegsWalkSim.SetLocalEmoteFrame(
-                            new Vector3(msg.ox, msg.oy, msg.oz),
-                            new Quaternion(msg.bx, msg.by, msg.bz, msg.bw),
-                            new Quaternion(msg.hx, msg.hy, msg.hz, msg.hw),
-                            new Vector3(msg.lx, msg.ly, msg.lz),
-                            new Quaternion(msg.lrx, msg.lry, msg.lrz, msg.lrw),
-                            new Vector3(msg.rpx, msg.rpy, msg.rpz),
-                            new Quaternion(msg.rrx, msg.rry, msg.rrz, msg.rrw),
-                            hasLegPose,
-                            new Vector3(msg.llx, msg.lly, msg.llz),
-                            new Vector3(msg.rlx, msg.rly, msg.rlz),
-                            msg.llp, msg.rlp, msg.lhr, msg.lhy,
-                            msg.hfb != 0);
+                        if (!LocalPlayerEmote || ShouldSuppressLocalPlayerEmote(ActiveEmote))
+                        {
+                            BananaLegsWalkSim.ClearLocalEmoteFrame();
+                        }
+                        else
+                        {
+                            bool hasLegPose = msg.lly > 0.05f || msg.rly > 0.05f;
+                            BananaLegsWalkSim.SetLocalEmoteFrame(
+                                new Vector3(msg.ox, msg.oy, msg.oz),
+                                new Quaternion(msg.bx, msg.by, msg.bz, msg.bw),
+                                new Quaternion(msg.hx, msg.hy, msg.hz, msg.hw),
+                                new Vector3(msg.lx, msg.ly, msg.lz),
+                                new Quaternion(msg.lrx, msg.lry, msg.lrz, msg.lrw),
+                                new Vector3(msg.rpx, msg.rpy, msg.rpz),
+                                new Quaternion(msg.rrx, msg.rry, msg.rrz, msg.rrw),
+                                hasLegPose,
+                                new Vector3(msg.llx, msg.lly, msg.llz),
+                                new Vector3(msg.rlx, msg.rly, msg.rlz),
+                                msg.llp, msg.rlp, msg.lhr, msg.lhy,
+                                msg.hfb != 0);
+                        }
                     }
                     else
                     {
@@ -6488,6 +6617,45 @@ namespace YellowBotMenu
                 else if (msg.t == "sfx" && msg.kind == "necksnap")
                 {
                     // Grab/neck-snap sounds intentionally disabled per user preference.
+                }
+                else if (msg.t == "ai_event")
+                {
+                    string ek = msg.kind ?? "status";
+                    string sp = msg.speaker ?? "";
+                    string tx = msg.text ?? "";
+                    if (!string.IsNullOrEmpty(msg.model)) AiActiveModel = msg.model;
+                    if (msg.ms > 0) AiLastLatencyMs = msg.ms;
+                    if (ek == "heard" && !string.IsNullOrWhiteSpace(sp))
+                    {
+                        AiLastSpeaker = sp;
+                        AiLastHeard = tx;
+                        AiLastSpeakerAt = Time.realtimeSinceStartup;
+                    }
+                    else if (ek == "reply")
+                    {
+                        AiLastReply = tx;
+                    }
+                    AiLoggingGui.RecordEngineAiEvent(ek, sp, tx, msg.model ?? "", msg.ms);
+                }
+                else if (msg.t == "ai_status")
+                {
+                    AiEngineOnline = msg.on;
+                    AiIsThinking = msg.thinking;
+                    AiIsSpeaking = msg.speaking;
+                    if (!string.IsNullOrEmpty(msg.model)) AiActiveModel = msg.model;
+                    if (!string.IsNullOrEmpty(msg.backend)) AiActiveBackend = msg.backend;
+                    AiLastLatencyMs = msg.ms;
+                    AiModelWarm = msg.warm;
+                    AiIsPulling = msg.pulling;
+                    AiPullStatus = msg.pullText ?? "";
+                    AiAudioLevel = msg.lvl;
+                    if (!string.IsNullOrEmpty(msg.lastSpeaker)) AiLastSpeaker = msg.lastSpeaker;
+                    if (!string.IsNullOrEmpty(msg.lastHeard)) AiLastHeard = msg.lastHeard;
+                    if (!string.IsNullOrEmpty(msg.lastReply)) AiLastReply = msg.lastReply;
+                    if (msg.models != null)
+                    {
+                        lock (aiStatusLock) AiInstalledModels = msg.models;
+                    }
                 }
                 else if (msg.t == "ai_cmd")
                 {
@@ -6792,10 +6960,15 @@ namespace YellowBotMenu
                 {
                     try
                     {
+                        bool anyAlive = false;
                         for (int i = 0; i < running.Length; i++)
                         {
                             var proc = running[i];
                             if (proc == null) continue;
+                            bool alive = false;
+                            try { alive = !proc.HasExited; } catch { }
+                            if (!alive) continue;
+                            anyAlive = true;
                             IntPtr hWnd = IntPtr.Zero;
                             try { hWnd = proc.MainWindowHandle; } catch { }
                             if (hWnd != IntPtr.Zero)
@@ -6813,6 +6986,12 @@ namespace YellowBotMenu
                                 AddLocalLog("Detected open BotEngine.exe — focusing & auto-linking...");
                                 return;
                             }
+                        }
+                        if (anyAlive)
+                        {
+                            summonLaunchedAt = Time.realtimeSinceStartup;
+                            StatusMessage = "Waiting for running BotEngine.exe to connect...";
+                            return;
                         }
                     }
                     finally
@@ -6982,6 +7161,14 @@ namespace YellowBotMenu
             RigRecMode = 0;
             BodyPoseMode = 0;
             RigPosePreset = 0;
+            if (Mode != 124)
+            {
+                NemesisPuppetRide = false;
+                if (BananaLegsWalkSim.PuppetWalkSimEnabled)
+                    BananaLegsWalkSim.SetPuppetWalkSim(false);
+            }
+            if (Mode != 120 && !BananaLegsWalkSim.BotLegsModeRequested && InProcessPhotonBot.IsJoined)
+                InProcessPhotonBot.EnqueueStop();
             SlotTargets.Clear();
             SlotRotations.Clear();
 
@@ -7204,6 +7391,7 @@ namespace YellowBotMenu
             GrabMode = 0;
             SlotTargets.Clear(); SlotRotations.Clear();
             ClearPhysicsProxies();
+            try { InProcessPhotonBot.EnqueueStop(); } catch { }
             BroadcastLine("{\"t\":\"disconnect\"}\n");
             StatusMessage = "Disconnected bots";
         }
@@ -7901,6 +8089,148 @@ namespace YellowBotMenu
                 PlayCurrentEmote();
         }
 
+        public bool IsConcertEmoteIndex(int emoteIndex)
+        {
+            if (emoteIndex < 0) return false;
+            lock (emoteCatalogLock)
+            {
+                int found = allEmotes.FindIndex(e => e.Index == emoteIndex);
+                if (found < 0) return false;
+                string nm = allEmotes[found].Name;
+                if (string.IsNullOrEmpty(nm)) return false;
+                return nm.EndsWith(" EVENT", StringComparison.OrdinalIgnoreCase)
+                    || nm.IndexOf("CONCERT", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+        }
+
+        public void CaptureConcertAnchor()
+        {
+            Vector3 pos = lastPlayerBodyPos;
+            bool hasPos = hasLastPlayerBodyPos;
+            Vector3 fwd = Vector3.forward;
+            bool hasFwd = false;
+            try
+            {
+                if (BananaLegsWalkSim.IsPuppetWalkSimActive)
+                {
+                    pos = BananaLegsWalkSim.PuppetWalkSimPos;
+                    fwd = BananaLegsWalkSim.PuppetWalkSimForward;
+                    hasPos = true;
+                    hasFwd = true;
+                }
+                else if (NemesisPuppetRide && BananaLegsWalkSim.HasLivePuppetPose)
+                {
+                    pos = BananaLegsWalkSim.LivePuppetBodyPos;
+                    fwd = BananaLegsWalkSim.LivePuppetBodyRot * Vector3.forward;
+                    hasPos = true;
+                    hasFwd = true;
+                }
+                else if (VRRig.LocalRig != null && VRRig.LocalRig.transform != null)
+                {
+                    pos = VRRig.LocalRig.transform.position;
+                    hasPos = true;
+                }
+                else if (GTPlayer.Instance != null && GTPlayer.Instance.bodyCollider != null)
+                {
+                    pos = GTPlayer.Instance.bodyCollider.transform.position;
+                    hasPos = true;
+                }
+                else if (Camera.main != null)
+                {
+                    pos = Camera.main.transform.position;
+                    hasPos = true;
+                }
+            }
+            catch { }
+            if (!hasPos) pos = Vector3.zero;
+
+            if (!hasFwd)
+            {
+                try
+                {
+                    if (VRRig.LocalRig != null && VRRig.LocalRig.transform != null)
+                        fwd = VRRig.LocalRig.transform.forward;
+                    else if (Camera.main != null)
+                        fwd = Camera.main.transform.forward;
+                }
+                catch { }
+            }
+            fwd.y = 0f;
+            if (fwd.sqrMagnitude > 0.0001f) fwd.Normalize();
+            else fwd = Vector3.forward;
+            float yaw = Mathf.Atan2(fwd.x, fwd.z) * Mathf.Rad2Deg;
+
+            float groundY = hasLastPlayerBodyPos ? lastPlayerSurfaceY : (pos.y - 1.18f);
+            try
+            {
+                int mask = MapCollisionMask();
+                if (Physics.Raycast(pos + Vector3.up * 0.8f, Vector3.down, out RaycastHit hit, 8.0f, mask, QueryTriggerInteraction.Ignore))
+                {
+                    groundY = hit.point.y;
+                }
+            }
+            catch { }
+
+            ConcertAnchorActive = true;
+            ConcertAnchorPos = pos;
+            ConcertAnchorYaw = yaw;
+            ConcertAnchorGroundY = groundY;
+            ConcertAnchorSeq++;
+        }
+
+        public void ClearConcertAnchor()
+        {
+            ConcertAnchorActive = false;
+        }
+
+        public bool ShouldAnchorEmoteAtSpawn(int emoteIndex)
+        {
+            if (emoteIndex < 0) return false;
+            return IsConcertEmoteIndex(emoteIndex) || LeggedEmotesAnchorAtSpawn;
+        }
+
+        public bool ShouldSuppressLocalPlayerEmote(int emoteIndex)
+        {
+            return ConcertAnchorActive || Mode == 124 || LeggedEmotesAnchorAtSpawn || IsConcertEmoteIndex(emoteIndex);
+        }
+
+        private void PrepareAnchoredLeggedModeForEmote(int emoteIndex)
+        {
+            if (ShouldAnchorEmoteAtSpawn(emoteIndex) || Mode == 124)
+            {
+                LocalPlayerEmote = false;
+                BananaLegsWalkSim.ClearLocalEmoteFrame();
+                BananaEmoteWheel.StopLocalSoloEmote();
+            }
+            if (!LeggedEmotesAnchorAtSpawn || IsConcertEmoteIndex(emoteIndex)) return;
+            try
+            {
+                if (BananaLegsWalkSim.PuppetWalkSimEnabled)
+                    BananaLegsWalkSim.SetPuppetWalkSim(false);
+                if (BananaLegsWalkSim.BotLegsWalkSimEnabled)
+                    BananaLegsWalkSim.SetBotLegsWalkSim(false);
+                if (QuestFullBodyTracker.Enabled)
+                {
+                    QuestFullBodyTracker.Enabled = false;
+                    QuestFullBodyTracker.OnDisabledCleanup();
+                }
+                NemesisPuppetRide = false;
+                if (EngineJoinedCount >= 2 && Mode != 124)
+                {
+                    TargetMode = 0;
+                    FormationControlMode = 0;
+                    Mode = 124;
+                }
+                else if (EngineJoinedCount == 1 && Mode != 0)
+                {
+                    TargetMode = 0;
+                    FormationControlMode = 0;
+                    Mode = 0;
+                }
+            }
+            catch { }
+        }
+
         public void PlayCurrentEmote()
         {
             EmoteEntry p;
@@ -7909,6 +8239,24 @@ namespace YellowBotMenu
                 var filtered = GetFilteredEmoteListLocked();
                 if (filtered.Count == 0) return;
                 p = filtered[Mathf.Clamp(EmotePresetIdx, 0, filtered.Count - 1)];
+            }
+            if (ShouldAnchorEmoteAtSpawn(p.Index))
+            {
+                LocalPlayerEmote = false;
+                BananaLegsWalkSim.ClearLocalEmoteFrame();
+                BananaEmoteWheel.StopLocalSoloEmote();
+                PrepareAnchoredLeggedModeForEmote(p.Index);
+                CaptureConcertAnchor();
+            }
+            else
+            {
+                if (Mode == 124)
+                {
+                    LocalPlayerEmote = false;
+                    BananaLegsWalkSim.ClearLocalEmoteFrame();
+                    BananaEmoteWheel.StopLocalSoloEmote();
+                }
+                ClearConcertAnchor();
             }
             ActiveEmote = p.Index;
             EmoteSeq++;
@@ -7931,6 +8279,24 @@ namespace YellowBotMenu
                     name = allEmotes[found].Name;
                 }
             }
+            if (ShouldAnchorEmoteAtSpawn(emoteIndex))
+            {
+                LocalPlayerEmote = false;
+                BananaLegsWalkSim.ClearLocalEmoteFrame();
+                BananaEmoteWheel.StopLocalSoloEmote();
+                PrepareAnchoredLeggedModeForEmote(emoteIndex);
+                CaptureConcertAnchor();
+            }
+            else
+            {
+                if (Mode == 124)
+                {
+                    LocalPlayerEmote = false;
+                    BananaLegsWalkSim.ClearLocalEmoteFrame();
+                    BananaEmoteWheel.StopLocalSoloEmote();
+                }
+                ClearConcertAnchor();
+            }
             ActiveEmote = emoteIndex;
             EmoteSeq++;
             SyncSlotEmotes(emoteIndex, EmoteSeq);
@@ -7940,6 +8306,7 @@ namespace YellowBotMenu
 
         public void StopEmote()
         {
+            ClearConcertAnchor();
             ActiveEmote = -1;
             EmoteSeq++;
             SyncSlotEmotes(-1, EmoteSeq);
@@ -8505,7 +8872,7 @@ namespace YellowBotMenu
 
             TickLinkedMenuPresence();
 
-            if (ConnectedClientCount == 0 && AutoConnectOnLaunch && !manualDisconnectRequested && Time.realtimeSinceStartup >= nextAutoLaunchCheckAt)
+            if (ConnectedClientCount == 0 && AutoConnectOnLaunch && (config == null || config.AutoLaunchBotEngine) && !manualDisconnectRequested && Time.realtimeSinceStartup >= nextAutoLaunchCheckAt)
             {
                 nextAutoLaunchCheckAt = Time.realtimeSinceStartup + 10f;
                 try { StartHost(); OpenEngineGuiNow(); } catch { }
@@ -8513,8 +8880,9 @@ namespace YellowBotMenu
 
             if ((!Summoned && EngineJoinedCount <= 0) || ConnectedClientCount == 0) return;
 
-            bool legZeroDelay = (Mode == 120 || EngineMode == 120 || BananaLegsWalkSim.BotLegsModeRequested) && !CopyMovement && !FreezeBots;
-            if (legZeroDelay && (Time.realtimeSinceStartup - lastFastLegPushAt) >= 0.05f)
+            bool legZeroDelay = (Mode == 120 || EngineMode == 120 || BananaLegsWalkSim.BotLegsModeRequested || ((Mode == 124 || EngineMode == 124) && (NemesisPuppetRide || BananaLegsWalkSim.IsPuppetWalkSimActive || QuestFullBodyTracker.Enabled))) && !CopyMovement && !FreezeBots;
+            float fastPushThreshold = ((Mode == 124 || EngineMode == 124) && (NemesisPuppetRide || BananaLegsWalkSim.IsPuppetWalkSimActive)) ? 0.016f : 0.035f;
+            if (legZeroDelay && (Time.realtimeSinceStartup - lastFastLegPushAt) >= fastPushThreshold)
             {
                 try { PushLegStatePostTick(networkSyncTick: false); } catch { }
             }
@@ -8530,6 +8898,20 @@ namespace YellowBotMenu
             BroadcastLine($"{{\"t\":\"state\",\"d\":{json}}}\n");
         }
 
+        private float lastSyncLegPushAt = -10f;
+        private static float SanF(float v, float fallback = 0f) => (float.IsNaN(v) || float.IsInfinity(v)) ? fallback : v;
+        private static Vector3 SanV3(Vector3 v) => new Vector3(SanF(v.x), SanF(v.y), SanF(v.z));
+        private static Quaternion SanQ(Quaternion q)
+        {
+            if (float.IsNaN(q.x) || float.IsNaN(q.y) || float.IsNaN(q.z) || float.IsNaN(q.w) ||
+                float.IsInfinity(q.x) || float.IsInfinity(q.y) || float.IsInfinity(q.z) || float.IsInfinity(q.w))
+                return Quaternion.identity;
+            float d = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (d < 1e-6f) return Quaternion.identity;
+            float inv = 1f / Mathf.Sqrt(d);
+            return new Quaternion(q.x * inv, q.y * inv, q.z * inv, q.w * inv);
+        }
+
         internal void PushLegStatePostTick(bool networkSyncTick = false)
         {
             if (ConnectedClientCount == 0 || (!Summoned && EngineJoinedCount <= 0)) return;
@@ -8537,17 +8919,58 @@ namespace YellowBotMenu
             VRRig rig = VRRig.LocalRig;
             if (rig == null) return;
 
+            bool puppetWs = BananaLegsWalkSim.IsPuppetWalkSimActive;
             float now = Time.realtimeSinceStartup;
-            float minPushInterval = networkSyncTick ? 0.024f : 0.030f;
-            if (now - lastFastLegPushAt < minPushInterval) return;
+            if (networkSyncTick)
+            {
+                if (now - lastSyncLegPushAt < 0.012f) return;
+                lastSyncLegPushAt = now;
+            }
+            else
+            {
+                float minPushInterval = (Mode == 124 && (NemesisPuppetRide || puppetWs)) ? 0.014f : 0.030f;
+                if (now - lastFastLegPushAt < minPushInterval) return;
+            }
 
-            Vector3 pos = (Mode == 124 && NemesisPuppetRide)
-                ? BananaLegsWalkSim.GetPuppetPilotPosition()
-                : rig.transform.position;
-            Vector3 fwd = BananaLegsWalkSim.GetWalkSimForward(rig);
+            Vector3 pos;
+            if (puppetWs)
+                pos = BananaLegsWalkSim.PuppetWalkSimPos;
+            else if (Mode == 124 && NemesisPuppetRide && BananaLegsWalkSim.HasLivePuppetPose)
+                pos = BananaLegsWalkSim.LivePuppetBodyPos;
+            else if (Mode == 124 && NemesisPuppetRide)
+                pos = BananaLegsWalkSim.GetPuppetPilotPosition();
+            else
+                pos = rig.transform.position;
+            Vector3 fwd;
+            if (puppetWs)
+            {
+                fwd = BananaLegsWalkSim.PuppetWalkSimForward;
+            }
+            else if (Mode == 124 && NemesisPuppetRide && BananaLegsWalkSim.HasLivePuppetPose)
+            {
+                fwd = Vector3.ProjectOnPlane(BananaLegsWalkSim.LivePuppetBodyRot * Vector3.forward, Vector3.up);
+                fwd = fwd.sqrMagnitude > 0.001f ? fwd.normalized : Vector3.forward;
+            }
+            else
+            {
+                fwd = BananaLegsWalkSim.GetWalkSimForward(rig);
+            }
 
             Vector3 vel;
-            if (BananaLegsWalkSim.WalkSimLegsEnabled)
+            if (puppetWs)
+            {
+                vel = BananaLegsWalkSim.CurrentVelocity;
+            }
+            else if (Mode == 124 && NemesisPuppetRide && QuestFullBodyTracker.IsVrChatLocomotionActive)
+            {
+                Vector3 vh = QuestFullBodyTracker.VrChatHorizVelocity;
+                vel = new Vector3(vh.x, 0f, vh.z);
+            }
+            else if (Mode == 124 && NemesisPuppetRide && QuestFullBodyTracker.Enabled)
+            {
+                vel = Vector3.zero;
+            }
+            else if (BananaLegsWalkSim.WalkSimLegsEnabled)
             {
                 vel = BananaLegsWalkSim.CurrentVelocity;
             }
@@ -8571,14 +8994,28 @@ namespace YellowBotMenu
 
             bool hasGy = BananaLegsWalkSim.TryGetWalkSimGroundY(out float gy);
             Vector3 sd = BananaLegsWalkSim.CurrentSlideDir;
-            Quaternion bRot = BananaLegsWalkSim.HasLocalEmoteRigRot
-                ? BananaLegsWalkSim.LocalEmoteBodyRot
-                : rig.transform.rotation;
+            Quaternion bRot = puppetWs
+                ? Quaternion.Euler(0f, BananaLegsWalkSim.PuppetWalkSimYaw, 0f)
+                : (BananaLegsWalkSim.HasLocalEmoteRigRot
+                    ? BananaLegsWalkSim.LocalEmoteBodyRot
+                    : ((Mode == 124 && NemesisPuppetRide && BananaLegsWalkSim.HasLivePuppetPose)
+                        ? BananaLegsWalkSim.LivePuppetBodyRot
+                        : rig.transform.rotation));
             bool hasIk = BananaLegsWalkSim.TryGetForwardKneeIkData(out Quaternion ikBodyInit, out Vector3 ikElbowL, out Vector3 ikElbowR);
-            bool hasHoldWeld = BananaLegsWalkSim.TryGetNativeHoldWeld(out int holdViewId, out Vector3 holdOff);
+            bool hasHoldWeld = BananaLegsWalkSim.TryGetNativeHoldWeld(out int holdViewId, out Vector3 holdOff) && !QuestFullBodyTracker.IsTrackingActive;
+            pos = SanV3(pos);
+            fwd = SanV3(fwd);
+            vel = SanV3(vel);
+            bRot = SanQ(bRot);
+            sd = SanV3(sd);
+            gy = SanF(gy);
+            ikBodyInit = SanQ(ikBodyInit);
+            ikElbowL = SanV3(ikElbowL);
+            ikElbowR = SanV3(ikElbowR);
+            holdOff = SanV3(holdOff);
             string line = string.Format(
                 System.Globalization.CultureInfo.InvariantCulture,
-                "{{\"t\":\"lp\",\"px\":{0:F4},\"py\":{1:F4},\"pz\":{2:F4},\"fx\":{3:F4},\"fz\":{4:F4},\"vx\":{5:F3},\"vy\":{6:F3},\"vz\":{7:F3},\"hv\":1,\"gy\":{8:F4},\"hg\":{9},\"ws\":{10},\"wp\":{11:F4},\"wsp\":{12:F3},\"wpi\":{13:F2},\"sdx\":{14:F4},\"sdz\":{15:F4},\"sl\":{16},\"rx\":{17:F4},\"ry\":{18:F4},\"rz\":{19:F4},\"rw\":{20:F4},\"hr\":1,\"sy\":{21},\"hx\":{22:F1},\"hy\":{23:F1},\"hz\":{24:F1},\"hik\":{25},\"bix\":{26:F4},\"biy\":{27:F4},\"biz\":{28:F4},\"biw\":{29:F4},\"elx\":{30:F4},\"ely\":{31:F4},\"elz\":{32:F4},\"erx\":{33:F4},\"ery\":{34:F4},\"erz\":{35:F4},\"nhw\":{36},\"nhv\":{37},\"nhx\":{38:F4},\"nhy\":{39:F4},\"nhz\":{40:F4},\"wg\":{41},\"whg\":{42},\"wfp\":{43:F1},\"wfr\":{44:F1},\"dx\":{45:F3},\"dz\":{46:F3},\"tg\":{47:F3},\"kb\":{48:F3},\"pr\":{49}",
+                "{{\"t\":\"lp\",\"px\":{0:F4},\"py\":{1:F4},\"pz\":{2:F4},\"fx\":{3:F4},\"fz\":{4:F4},\"vx\":{5:F3},\"vy\":{6:F3},\"vz\":{7:F3},\"hv\":1,\"gy\":{8:F4},\"hg\":{9},\"ws\":{10},\"wp\":{11:F4},\"wsp\":{12:F3},\"wpi\":{13:F2},\"sdx\":{14:F4},\"sdz\":{15:F4},\"sl\":{16},\"rx\":{17:F4},\"ry\":{18:F4},\"rz\":{19:F4},\"rw\":{20:F4},\"hr\":1,\"sy\":{21},\"hx\":{22:F1},\"hy\":{23:F1},\"hz\":{24:F1},\"hik\":{25},\"bix\":{26:F4},\"biy\":{27:F4},\"biz\":{28:F4},\"biw\":{29:F4},\"elx\":{30:F4},\"ely\":{31:F4},\"elz\":{32:F4},\"erx\":{33:F4},\"ery\":{34:F4},\"erz\":{35:F4},\"nhw\":{36},\"nhv\":{37},\"nhx\":{38:F4},\"nhy\":{39:F4},\"nhz\":{40:F4},\"wg\":{41},\"whg\":{42},\"wfp\":{43:F1},\"wfr\":{44:F1},\"dx\":{45:F3},\"dz\":{46:F3},\"tg\":{47:F3},\"kb\":{48:F3},\"pr\":{49},\"pws\":{50}",
                 pos.x, pos.y, pos.z,
                 fwd.x, fwd.z,
                 vel.x, vel.y, vel.z,
@@ -8607,22 +9044,23 @@ namespace YellowBotMenu
                 BananaLegsWalkSim.CurrentMoveDirZ,
                 BananaLegsWalkSim.LegTorsoGap,
                 BananaLegsWalkSim.LegKneeBend,
-                NemesisPuppetRide ? 1 : 0);
+                NemesisPuppetRide ? 1 : 0,
+                puppetWs ? 1 : 0);
             if (BananaLegsWalkSim.HasSpiderSurfaceData &&
                 BananaLegsWalkSim.CurrentAnimState == BananaLegsWalkSim.WalkSimAnimState.Spider)
             {
-                Quaternion su = BananaLegsWalkSim.SpiderUpperBodyRot;
-                Quaternion sl = BananaLegsWalkSim.SpiderLowerBodyRot;
-                Vector3 sn = BananaLegsWalkSim.SpiderSurfNormal;
-                Vector3 sbn = BananaLegsWalkSim.SpiderBackNormal;
-                Vector3 fl = BananaLegsWalkSim.SpiderWorldFL;
-                Vector3 fr = BananaLegsWalkSim.SpiderWorldFR;
-                Vector3 bl = BananaLegsWalkSim.SpiderWorldBL;
-                Vector3 br = BananaLegsWalkSim.SpiderWorldBR;
-                Vector3 nfl = BananaLegsWalkSim.SpiderNormFL;
-                Vector3 nfr = BananaLegsWalkSim.SpiderNormFR;
-                Vector3 nbl = BananaLegsWalkSim.SpiderNormBL;
-                Vector3 nbr = BananaLegsWalkSim.SpiderNormBR;
+                Quaternion su = SanQ(BananaLegsWalkSim.SpiderUpperBodyRot);
+                Quaternion sl = SanQ(BananaLegsWalkSim.SpiderLowerBodyRot);
+                Vector3 sn = SanV3(BananaLegsWalkSim.SpiderSurfNormal);
+                Vector3 sbn = SanV3(BananaLegsWalkSim.SpiderBackNormal);
+                Vector3 fl = SanV3(BananaLegsWalkSim.SpiderWorldFL);
+                Vector3 fr = SanV3(BananaLegsWalkSim.SpiderWorldFR);
+                Vector3 bl = SanV3(BananaLegsWalkSim.SpiderWorldBL);
+                Vector3 br = SanV3(BananaLegsWalkSim.SpiderWorldBR);
+                Vector3 nfl = SanV3(BananaLegsWalkSim.SpiderNormFL);
+                Vector3 nfr = SanV3(BananaLegsWalkSim.SpiderNormFR);
+                Vector3 nbl = SanV3(BananaLegsWalkSim.SpiderNormBL);
+                Vector3 nbr = SanV3(BananaLegsWalkSim.SpiderNormBR);
                 line += string.Format(
                     System.Globalization.CultureInfo.InvariantCulture,
                     ",\"hs\":1,\"sux\":{0:F4},\"suy\":{1:F4},\"suz\":{2:F4},\"suw\":{3:F4},\"slx\":{4:F4},\"sly\":{5:F4},\"slz\":{6:F4},\"slw\":{7:F4},\"snx\":{8:F3},\"sny\":{9:F3},\"snz\":{10:F3},\"sbnx\":{11:F3},\"sbny\":{12:F3},\"sbnz\":{13:F3},\"sflx\":{14:F3},\"sfly\":{15:F3},\"sflz\":{16:F3},\"sfrx\":{17:F3},\"sfry\":{18:F3},\"sfrz\":{19:F3},\"sblx\":{20:F3},\"sbly\":{21:F3},\"sblz\":{22:F3},\"sbrx\":{23:F3},\"sbry\":{24:F3},\"sbrz\":{25:F3},\"snflx\":{26:F3},\"snfly\":{27:F3},\"snflz\":{28:F3},\"snfrx\":{29:F3},\"snfry\":{30:F3},\"snfrz\":{31:F3},\"snblx\":{32:F3},\"snbly\":{33:F3},\"snblz\":{34:F3},\"snbrx\":{35:F3},\"snbry\":{36:F3},\"snbrz\":{37:F3},\"sk\":{38},\"skl\":{39},\"skf\":{40}",
@@ -8640,16 +9078,90 @@ namespace YellowBotMenu
                     nbr.x, nbr.y, nbr.z,
                     BananaLegsWalkSim.SpiderSkitterSfxEnabled ? BananaLegsWalkSim.SpiderSkitterSeq : 0,
                     BananaLegsWalkSim.SpiderSkitterIsLeft ? 1 : 0,
-                    BananaLegsWalkSim.SpiderSkitterIsFront ? 1 : 0) + "}\n";
+                    BananaLegsWalkSim.SpiderSkitterIsFront ? 1 : 0);
             }
             else
             {
                 line += string.Format(
                     System.Globalization.CultureInfo.InvariantCulture,
-                    ",\"hs\":0,\"sk\":{0},\"skl\":{1},\"skf\":{2}}}\n",
+                    ",\"hs\":0,\"sk\":{0},\"skl\":{1},\"skf\":{2}",
                     (BananaLegsWalkSim.SpiderSkitterSfxEnabled && BananaLegsWalkSim.CurrentAnimState == BananaLegsWalkSim.WalkSimAnimState.Spider) ? BananaLegsWalkSim.SpiderSkitterSeq : 0,
                     BananaLegsWalkSim.SpiderSkitterIsLeft ? 1 : 0,
                     BananaLegsWalkSim.SpiderSkitterIsFront ? 1 : 0);
+            }
+            if (!puppetWs && QuestFullBodyTracker.IsTrackingActive &&
+                BananaLegsWalkSim.CurrentAnimState != BananaLegsWalkSim.WalkSimAnimState.Spider)
+            {
+                Vector3 hp = SanV3(QuestFullBodyTracker.WorldHipPos);
+                Quaternion hr = SanQ(QuestFullBodyTracker.WorldHipRot);
+                Vector3 flp = SanV3(QuestFullBodyTracker.WorldLeftFootPos);
+                Vector3 flf = SanV3(QuestFullBodyTracker.WorldLeftFootFwd);
+                Vector3 flu = SanV3(QuestFullBodyTracker.WorldLeftFootUp);
+                Vector3 frp = SanV3(QuestFullBodyTracker.WorldRightFootPos);
+                Vector3 frf = SanV3(QuestFullBodyTracker.WorldRightFootFwd);
+                Vector3 fru = SanV3(QuestFullBodyTracker.WorldRightFootUp);
+                bool fhk = QuestFullBodyTracker.HasKnees;
+                line += string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    ",\"fbt\":1,\"fhpx\":{0:F3},\"fhpy\":{1:F3},\"fhpz\":{2:F3},\"fhrx\":{3:F4},\"fhry\":{4:F4},\"fhrz\":{5:F4},\"fhrw\":{6:F4},\"flpx\":{7:F3},\"flpy\":{8:F3},\"flpz\":{9:F3},\"flfx\":{10:F3},\"flfy\":{11:F3},\"flfz\":{12:F3},\"flux\":{13:F3},\"fluy\":{14:F3},\"fluz\":{15:F3},\"frpx\":{16:F3},\"frpy\":{17:F3},\"frpz\":{18:F3},\"frfx\":{19:F3},\"frfy\":{20:F3},\"frfz\":{21:F3},\"frux\":{22:F3},\"fruy\":{23:F3},\"fruz\":{24:F3},\"fhk\":{25}",
+                    hp.x, hp.y, hp.z,
+                    hr.x, hr.y, hr.z, hr.w,
+                    flp.x, flp.y, flp.z,
+                    flf.x, flf.y, flf.z,
+                    flu.x, flu.y, flu.z,
+                    frp.x, frp.y, frp.z,
+                    frf.x, frf.y, frf.z,
+                    fru.x, fru.y, fru.z,
+                    fhk ? 1 : 0);
+                if (fhk)
+                {
+                    Vector3 lkn = SanV3(QuestFullBodyTracker.WorldLeftKneePos);
+                    Vector3 rkn = SanV3(QuestFullBodyTracker.WorldRightKneePos);
+                    line += string.Format(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        ",\"flkx\":{0:F3},\"flky\":{1:F3},\"flkz\":{2:F3},\"frkx\":{3:F3},\"frky\":{4:F3},\"frkz\":{5:F3}",
+                        lkn.x, lkn.y, lkn.z,
+                        rkn.x, rkn.y, rkn.z);
+                }
+                if (QuestFullBodyTracker.HasShKneePoles)
+                {
+                    Vector3 slk = SanV3(QuestFullBodyTracker.ShKneePoleBotL);
+                    Vector3 srk = SanV3(QuestFullBodyTracker.ShKneePoleBotR);
+                    line += string.Format(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        ",\"fhs\":1,\"fslx\":{0:F4},\"fsly\":{1:F4},\"fslz\":{2:F4},\"fsrx\":{3:F4},\"fsry\":{4:F4},\"fsrz\":{5:F4}",
+                        slk.x, slk.y, slk.z,
+                        srk.x, srk.y, srk.z);
+                }
+                else
+                {
+                    line += ",\"fhs\":0";
+                }
+            }
+            else
+            {
+                line += ",\"fbt\":0";
+            }
+            if (!puppetWs && Mode == 124 && NemesisPuppetRide && BananaLegsWalkSim.HasLivePuppetPose)
+            {
+                Quaternion uhr = SanQ(BananaLegsWalkSim.LivePuppetHeadLocalRot);
+                Vector3 ulp = SanV3(BananaLegsWalkSim.LivePuppetLHandLocalPos);
+                Quaternion ulr = SanQ(BananaLegsWalkSim.LivePuppetLHandLocalRot);
+                Vector3 urp = SanV3(BananaLegsWalkSim.LivePuppetRHandLocalPos);
+                Quaternion urr = SanQ(BananaLegsWalkSim.LivePuppetRHandLocalRot);
+                line += string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    ",\"up\":1,\"uhx\":{0:F4},\"uhy\":{1:F4},\"uhz\":{2:F4},\"uhw\":{3:F4},\"ulpx\":{4:F3},\"ulpy\":{5:F3},\"ulpz\":{6:F3},\"ulrx\":{7:F4},\"ulry\":{8:F4},\"ulrz\":{9:F4},\"ulrw\":{10:F4},\"urpx\":{11:F3},\"urpy\":{12:F3},\"urpz\":{13:F3},\"urrx\":{14:F4},\"urry\":{15:F4},\"urrz\":{16:F4},\"urrw\":{17:F4},\"uhp\":{18}",
+                    uhr.x, uhr.y, uhr.z, uhr.w,
+                    ulp.x, ulp.y, ulp.z,
+                    ulr.x, ulr.y, ulr.z, ulr.w,
+                    urp.x, urp.y, urp.z,
+                    urr.x, urr.y, urr.z, urr.w,
+                    BananaLegsWalkSim.LivePuppetHandPos) + "}\n";
+            }
+            else
+            {
+                line += ",\"up\":0}\n";
             }
 
             EnsureSendThreadStarted();
@@ -8657,7 +9169,7 @@ namespace YellowBotMenu
             if (networkSyncTick)
                 Interlocked.Exchange(ref latestSyncLegPacket, payload);
             else
-                latestFastLegPacket = payload;
+                Interlocked.Exchange(ref latestFastLegPacket, payload);
             sendSignal.Set();
         }
 
@@ -8778,12 +9290,27 @@ namespace YellowBotMenu
             sendThread.Start();
         }
 
+        private readonly List<TcpClient> sendClientsScratch = new List<TcpClient>(4);
+        private int sendFairTick;
         private void SendLoop()
         {
             while (!sendThreadStop)
             {
-                byte[] data = Interlocked.Exchange(ref latestSyncLegPacket, null)
-                    ?? Interlocked.Exchange(ref latestFastLegPacket, null);
+                byte[] data = null;
+                // Alternate priority so high-rate leg packets never starve state/command messages
+                if ((sendFairTick++ & 3) == 3)
+                {
+                    lock (sendQueueLock)
+                    {
+                        if (sendQueue.Count > 0)
+                            data = sendQueue.Dequeue();
+                    }
+                }
+                if (data == null)
+                {
+                    data = Interlocked.Exchange(ref latestSyncLegPacket, null)
+                        ?? Interlocked.Exchange(ref latestFastLegPacket, null);
+                }
                 if (data == null)
                 {
                     lock (sendQueueLock)
@@ -8797,23 +9324,26 @@ namespace YellowBotMenu
                     sendSignal.WaitOne(120);
                     continue;
                 }
+                sendClientsScratch.Clear();
                 lock (clients)
                 {
-                    for (int i = clients.Count - 1; i >= 0; i--)
+                    for (int i = 0; i < clients.Count; i++)
+                        sendClientsScratch.Add(clients[i]);
+                }
+                for (int i = 0; i < sendClientsScratch.Count; i++)
+                {
+                    var tcp = sendClientsScratch[i];
+                    try
                     {
-                        var tcp = clients[i];
-                        try
-                        {
-                            if (!tcp.Connected) throw new IOException("Closed");
-                            tcp.NoDelay = true;
-                            tcp.SendTimeout = 50;
-                            tcp.GetStream().Write(data, 0, data.Length);
-                        }
-                        catch
-                        {
-                            try { tcp.Close(); } catch { }
-                            clients.RemoveAt(i);
-                        }
+                        if (!tcp.Connected) throw new IOException("Closed");
+                        tcp.NoDelay = true;
+                        tcp.SendTimeout = 50;
+                        tcp.GetStream().Write(data, 0, data.Length);
+                    }
+                    catch
+                    {
+                        try { tcp.Close(); } catch { }
+                        lock (clients) { clients.Remove(tcp); }
                     }
                 }
             }
@@ -8860,22 +9390,29 @@ namespace YellowBotMenu
                 lastRoom = room;
                 lastRegion = regionName;
             }
-            else if (lastRoom != null && lastRegion != null)
-            {
-                room = lastRoom;
-                regionName = lastRegion;
-            }
             else
             {
+                lastRoom = null;
+                lastRegion = null;
                 hold = true;
             }
 
             VRRig rig = VRRig.LocalRig ?? (GorillaTagger.Instance != null ? GorillaTagger.Instance.offlineVRRig : null);
             bool poseValid = rig != null;
-            Vector3 bodyPos = (Mode == 124 && NemesisPuppetRide)
-                ? BananaLegsWalkSim.GetPuppetPilotPosition()
-                : (rig != null ? rig.transform.position : (head != null ? head.position - Vector3.up * 0.15f : Vector3.zero));
-            Quaternion bodyRot = rig != null ? rig.transform.rotation : Quaternion.identity;
+            bool usePuppetWs = BananaLegsWalkSim.IsPuppetWalkSimActive;
+            bool useLivePuppet = !usePuppetWs && Mode == 124 && NemesisPuppetRide && BananaLegsWalkSim.HasLivePuppetPose;
+            Vector3 bodyPos = usePuppetWs
+                ? BananaLegsWalkSim.PuppetWalkSimPos
+                : (useLivePuppet
+                    ? BananaLegsWalkSim.LivePuppetBodyPos
+                    : ((Mode == 124 && NemesisPuppetRide)
+                        ? BananaLegsWalkSim.GetPuppetPilotPosition()
+                        : (rig != null ? rig.transform.position : (head != null ? head.position - Vector3.up * 0.15f : Vector3.zero))));
+            Quaternion bodyRot = usePuppetWs
+                ? Quaternion.Euler(0f, BananaLegsWalkSim.PuppetWalkSimYaw, 0f)
+                : (useLivePuppet
+                    ? BananaLegsWalkSim.LivePuppetBodyRot
+                    : (rig != null ? rig.transform.rotation : Quaternion.identity));
             Quaternion invBodyRot = Quaternion.Inverse(bodyRot);
 
             Quaternion ReadRigLocalRot(Transform rigTf, Transform targetTf)
@@ -8890,11 +9427,21 @@ namespace YellowBotMenu
             }
 
             Transform rigRoot = rig != null ? rig.transform : null;
-            Quaternion headRot = ReadRigLocalRot(rigRoot, rig != null && rig.head != null ? rig.head.rigTarget : null);
-            Vector3 lHandPos = ReadRigLocalPos(rigRoot, rig != null && rig.leftHand != null ? rig.leftHand.rigTarget : null, new Vector3(-0.18f, 0.9f, 0.15f));
-            Quaternion lHandRot = ReadRigLocalRot(rigRoot, rig != null && rig.leftHand != null ? rig.leftHand.rigTarget : null);
-            Vector3 rHandPos = ReadRigLocalPos(rigRoot, rig != null && rig.rightHand != null ? rig.rightHand.rigTarget : null, new Vector3(0.18f, 0.9f, 0.15f));
-            Quaternion rHandRot = ReadRigLocalRot(rigRoot, rig != null && rig.rightHand != null ? rig.rightHand.rigTarget : null);
+            Quaternion headRot = useLivePuppet
+                ? BananaLegsWalkSim.LivePuppetHeadLocalRot
+                : ReadRigLocalRot(rigRoot, rig != null && rig.head != null ? rig.head.rigTarget : null);
+            Vector3 lHandPos = useLivePuppet
+                ? BananaLegsWalkSim.LivePuppetLHandLocalPos
+                : ReadRigLocalPos(rigRoot, rig != null && rig.leftHand != null ? rig.leftHand.rigTarget : null, new Vector3(-0.18f, 0.9f, 0.15f));
+            Quaternion lHandRot = useLivePuppet
+                ? BananaLegsWalkSim.LivePuppetLHandLocalRot
+                : ReadRigLocalRot(rigRoot, rig != null && rig.leftHand != null ? rig.leftHand.rigTarget : null);
+            Vector3 rHandPos = useLivePuppet
+                ? BananaLegsWalkSim.LivePuppetRHandLocalPos
+                : ReadRigLocalPos(rigRoot, rig != null && rig.rightHand != null ? rig.rightHand.rigTarget : null, new Vector3(0.18f, 0.9f, 0.15f));
+            Quaternion rHandRot = useLivePuppet
+                ? BananaLegsWalkSim.LivePuppetRHandLocalRot
+                : ReadRigLocalRot(rigRoot, rig != null && rig.rightHand != null ? rig.rightHand.rigTarget : null);
 
             int resolvedActor = 0;
             bool resolvedAuto = false;
@@ -8914,7 +9461,7 @@ namespace YellowBotMenu
             }
 
             int targetHz = config != null ? config.GetBotUpdateRateHz() : 60;
-            int rate = Mathf.Clamp(((Mode == 120 && !CopyMovement && !FreezeBots) || (CopyMovement && CopyDelaySeconds <= 0.01f)) ? Mathf.Max(90, targetHz) : targetHz, 5, 144);
+            int rate = Mathf.Clamp(((Mode == 120 && !CopyMovement && !FreezeBots) || (Mode == 124 && (QuestFullBodyTracker.Enabled || usePuppetWs) && !CopyMovement && !FreezeBots) || (CopyMovement && CopyDelaySeconds <= 0.01f)) ? Mathf.Max(90, targetHz) : targetHz, 5, 144);
 
             Color botRgb = CustomBotColor;
             Color myFur = CustomBotColor;
@@ -8997,7 +9544,13 @@ namespace YellowBotMenu
                 nickname = SanitizeNicknameForGorillaTag(Nickname),
                 emote = ActiveEmote,
                 emoteSeq = EmoteSeq,
-                localPlayerEmote = LocalPlayerEmote,
+                localPlayerEmote = LocalPlayerEmote && !ShouldSuppressLocalPlayerEmote(ActiveEmote),
+                hasConcertAnchor = ConcertAnchorActive,
+                concertAnchorPos = ConcertAnchorPos,
+                concertAnchorYaw = ConcertAnchorYaw,
+                concertAnchorGroundY = ConcertAnchorGroundY,
+                concertAnchorSeq = ConcertAnchorSeq,
+                leggedEmotesAtSpawn = LeggedEmotesAnchorAtSpawn,
                 emoteVolume = Mathf.Clamp(EmoteVolume, 1, 10),
                 micVolume = 10,
                 visualizer = VisualizerMode > 0 ? VisualizerMode : (VisualizerEnabled ? 1 : 0),
@@ -9141,6 +9694,8 @@ namespace YellowBotMenu
                 aiConvoMode = AiConvoMode,
                 aiConvoTopic = AiConvoTopic,
                 aiVoiceCommands = AiVoiceCommands,
+                aiSpatialContext = AiSpatialContext ?? "",
+                aiLocalModel = config?.AiLocalModelName ?? "",
                 skyShapeMode = SkyShapeMode,
                 tourStopIndex = TourStopIndex,
                 voiceFilter = Mathf.Clamp(VoiceFilterMode, 0, MenuConfig.VoiceFilterLabels.Length - 1),
@@ -9157,6 +9712,7 @@ namespace YellowBotMenu
                 legIkLeftElbowDir = legIkEL,
                 legIkRightElbowDir = legIkER,
                 nemesisPuppetRide = NemesisPuppetRide,
+                puppetWalkSim = usePuppetWs,
                 walkSimState = BananaLegsWalkSim.CurrentAnimState,
                 walkSimGesture = BananaLegsWalkSim.CurrentGesture,
                 walkSimHeadGesture = BananaLegsWalkSim.CurrentHeadGesture,
@@ -10650,7 +11206,7 @@ namespace YellowBotMenu
             slotNavDir = null;
             slotNavLookPos = null;
 
-            bool anyAi = (Mode == 30 || Mode == 38 || Mode == 79);
+            bool anyAi = (Mode == 30 || Mode == 38 || Mode == 45 || Mode == 79);
             if (!anyAi && SlotOverrides.Count > 0)
             {
                 foreach (var ov in SlotOverrides.Values)
@@ -10662,16 +11218,168 @@ namespace YellowBotMenu
                     }
                 }
             }
-            if (!anyAi) return;
+            bool guiOpen = config != null && config.AiLoggingGuiEnabled;
+            if (!anyAi && !guiOpen)
+            {
+                AiNavDebug.HasLeadBot = false;
+                AiNavDebug.HasGoal = false;
+                AiNavDebug.StateLabel = "idle";
+                return;
+            }
 
             int[] slots;
             float[] px, py, pz;
+            float[] rx, ry, rz, rw;
+            int[] actors;
             lock (telemetryLock)
             {
                 slots = lastBotSlots;
                 px = lastBotPx; py = lastBotPy; pz = lastBotPz;
+                rx = lastBotRx; ry = lastBotRy; rz = lastBotRz; rw = lastBotRw;
+                actors = lastBotActors;
             }
-            if (slots == null || slots.Length == 0) return;
+
+            // Always gather live real-player positions relative to lead bot (or local player if no bots spawned yet)
+            Vector3 refPos = playerBodyPos;
+            Vector3 refFwd = Vector3.forward;
+            try
+            {
+                if (Camera.main != null)
+                {
+                    Vector3 cf = Camera.main.transform.forward;
+                    cf.y = 0f;
+                    if (cf.sqrMagnitude > 0.01f) refFwd = cf.normalized;
+                }
+            }
+            catch { }
+
+            bool hasLeadBot = false;
+            int leadActorNr = -1;
+            if (slots != null && slots.Length > 0 && px != null && px.Length > 0)
+            {
+                refPos = new Vector3(px[0], py[0], pz[0]);
+                hasLeadBot = true;
+                if (actors != null && actors.Length > 0) leadActorNr = actors[0];
+                if (rx != null && rx.Length > 0 && rw != null && rw.Length > 0)
+                {
+                    Quaternion bq = new Quaternion(rx[0], ry[0], rz[0], rw[0]);
+                    float qSq = bq.x * bq.x + bq.y * bq.y + bq.z * bq.z + bq.w * bq.w;
+                    if (qSq > 0.1f && !float.IsNaN(qSq))
+                    {
+                        Vector3 bf = bq * Vector3.forward;
+                        bf.y = 0f;
+                        if (bf.sqrMagnitude > 0.01f) refFwd = bf.normalized;
+                    }
+                }
+            }
+            Vector3 refRight = new Vector3(refFwd.z, 0f, -refFwd.x);
+
+            // Build infected set once so we know if lead bot is lava / which players are lava
+            var infectedSet = new HashSet<int>();
+            try
+            {
+                int[] inf = GetCurrentInfectedActors();
+                if (inf != null)
+                    for (int k = 0; k < inf.Length; k++) infectedSet.Add(inf[k]);
+            }
+            catch { }
+
+            var botActorSet = new HashSet<int>();
+            if (actors != null)
+                for (int k = 0; k < actors.Length; k++)
+                    if (actors[k] > 0) botActorSet.Add(actors[k]);
+
+            var nearbyList = AiNavDebug.NearbyPlayers;
+            nearbyList.Clear();
+            bool leadIsLava = leadActorNr > 0 && infectedSet.Contains(leadActorNr);
+            NearbyPlayerInfo manualTarget = null;
+            NearbyPlayerInfo recentSpeakerTarget = null;
+            NearbyPlayerInfo nearestUntagged = null;
+            float bestUntaggedDist = float.MaxValue;
+            float now = Time.realtimeSinceStartup;
+            bool speakerRecent = !string.IsNullOrEmpty(AiLastSpeaker) && (now - AiLastSpeakerAt) < 12f;
+
+            try
+            {
+                var rigs = UnityEngine.Object.FindObjectsByType<VRRig>(FindObjectsSortMode.None);
+                for (int i = 0; i < rigs.Length; i++)
+                {
+                    VRRig rig = rigs[i];
+                    if (rig == null) continue;
+                    var creator = rig.creator;
+                    int actorNr = creator != null ? creator.ActorNumber : -1;
+                    if (actorNr > 0 && botActorSet.Contains(actorNr)) continue;
+                    if (rig == VRRig.LocalRig && !hasLeadBot) continue;
+
+                    string nm = (creator != null && !string.IsNullOrWhiteSpace(creator.NickName))
+                        ? creator.NickName
+                        : (rig == VRRig.LocalRig ? (PhotonNetwork.LocalPlayer?.NickName ?? "You") : "Player");
+                    Vector3 pos = rig.transform.position;
+                    Vector3 d = pos - refPos;
+                    float dist = d.magnitude;
+                    bool isLava = actorNr > 0 && infectedSet.Contains(actorNr);
+
+                    Vector3 dFlat = new Vector3(d.x, 0f, d.z);
+                    float fDot = dFlat.sqrMagnitude > 0.01f ? Vector3.Dot(dFlat.normalized, refFwd) : 1f;
+                    float rDot = dFlat.sqrMagnitude > 0.01f ? Vector3.Dot(dFlat.normalized, refRight) : 0f;
+                    string horiz = fDot > 0.55f ? "in front of me" : fDot < -0.55f ? "behind me" : (rDot >= 0f ? "on my right" : "on my left");
+                    string vert = d.y > 1.8f ? ", up high" : d.y < -1.6f ? ", down below" : "";
+
+                    var info = new NearbyPlayerInfo
+                    {
+                        ActorNr = actorNr,
+                        Name = nm,
+                        Position = pos,
+                        Distance = dist,
+                        RelativeDesc = $"{dist:0} m {horiz}{vert}",
+                        IsLava = isLava
+                    };
+                    nearbyList.Add(info);
+
+                    if (ManualWalkToActorNr > 0 && actorNr == ManualWalkToActorNr)
+                        manualTarget = info;
+                    if (speakerRecent && string.Equals(nm, AiLastSpeaker, StringComparison.OrdinalIgnoreCase))
+                        recentSpeakerTarget = info;
+                    if (!isLava && dist < bestUntaggedDist && dist > 0.5f)
+                    {
+                        bestUntaggedDist = dist;
+                        nearestUntagged = info;
+                    }
+                }
+            }
+            catch { }
+            nearbyList.Sort((a, b) => a.Distance.CompareTo(b.Distance));
+
+            // Compact spatial context pushed to BotEngine for local LLM situational awareness
+            var ctxSb = new System.Text.StringBuilder(160);
+            ctxSb.Append("Room=").Append(string.IsNullOrEmpty(EngineRoom) ? "Offline" : EngineRoom);
+            ctxSb.Append(" Zone=").Append(CurrentZoneName());
+            ctxSb.Append(" Action=").Append(AiNavDebug.StateLabel);
+            if (nearbyList.Count > 0)
+            {
+                ctxSb.Append(" Nearby: ");
+                int take = Math.Min(4, nearbyList.Count);
+                for (int i = 0; i < take; i++)
+                {
+                    if (i > 0) ctxSb.Append(", ");
+                    var np = nearbyList[i];
+                    ctxSb.Append(np.Name).Append(np.IsLava ? "(lava)" : "").Append($"({np.RelativeDesc})");
+                }
+            }
+            AiSpatialContext = ctxSb.ToString();
+
+            AiNavDebug.LeadBotPos = refPos;
+            AiNavDebug.LeadBotForward = refFwd;
+            AiNavDebug.HasLeadBot = hasLeadBot;
+
+            if (!anyAi || slots == null || slots.Length == 0)
+            {
+                AiNavDebug.HasGoal = false;
+                AiNavDebug.Waypoints.Clear();
+                AiNavDebug.PathCount = 0;
+                if (Mode == 45) AiNavDebug.StateLabel = AiIsSpeaking ? $"talking to {AiLastSpeaker}" : "standing & listening";
+                return;
+            }
 
             int maxSlot = 0;
             for (int i = 0; i < slots.Length; i++)
@@ -10685,7 +11393,7 @@ namespace YellowBotMenu
                 slotNavLookPos[i] = new Vector3(NoNav, NoNav, NoNav);
 
             int mask = MapCollisionMask();
-            float now = Time.realtimeSinceStartup;
+            bool loggedLead = false;
 
             for (int i = 0; i < slots.Length; i++)
             {
@@ -10706,9 +11414,10 @@ namespace YellowBotMenu
 
                 float movedSq = (new Vector2(botPos.x - ag.LastPos.x, botPos.z - ag.LastPos.z)).sqrMagnitude;
                 ag.LastPos = botPos;
-                if (movedSq < 0.0004f) ag.StuckTimer += 0.04f;
-                else ag.StuckTimer = Mathf.Max(0f, ag.StuckTimer - 0.06f);
+                if (movedSq < 0.0004f) ag.StuckTimer += 0.05f;
+                else ag.StuckTimer = Mathf.Max(0f, ag.StuckTimer - 0.07f);
 
+                bool forceGoalReplan = false;
                 if (effMode == 38)
                 {
                     int stopIdx = Mathf.Clamp(TourStopIndex, 0, ForestTourLandmarks.Length - 1);
@@ -10716,31 +11425,68 @@ namespace YellowBotMenu
                     Vector3 goal = (Vector3.Distance(playerBodyPos, ForestTourLandmarks[0]) <= 50f)
                         ? lm
                         : (playerBodyPos + (lm - ForestTourLandmarks[0]) * 0.45f);
-                    if (!ag.HasGoal || Vector2.Distance(new Vector2(ag.GoalPos.x, ag.GoalPos.z), new Vector2(goal.x, goal.z)) > 1.0f)
-                    {
-                        ag.GoalPos = goal;
-                        ag.HasGoal = true;
-                        ag.NextPathAt = 0f;
-                    }
+                    ag.GoalPos = goal;
+                    ag.HasGoal = true;
+                    ag.StateLabel = $"tour: {TourStopLabels[stopIdx]}";
+                }
+                else if (manualTarget != null)
+                {
+                    ag.GoalPos = manualTarget.Position;
+                    ag.HasGoal = true;
+                    ag.StateLabel = $"walking to {manualTarget.Name}";
+                }
+                else if (AiIsSpeaking && recentSpeakerTarget != null)
+                {
+                    ag.GoalPos = recentSpeakerTarget.Position;
+                    ag.HasGoal = true;
+                    ag.StateLabel = $"talking to {recentSpeakerTarget.Name}";
+                }
+                else if (recentSpeakerTarget != null && recentSpeakerTarget.Distance > 2.2f && recentSpeakerTarget.Distance < 25f)
+                {
+                    ag.GoalPos = recentSpeakerTarget.Position;
+                    ag.HasGoal = true;
+                    ag.StateLabel = $"approaching {recentSpeakerTarget.Name}";
+                }
+                else if (leadIsLava && nearestUntagged != null)
+                {
+                    ag.GoalPos = nearestUntagged.Position;
+                    ag.HasGoal = true;
+                    ag.StateLabel = $"chasing {nearestUntagged.Name}";
                 }
                 else
                 {
                     bool reachedGoal = ag.HasGoal && new Vector2(ag.GoalPos.x - botPos.x, ag.GoalPos.z - botPos.z).magnitude < 1.35f;
-                    if (!ag.HasGoal || reachedGoal || ag.StuckTimer > 1.8f || now >= ag.NextGoalAt)
+                    if (!ag.HasGoal || reachedGoal || ag.StuckTimer > 1.25f || now >= ag.NextGoalAt)
                     {
+                        if (ag.StuckTimer > 1.25f) ag.StateLabel = "rerouting";
                         ag.StuckTimer = 0f;
-                        ag.GoalPos = PickAiRoamGoal(playerBodyPos, playerSurfaceY, botPos, s, mask);
+                        forceGoalReplan = true;
+                        // Alternate between visiting real lobby players and exploring walkable map spots
+                        if (nearbyList.Count > 0 && UnityEngine.Random.value < 0.55f)
+                        {
+                            var pick = nearbyList[UnityEngine.Random.Range(0, Math.Min(nearbyList.Count, 5))];
+                            ag.GoalPos = pick.Position;
+                            ag.StateLabel = $"visiting {pick.Name}";
+                        }
+                        else
+                        {
+                            ag.GoalPos = PickAiRoamGoal(playerBodyPos, playerSurfaceY, botPos, s, mask);
+                            ag.StateLabel = "wandering";
+                        }
                         ag.HasGoal = true;
-                        ag.NextGoalAt = now + UnityEngine.Random.Range(6.5f, 12.0f);
-                        ag.NextPathAt = 0f;
+                        ag.NextGoalAt = now + UnityEngine.Random.Range(5.0f, 9.5f);
                     }
                 }
 
-                if (now >= ag.NextPathAt || ag.Waypoints.Count == 0)
+                float goalShift = Vector2.Distance(new Vector2(ag.GoalPos.x, ag.GoalPos.z), new Vector2(ag.LastPlannedGoal.x, ag.LastPlannedGoal.z));
+                if (forceGoalReplan || now >= ag.NextPathAt || ag.Waypoints.Count == 0 || goalShift > 1.2f || ag.StuckTimer > 0.75f)
                 {
-                    ag.NextPathAt = now + 0.45f;
+                    var swPlan = System.Diagnostics.Stopwatch.StartNew();
+                    ag.NextPathAt = now + 0.25f;
+                    ag.LastPlannedGoal = ag.GoalPos;
                     BuildAiGridAStarPath(botPos, ag.GoalPos, mask, ag.Waypoints);
                     ag.WpIndex = 0;
+                    ag.LastPlanMs = (float)swPlan.Elapsed.TotalMilliseconds;
                 }
 
                 while (ag.WpIndex < ag.Waypoints.Count - 1)
@@ -10755,6 +11501,23 @@ namespace YellowBotMenu
                 Vector3 toWp = lookTarget - botPos;
                 toWp.y = 0f;
                 float dist = toWp.magnitude;
+
+                if (!loggedLead)
+                {
+                    loggedLead = true;
+                    AiNavDebug.GoalPos = ag.GoalPos;
+                    AiNavDebug.HasGoal = ag.HasGoal;
+                    AiNavDebug.StateLabel = ag.StateLabel;
+                    AiNavDebug.GoalDistMeters = Vector2.Distance(new Vector2(botPos.x, botPos.z), new Vector2(ag.GoalPos.x, ag.GoalPos.z));
+                    AiNavDebug.StuckTimer = ag.StuckTimer;
+                    AiNavDebug.LastPlanMs = ag.LastPlanMs;
+                    AiNavDebug.Waypoints.Clear();
+                    for (int wi = ag.WpIndex; wi < ag.Waypoints.Count; wi++)
+                        AiNavDebug.Waypoints.Add(ag.Waypoints[wi]);
+                    AiNavDebug.PathCount = AiNavDebug.Waypoints.Count;
+                    AiNavDebug.MapAlertText = ag.StuckTimer > 0.65f ? "BANANABOT LOOKS AT THE MAP: finding a way out" : (ag.StateLabel.StartsWith("chasing") ? $"HUNTING: {ag.StateLabel.Substring(8)}" : "");
+                }
+
                 if (dist < 0.2f)
                 {
                     slotNavDir[s] = Vector3.zero;
@@ -10763,6 +11526,19 @@ namespace YellowBotMenu
                 }
 
                 Vector3 desired = toWp / dist;
+                // Add gentle separation away from other bots so squads don't stack inside each other
+                Vector3 sep = Vector3.zero;
+                for (int bi = 0; bi < slots.Length; bi++)
+                {
+                    if (bi == i) continue;
+                    Vector3 diff = new Vector3(botPos.x - px[bi], 0f, botPos.z - pz[bi]);
+                    float dSq = diff.sqrMagnitude;
+                    if (dSq > 0.001f && dSq < 1.15f * 1.15f)
+                        sep += diff.normalized * (1.15f - Mathf.Sqrt(dSq)) * 0.45f;
+                }
+                if (sep.sqrMagnitude > 0.001f)
+                    desired = (desired + sep).normalized;
+
                 Vector3 steered = SteerWithWhiskers(botPos, desired, mask);
                 float throttle = Mathf.Clamp01(dist > 1.2f ? 1.0f : dist / 1.2f);
                 slotNavDir[s] = new Vector3(steered.x, throttle, steered.z);
@@ -10822,8 +11598,9 @@ namespace YellowBotMenu
         private static void BuildAiGridAStarPath(Vector3 startWorld, Vector3 goalWorld, int mask, List<Vector3> outPath)
         {
             outPath.Clear();
-            const float cell = 1.0f;
-            const int maxExpansions = 72;
+            const float cell = 0.85f;
+            const int maxExpansions = 160;
+            const int searchRadius = 18;
 
             float refY = startWorld.y - 0.56f;
             Vector3 startGround = new Vector3(startWorld.x, refY, startWorld.z);
@@ -10876,7 +11653,7 @@ namespace YellowBotMenu
                 {
                     int nx = cx + AiNbrDx[d];
                     int nz = cz + AiNbrDz[d];
-                    if (Mathf.Abs(nx) > 12 || Mathf.Abs(nz) > 12) continue;
+                    if (Mathf.Abs(nx) > searchRadius || Mathf.Abs(nz) > searchRadius) continue;
                     int nk = PackGridKey(nx, nz);
                     if (closed.Contains(nk)) continue;
 
@@ -10920,13 +11697,27 @@ namespace YellowBotMenu
             }
             for (int i = rev.Count - 1; i >= 0; i--)
                 outPath.Add(rev[i]);
+            SmoothPathWithLineOfSight(outPath, mask);
             if (outPath.Count == 0)
                 outPath.Add(goalWorld);
         }
 
+        private static void SmoothPathWithLineOfSight(List<Vector3> path, int mask)
+        {
+            if (path.Count <= 2) return;
+            int i = 0;
+            while (i < path.Count - 2)
+            {
+                if (CanStepBetween(path[i], path[i + 2], mask))
+                    path.RemoveAt(i + 1);
+                else
+                    i++;
+            }
+        }
+
         private static Vector3 SteerWithWhiskers(Vector3 botPos, Vector3 desired, int mask)
         {
-            float[] anglesDeg = { 0f, 32f, -32f, 68f, -68f };
+            float[] anglesDeg = { 0f, 22f, -22f, 45f, -45f, 72f, -72f, 100f, -100f };
             Vector3 origin = botPos + Vector3.up * 0.05f;
             float bestScore = -10f;
             Vector3 bestDir = desired;
@@ -10939,13 +11730,13 @@ namespace YellowBotMenu
                 dir.Normalize();
 
                 float score = Vector3.Dot(dir, desired);
-                if (Physics.SphereCast(origin, 0.22f, dir, out RaycastHit hit, 1.35f, mask, QueryTriggerInteraction.Ignore))
-                    score -= (1.35f - hit.distance) * 1.4f;
+                if (Physics.SphereCast(origin, 0.24f, dir, out RaycastHit hit, 1.55f, mask, QueryTriggerInteraction.Ignore))
+                    score -= (1.55f - hit.distance) * 1.35f;
 
                 // Penalize steep drop-offs ahead so bot stays on walkable ledges.
-                Vector3 ahead = botPos + dir * 0.95f + Vector3.up * 0.6f;
-                if (!Physics.Raycast(ahead, Vector3.down, out RaycastHit dropHit, 2.2f, mask, QueryTriggerInteraction.Ignore) || dropHit.normal.y < 0.55f)
-                    score -= 0.95f;
+                Vector3 ahead = botPos + dir * 1.05f + Vector3.up * 0.6f;
+                if (!Physics.Raycast(ahead, Vector3.down, out RaycastHit dropHit, 2.4f, mask, QueryTriggerInteraction.Ignore) || dropHit.normal.y < 0.55f)
+                    score -= 0.90f;
 
                 if (score > bestScore)
                 {
@@ -11306,9 +12097,30 @@ namespace YellowBotMenu
             ClearPhysicsProxies();
             BananaLegsWalkSim.ClearLocalEmoteFrame();
             BananaEmoteWheel.StopLocalSoloEmote();
-            try { BroadcastLine("{\"t\":\"quit\"}\n"); } catch { }
+            try
+            {
+                byte[] quitBytes = Encoding.UTF8.GetBytes("{\"t\":\"quit\"}\n");
+                lock (clients)
+                {
+                    foreach (var tcp in clients)
+                    {
+                        try
+                        {
+                            if (tcp.Connected)
+                            {
+                                tcp.SendTimeout = 50;
+                                tcp.GetStream().Write(quitBytes, 0, quitBytes.Length);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
             sendThreadStop = true;
             try { sendSignal.Set(); } catch { }
+            try { if (sendThread != null && sendThread.IsAlive) sendThread.Join(150); } catch { }
+            sendThread = null;
             try { cts?.Cancel(); } catch { }
             try { listener?.Stop(); } catch { }
             listener = null;
@@ -11359,6 +12171,21 @@ namespace YellowBotMenu
             public string t;
             public string msg;
             public string kind;
+            public string speaker;
+            public string text;
+            public string model;
+            public string backend;
+            public int ms;
+            public bool warm;
+            public bool pulling;
+            public string pullText;
+            public float lvl;
+            public bool thinking;
+            public bool speaking;
+            public string lastSpeaker;
+            public string lastHeard;
+            public string lastReply;
+            public string[] models;
             public int mode;
             public int emote;
             public bool freeze;
@@ -11470,6 +12297,12 @@ namespace YellowBotMenu
             public string nickname;
             public int emote, emoteSeq, emoteVolume, micVolume;
             public bool localPlayerEmote;
+            public bool hasConcertAnchor;
+            public Vector3 concertAnchorPos;
+            public float concertAnchorYaw;
+            public float concertAnchorGroundY;
+            public int concertAnchorSeq;
+            public bool leggedEmotesAtSpawn;
             public int visualizer, visualizerStrength;
             public float micLevel;
             public int serializationRate;
@@ -11604,6 +12437,8 @@ namespace YellowBotMenu
             public int aiConvoMode;
             public int aiConvoTopic;
             public bool aiVoiceCommands;
+            public string aiSpatialContext;
+            public string aiLocalModel;
             public int skyShapeMode;
             public int tourStopIndex;
             public int voiceFilter;
@@ -11620,6 +12455,7 @@ namespace YellowBotMenu
             public Vector3 legIkLeftElbowDir;
             public Vector3 legIkRightElbowDir;
             public bool nemesisPuppetRide;
+            public bool puppetWalkSim;
             public int walkSimState;
             public int walkSimGesture;
             public int walkSimHeadGesture;

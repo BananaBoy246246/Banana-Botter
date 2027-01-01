@@ -142,7 +142,8 @@ namespace YellowBotMenu
             if (client == null && reconnectAt > 0f && Time.realtimeSinceStartup >= reconnectAt)
             {
                 reconnectAt = -1f;
-                if (PhotonNetwork.InRoom && BananaLegsWalkSim.ActiveBridge != null && BananaLegsWalkSim.ActiveBridge.Summoned)
+                if (PhotonNetwork.InRoom && BananaLegsWalkSim.ActiveBridge != null && BananaLegsWalkSim.ActiveBridge.Summoned &&
+                    (BananaLegsWalkSim.ActiveBridge.Mode == 120 || BananaLegsWalkSim.BotLegsModeRequested))
                 {
                     float nowLog = Time.realtimeSinceStartup;
                     if (reconnectAttempts <= 1 || nowLog - lastReconnectRequestLogAt >= 5.0f)
@@ -465,8 +466,18 @@ namespace YellowBotMenu
                 if (regionsTriedCount < FallbackRegions.Length)
                 {
                     regionsTriedCount++;
-                    regionIndex = (regionIndex + 1) % FallbackRegions.Length;
-                    nextRegionToConnect = FallbackRegions[regionIndex];
+                    string liveReg = (PhotonNetwork.InRoom && !string.IsNullOrEmpty(PhotonNetwork.CloudRegion))
+                        ? PhotonNetwork.CloudRegion.TrimEnd('*').Trim().ToLowerInvariant()
+                        : null;
+                    if (regionsTriedCount == 1 && !string.IsNullOrEmpty(liveReg) && !string.Equals(liveReg, currentRegion, StringComparison.OrdinalIgnoreCase))
+                    {
+                        nextRegionToConnect = liveReg;
+                    }
+                    else
+                    {
+                        regionIndex = (regionIndex + 1) % FallbackRegions.Length;
+                        nextRegionToConnect = FallbackRegions[regionIndex];
+                    }
                     pendingRegionSwitch = true;
                     Log($"\"{activeCfg.room}\" not found in {currentRegion}; switching to {nextRegionToConnect}...");
                     try { client.Disconnect(); } catch { }
@@ -604,6 +615,7 @@ namespace YellowBotMenu
             // Disable native right-hand hold weld whenever the right hand actively animates (emotes, Clap, HandsUp, Spider)
             // so remote clients never whip/detach the leg bot along with the swinging right hand.
             bool allowHoldWeld = !emotePlaying
+                && !QuestFullBodyTracker.IsTrackingActive
                 && BananaLegsWalkSim.CurrentGesture != BananaLegsWalkSim.WalkSimGesture.Clap
                 && BananaLegsWalkSim.CurrentGesture != BananaLegsWalkSim.WalkSimGesture.HandsUp
                 && BananaLegsWalkSim.CurrentAnimState != BananaLegsWalkSim.WalkSimAnimState.Spider;
@@ -633,6 +645,12 @@ namespace YellowBotMenu
                 // Flip elbow poles upward so vanilla GorillaIK bends the back spider legs into a high ^ arch.
                 ikEL = -ikEL;
                 ikER = -ikER;
+            }
+            else if (hasIk && !emotePlaying && BananaLegsWalkSim.CurrentAnimState != BananaLegsWalkSim.WalkSimAnimState.Spider &&
+                     QuestFullBodyTracker.IsTrackingActive && QuestFullBodyTracker.HasShKneePoles)
+            {
+                ikEL = QuestFullBodyTracker.ShKneePoleBotL;
+                ikER = QuestFullBodyTracker.ShKneePoleBotR;
             }
             int holdViewId = 0;
             Vector3 holdOff = Vector3.zero;

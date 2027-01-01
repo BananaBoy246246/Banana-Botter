@@ -1809,6 +1809,7 @@ public static class MicPipeline
                         activeSoloSlots = soloTtsTracks.Keys.ToHashSet();
                     gen = Volatile.Read(ref emoteGeneration);
                     opus = MixAndEncodeOneFrameLocked(out targets, out naturalEnded);
+                    naturalEnded = naturalEnded && soundboardTracks.Count == 0 && ttsPcm == null && !ttsDraining && !CopyTargetMic && !CopyDefaultMic;
                     if (splitMode)
                         puppetMicOpus = MixAndEncodePuppetMicFrameLocked(out puppetMicTargets);
                 }
@@ -1831,7 +1832,7 @@ public static class MicPipeline
                             vc.Enqueue(opus);
                         }
                     }
-                    if (naturalEnded && targets != null && soundboardTracks.Count == 0 && ttsPcm == null && !ttsDraining && !CopyTargetMic && !CopyDefaultMic)
+                    if (naturalEnded && targets != null)
                     {
                         byte[] stopOpus = GetSilentOpusFrame();
                         for (int i = 0; i < targets.Length; i++)

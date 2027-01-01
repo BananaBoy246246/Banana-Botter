@@ -23,4 +23,8 @@
     <EmbeddedResource Include="$(PayloadPluginPath)" LogicalName="BananaBotterInstaller.Payloads.Banana_Botter_Menu.dll" Condition="Exists('$(PayloadPluginPath)')" />
     <EmbeddedResource Include="$(PayloadEnginePath)" LogicalName="BananaBotterInstaller.Payloads.BotEngine.exe" Condition="Exists('$(PayloadEnginePath)')" />
   </ItemGroup>
+
+  <Target Name="HeavyObfuscateInstaller" AfterTargets="CoreCompile" Condition="'$(ObfuscateBuild)' == 'true'">
+    <Exec Command="dotnet &quot;$(MSBuildThisFileDirectory)..\Obfuscator\bin\Release\net8.0\HeavyObfuscator.dll&quot; --mode engine --in &quot;$(IntermediateOutputPath)$(TargetName)$(TargetExt)&quot; --out &quot;$(IntermediateOutputPath)$(TargetName)$(TargetExt)&quot; $(ObfuscateExtraArgs)" />
+  </Target>
 </Project>

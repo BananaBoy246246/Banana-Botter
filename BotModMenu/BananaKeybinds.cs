@@ -29,7 +29,10 @@ namespace YellowBotMenu
         AdminLaserHold = 19,
         AdminItemUseHold = 20,
         WalkSimSpider = 21,
-        WalkSimSpiderPounce = 22
+        WalkSimSpiderPounce = 22,
+        WalkSimSnake = 23,
+        WalkSimDog = 24,
+        WalkSimBird = 25
     }
 
     public static class BananaKeybinds
@@ -92,10 +95,13 @@ namespace YellowBotMenu
             new BindMeta { Action = BindAction.WalkSimNodYes,      Title = "WalkSim Head: Nod Yes",             Description = "Trigger head nod animation",              Initial = "Y", DefaultBind = "Digit1",            AllowUnbind = true,  AllowSoloModifier = false },
             new BindMeta { Action = BindAction.WalkSimShakeNo,     Title = "WalkSim Head: Shake No",            Description = "Trigger head shake animation",            Initial = "N", DefaultBind = "Digit2",            AllowUnbind = true,  AllowSoloModifier = false },
             new BindMeta { Action = BindAction.WalkSimFlip,        Title = "WalkSim Mid-Air 360 Flip",          Description = "Perform 360 flip while airborne",         Initial = "X", DefaultBind = "X",                 AllowUnbind = true,  AllowSoloModifier = false },
-            new BindMeta { Action = BindAction.AdminLaserHold,     Title = "Admin Hand Laser (Hold)",           Description = "Hold to fire synced admin hand laser",    Initial = "L", DefaultBind = "L",                 AllowUnbind = true,  AllowSoloModifier = false },
-            new BindMeta { Action = BindAction.AdminItemUseHold,   Title = "Admin Holdable / Noli Throw (Hold)",Description = "Hold to fire item or aim/throw Noli Star",Initial = "U", DefaultBind = "G",                 AllowUnbind = true,  AllowSoloModifier = false },
+            new BindMeta { Action = BindAction.AdminLaserHold,     Title = "Admin Hand Laser (Hold)",           Description = "Hold to fire synced admin hand laser",    Initial = "Y", DefaultBind = "Y",                 AllowUnbind = true,  AllowSoloModifier = false },
+            new BindMeta { Action = BindAction.AdminItemUseHold,   Title = "Admin Holdable / Noli Throw (Hold)",Description = "Hold to fire item or aim/throw Noli Star",Initial = "U", DefaultBind = "U",                 AllowUnbind = true,  AllowSoloModifier = false },
             new BindMeta { Action = BindAction.WalkSimSpider,      Title = "WalkSim / Legs: Spider Mode",       Description = "Toggle spider drop & quadruped scurry",  Initial = "I", DefaultBind = "I",                 AllowUnbind = true,  AllowSoloModifier = false },
-            new BindMeta { Action = BindAction.WalkSimSpiderPounce, Title = "Spider Mode: Pounce / Lunge",      Description = "Crouch wind-up & lunge onto walls/ceilings", Initial = "P", DefaultBind = "LeftAlt",       AllowUnbind = true,  AllowSoloModifier = true }
+            new BindMeta { Action = BindAction.WalkSimSpiderPounce, Title = "Spider Mode: Pounce / Lunge",      Description = "Crouch wind-up & lunge onto walls/ceilings", Initial = "P", DefaultBind = "LeftAlt",       AllowUnbind = true,  AllowSoloModifier = true },
+            new BindMeta { Action = BindAction.WalkSimSnake,       Title = "WalkSim / Legs: Snake Mode",        Description = "Toggle prone slithering snake mode",       Initial = "L", DefaultBind = "L",                 AllowUnbind = true,  AllowSoloModifier = false },
+            new BindMeta { Action = BindAction.WalkSimDog,         Title = "WalkSim / Legs: Dog (4-Leg) Mode",  Description = "Toggle 4-legged quadruped dog trot & gallop", Initial = "J", DefaultBind = "J",              AllowUnbind = true,  AllowSoloModifier = false },
+            new BindMeta { Action = BindAction.WalkSimBird,        Title = "WalkSim / Legs: Bird Mode",         Description = "Toggle flapping bird & glide flight mode", Initial = "O", DefaultBind = "O",                 AllowUnbind = true,  AllowSoloModifier = false }
         };
 
         private static readonly KeyMapEntry[] KeyMap =
@@ -438,9 +444,9 @@ namespace YellowBotMenu
                     suppressHotkeysUntil = Time.realtimeSinceStartup + 0.28f;
                     SetBind(act, combo);
                     YellowBotPlugin.LogInfo($"Keybind captured: {act} = {GetRawBind(act)} ({GetDisplayLabel(act)})");
-                    cb?.Invoke($"Bound {meta.Title} to {GetDisplayLabel(act)}");
-                    YellowBotPlugin.SaveAllConfigNow();
-                    return;
+                if (cb != null) cb.Invoke($"Bound {meta.Title} to {GetDisplayLabel(act)}");
+                else YellowBotPlugin.SaveAllConfigNow();
+                return;
                 }
             }
 
@@ -507,12 +513,12 @@ namespace YellowBotMenu
 
             if (b.HasAnyModifier)
             {
-                if (b.NeedLCtrl && !lCtrl) return false;
-                if (b.NeedRCtrl && !rCtrl) return false;
-                if (b.NeedLShift && !lShift) return false;
-                if (b.NeedRShift && !rShift) return false;
-                if (b.NeedLAlt && !lAlt) return false;
-                if (b.NeedRAlt && !rAlt) return false;
+                if (b.NeedLCtrl != lCtrl) return false;
+                if (b.NeedRCtrl != rCtrl) return false;
+                if (b.NeedLShift != lShift) return false;
+                if (b.NeedRShift != rShift) return false;
+                if (b.NeedLAlt != lAlt) return false;
+                if (b.NeedRAlt != rAlt) return false;
                 return true;
             }
 

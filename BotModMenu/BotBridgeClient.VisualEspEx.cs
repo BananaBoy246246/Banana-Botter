@@ -381,7 +381,7 @@ namespace YellowBotMenu
             if (rig == null) return MenuConfig.NeonYellow;
             try
             {
-                string matName = rig.mainSkin?.material != null ? rig.mainSkin.material.name : "";
+                string matName = rig.mainSkin != null && rig.mainSkin.sharedMaterial != null ? rig.mainSkin.sharedMaterial.name : "";
                 if (!string.IsNullOrEmpty(matName))
                 {
                     string low = matName.ToLowerInvariant();

@@ -4952,8 +4952,8 @@ public static class Program
             // Verify "Hey BananaBot" wake word, phonetic variants, SAPI audio conditioning, spoken math, trivia, & no gibberish echo
             {
                 var defCfg = new AiConfig();
-                if (!string.Equals(defCfg.WakeWord, "Hey BananaBot", StringComparison.Ordinal))
-                    throw new Exception($"Selftest #52: default AiConfig.WakeWord expected 'Hey BananaBot', got '{defCfg.WakeWord}'");
+                if (!string.Equals(defCfg.WakeWord, "", StringComparison.Ordinal))
+                    throw new Exception($"Selftest #52: default AiConfig.WakeWord expected '' (direct chat), got '{defCfg.WakeWord}'");
                 if (defCfg.VoicePauseEndMs < 500)
                     throw new Exception($"Selftest #52: default AiConfig.VoicePauseEndMs too low ({defCfg.VoicePauseEndMs})");
 
@@ -10460,6 +10460,1029 @@ public static class Program
                     throw new Exception($"Selftest #98: Full spider (76 deg) expected upward IK & -68 deg head (L.z={trFullL.LeftElbowDir.z:F2}, hDot={fullHDot:F4})");
 
                 Console.WriteLine("[PASS] Spider Wall-Climb, Upside-Down Ceiling & Uneven-Ground Surface IK (Modes 120, 124) verified.");
+            }
+
+            // Selftest #99: Quest 3 / 3S Full-Body Tracking (FBT) Leg Rig (Modes 120 & 124)
+            {
+                static float FbtDist3(V3 a, V3 b) =>
+                    (float)Math.Sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+                static V3 FbtHandToWorld(BotFormationPose fp, V3 loc)
+                {
+                    V3 r = RigMath.Rotate(RigMath.Normalize(fp.BodyRot), loc);
+                    return new V3(fp.Pos.x + r.x, fp.Pos.y + r.y, fp.Pos.z + r.z);
+                }
+
+                var fbtBots = new List<Bot>
+                {
+                    new() { Slot = 0, Nickname = "FbtTop" },
+                    new() { Slot = 1, Nickname = "FbtLow" }
+                };
+                var fbtCoord = new BotFormationCoordinator();
+
+                // 1) Standing pose in Mode 120 & Mode 124
+                var fbtStand = new BotState
+                {
+                    mode = 120,
+                    hasLiveGroundY = true,
+                    liveGroundY = 10.0f,
+                    bodyPos = new V3(0f, 11.18f, 0f),
+                    forward = new V3(0f, 0f, 1f),
+                    legTorsoGap = 0.34f,
+                    walkSimState = 1,
+                    hasLegIkData = true,
+                    legIkLeftElbowDir = new V3(0f, 0f, 1f),
+                    legIkRightElbowDir = new V3(0f, 0f, 1f),
+                    hasFbtLegs = true,
+                    fbtHipPos = new V3(0f, 10.84f, 0f),
+                    fbtHipRot = RigMath.Identity,
+                    fbtLFootPos = new V3(-0.14f, 10.09f, 0.05f),
+                    fbtLFootFwd = new V3(0f, 0f, 1f),
+                    fbtLFootUp = new V3(0f, 1f, 0f),
+                    fbtRFootPos = new V3(0.14f, 10.09f, 0.02f),
+                    fbtRFootFwd = new V3(0f, 0f, 1f),
+                    fbtRFootUp = new V3(0f, 1f, 0f),
+                    fbtHasKnees = false
+                };
+
+                fbtCoord.Update(fbtBots, fbtStand, fbtStand.bodyPos, fbtStand.forward, 91.0, 0.016f, requireJoined: false);
+                if (!fbtCoord.TryGetPose(0, out var m120Fbt))
+                    throw new Exception("Selftest #99: Mode 120 FBT pose missing");
+                float m120HipD = FbtDist3(m120Fbt.Pos, fbtStand.bodyPos);
+                if (m120HipD < 0.32f || m120HipD > 0.37f)
+                    throw new Exception($"Selftest #99: Mode 120 welded hip gap changed ({m120HipD:F3}m, expected ~0.34m)");
+                V3 m120ExpL = new(m120Fbt.Pos.x + (fbtStand.fbtLFootPos.x - fbtStand.fbtHipPos.x), m120Fbt.Pos.y + (fbtStand.fbtLFootPos.y - fbtStand.fbtHipPos.y), m120Fbt.Pos.z + (fbtStand.fbtLFootPos.z - fbtStand.fbtHipPos.z));
+                V3 m120ExpR = new(m120Fbt.Pos.x + (fbtStand.fbtRFootPos.x - fbtStand.fbtHipPos.x), m120Fbt.Pos.y + (fbtStand.fbtRFootPos.y - fbtStand.fbtHipPos.y), m120Fbt.Pos.z + (fbtStand.fbtRFootPos.z - fbtStand.fbtHipPos.z));
+                float m120LErr = FbtDist3(FbtHandToWorld(m120Fbt, m120Fbt.RHandPos), m120ExpL);
+                float m120RErr = FbtDist3(FbtHandToWorld(m120Fbt, m120Fbt.LHandPos), m120ExpR);
+                if (m120LErr > 0.03f || m120RErr > 0.03f)
+                    throw new Exception($"Selftest #99: Mode 120 standing foot error L={m120LErr:F3} R={m120RErr:F3}");
+
+                fbtStand.mode = 124;
+                fbtStand.nemesisPuppetRide = true;
+                fbtCoord.Update(fbtBots, fbtStand, fbtStand.bodyPos, fbtStand.forward, 91.1, 0.016f, requireJoined: false);
+                if (!fbtCoord.TryGetPose(1, out var m124Fbt))
+                    throw new Exception("Selftest #99: Mode 124 FBT lower pose missing");
+                V3 m124ExpL = new(m124Fbt.Pos.x + (fbtStand.fbtLFootPos.x - fbtStand.fbtHipPos.x), m124Fbt.Pos.y + (fbtStand.fbtLFootPos.y - fbtStand.fbtHipPos.y), m124Fbt.Pos.z + (fbtStand.fbtLFootPos.z - fbtStand.fbtHipPos.z));
+                V3 m124ExpR = new(m124Fbt.Pos.x + (fbtStand.fbtRFootPos.x - fbtStand.fbtHipPos.x), m124Fbt.Pos.y + (fbtStand.fbtRFootPos.y - fbtStand.fbtHipPos.y), m124Fbt.Pos.z + (fbtStand.fbtRFootPos.z - fbtStand.fbtHipPos.z));
+                float m124LErr = FbtDist3(FbtHandToWorld(m124Fbt, m124Fbt.RHandPos), m124ExpL);
+                float m124RErr = FbtDist3(FbtHandToWorld(m124Fbt, m124Fbt.LHandPos), m124ExpR);
+                if (m124LErr > 0.03f || m124RErr > 0.03f)
+                    throw new Exception($"Selftest #99: Mode 124 standing foot error L={m124LErr:F3} R={m124RErr:F3}");
+
+                // 2) High left-leg kick with tracked knees
+                fbtStand.fbtLFootPos = new V3(-0.15f, 10.68f, 0.62f);
+                fbtStand.fbtHasKnees = true;
+                fbtStand.fbtLKneePos = new V3(-0.15f, 10.92f, 0.34f);
+                fbtStand.fbtRKneePos = new V3(0.14f, 10.46f, 0.14f);
+                fbtCoord.Update(fbtBots, fbtStand, fbtStand.bodyPos, fbtStand.forward, 91.2, 0.016f, requireJoined: false);
+                fbtCoord.TryGetPose(1, out var m124Kick);
+                V3 kickLW = FbtHandToWorld(m124Kick, m124Kick.RHandPos);
+                V3 kickRW = FbtHandToWorld(m124Kick, m124Kick.LHandPos);
+                if ((kickLW.y - kickRW.y) < 0.55f)
+                    throw new Exception($"Selftest #99: High kick left foot elevation too low ({kickLW.y - kickRW.y:F3}m)");
+                float kRLen = (float)Math.Sqrt(m124Kick.RightElbowDir.x * m124Kick.RightElbowDir.x + m124Kick.RightElbowDir.y * m124Kick.RightElbowDir.y + m124Kick.RightElbowDir.z * m124Kick.RightElbowDir.z);
+                float kLLen = (float)Math.Sqrt(m124Kick.LeftElbowDir.x * m124Kick.LeftElbowDir.x + m124Kick.LeftElbowDir.y * m124Kick.LeftElbowDir.y + m124Kick.LeftElbowDir.z * m124Kick.LeftElbowDir.z);
+                if (!m124Kick.UseForwardKneeIK || Math.Abs(kRLen - 1f) > 0.05f || Math.Abs(kLLen - 1f) > 0.05f)
+                    throw new Exception($"Selftest #99: Tracked knee IK poles invalid (use={m124Kick.UseForwardKneeIK}, |R|={kRLen:F3}, |L|={kLLen:F3})");
+
+                // 3) Seated/crouched hip pitch + forward feet (welded lower body must stay attached at topGap)
+                fbtStand.fbtHasKnees = false;
+                fbtStand.fbtHipPos = new V3(0f, 10.62f, 0f);
+                fbtStand.fbtHipRot = RigMath.FromUnityEulerDeg(-18f, 0f, 0f);
+                fbtStand.fbtLFootPos = new V3(-0.14f, 10.08f, 0.52f);
+                fbtStand.fbtRFootPos = new V3(0.14f, 10.08f, 0.52f);
+                fbtCoord.Update(fbtBots, fbtStand, fbtStand.bodyPos, fbtStand.forward, 91.3, 0.016f, requireJoined: false);
+                fbtCoord.TryGetPose(0, out var m124SitUp);
+                fbtCoord.TryGetPose(1, out var m124Sit);
+                V3 expSitHipOff = RigMath.Rotate(m124SitUp.BodyRot, new V3(0f, -0.34f, 0f));
+                V3 expSitLegPos = new(m124SitUp.Pos.x + expSitHipOff.x, m124SitUp.Pos.y + expSitHipOff.y, m124SitUp.Pos.z + expSitHipOff.z);
+                if (FbtDist3(m124Sit.Pos, expSitLegPos) > 0.01f)
+                    throw new Exception($"Selftest #99: Seated lower body detached from welded connection (err={FbtDist3(m124Sit.Pos, expSitLegPos):F3}m)");
+                Q4 expSitRot = RigMath.Normalize(RigMath.Mul(m124SitUp.BodyRot, RigMath.FromUnityEulerDeg(0f, 0f, 180f)));
+                float sitDot = Math.Abs(m124Sit.BodyRot.x * expSitRot.x + m124Sit.BodyRot.y * expSitRot.y + m124Sit.BodyRot.z * expSitRot.z + m124Sit.BodyRot.w * expSitRot.w);
+                if (sitDot < 0.999f)
+                    throw new Exception($"Selftest #99: Lower body torso rotation not locked 1:1 with upper body (dot={sitDot:F4})");
+                V3 sitExpL = new(m124Sit.Pos.x + (fbtStand.fbtLFootPos.x - fbtStand.fbtHipPos.x), m124Sit.Pos.y + (fbtStand.fbtLFootPos.y - fbtStand.fbtHipPos.y), m124Sit.Pos.z + (fbtStand.fbtLFootPos.z - fbtStand.fbtHipPos.z));
+                V3 sitExpR = new(m124Sit.Pos.x + (fbtStand.fbtRFootPos.x - fbtStand.fbtHipPos.x), m124Sit.Pos.y + (fbtStand.fbtRFootPos.y - fbtStand.fbtHipPos.y), m124Sit.Pos.z + (fbtStand.fbtRFootPos.z - fbtStand.fbtHipPos.z));
+                if (FbtDist3(FbtHandToWorld(m124Sit, m124Sit.RHandPos), sitExpL) > 0.03f ||
+                    FbtDist3(FbtHandToWorld(m124Sit, m124Sit.LHandPos), sitExpR) > 0.03f)
+                    throw new Exception("Selftest #99: Seated forward feet tracking error > 0.03m");
+
+                // 4) Mode 120 disables right-hand hold weld during FBT & forwards exact shoulder-space knee poles verbatim
+                fbtStand.mode = 120;
+                fbtStand.nemesisPuppetRide = false;
+                fbtStand.hasNativeHoldWeld = true;
+                fbtStand.nativeHoldViewId = 4242;
+                fbtStand.fbtHasShKneeDirs = true;
+                fbtStand.fbtShLeftElbowDir = new V3(0.20f, 0.00f, 0.98f);
+                fbtStand.fbtShRightElbowDir = new V3(-0.20f, 0.00f, 0.98f);
+                fbtCoord.Update(fbtBots, fbtStand, fbtStand.bodyPos, fbtStand.forward, 91.4, 0.016f, requireJoined: false);
+                fbtCoord.TryGetPose(0, out var m120Sh);
+                if (m120Sh.UseNativeHoldWeld)
+                    throw new Exception("Selftest #99: Mode 120 UseNativeHoldWeld must be false during FBT");
+                if (!m120Sh.UseForwardKneeIK ||
+                    FbtDist3(m120Sh.LeftElbowDir, fbtStand.fbtShLeftElbowDir) > 0.01f ||
+                    FbtDist3(m120Sh.RightElbowDir, fbtStand.fbtShRightElbowDir) > 0.01f)
+                    throw new Exception("Selftest #99: Mode 120 did not forward exact shoulder-space knee poles verbatim");
+
+                // 5) Mode 124 with nemesisPuppetRide=false + hasFbtLegs + poseValid drives live VR upper body & keeps lower body rigidly welded
+                fbtStand.mode = 124;
+                fbtStand.nemesisPuppetRide = false;
+                fbtStand.poseValid = true;
+                fbtStand.bodyRot = RigMath.FromUnityEulerDeg(8f, 12f, 0f);
+                fbtStand.headRot = RigMath.FromUnityEulerDeg(-15f, 25f, 0f);
+                fbtStand.lHandPos = new V3(-0.32f, -0.10f, 0.42f);
+                fbtStand.lHandRot = RigMath.FromUnityEulerDeg(10f, -20f, 0f);
+                fbtStand.rHandPos = new V3(0.35f, 0.18f, 0.36f);
+                fbtStand.rHandRot = RigMath.FromUnityEulerDeg(-12f, 18f, 0f);
+                fbtStand.fbtHasShKneeDirs = false;
+                fbtStand.fbtHasKnees = false;
+                fbtStand.fbtHipPos = new V3(0f, 10.80f, 0f);
+                fbtStand.fbtHipRot = RigMath.Identity;
+                fbtStand.fbtLFootPos = new V3(-0.14f, 10.48f, 0.25f);
+                fbtStand.fbtRFootPos = new V3(0.14f, 10.04f, 0.02f);
+                fbtCoord.Update(fbtBots, fbtStand, fbtStand.bodyPos, fbtStand.forward, 91.5, 0.016f, requireJoined: false);
+                if (!fbtCoord.TryGetPose(0, out var m124Up) || !fbtCoord.TryGetPose(1, out var m124Lo))
+                    throw new Exception("Selftest #99: Mode 124 non-ride FBT poses missing");
+                float headDot = Math.Abs(m124Up.HeadRot.x * fbtStand.headRot.x + m124Up.HeadRot.y * fbtStand.headRot.y + m124Up.HeadRot.z * fbtStand.headRot.z + m124Up.HeadRot.w * fbtStand.headRot.w);
+                if (headDot < 0.999f || FbtDist3(m124Up.LHandPos, fbtStand.lHandPos) > 0.005f || FbtDist3(m124Up.RHandPos, fbtStand.rHandPos) > 0.005f)
+                    throw new Exception($"Selftest #99: Mode 124 non-ride upper body did not mirror live VR pose (headDot={headDot:F4})");
+                V3 expOffHip = RigMath.Rotate(m124Up.BodyRot, new V3(0f, -0.34f, 0f));
+                V3 expLoPos = new(m124Up.Pos.x + expOffHip.x, m124Up.Pos.y + expOffHip.y, m124Up.Pos.z + expOffHip.z);
+                if (FbtDist3(m124Lo.Pos, expLoPos) > 0.01f)
+                    throw new Exception($"Selftest #99: Mode 124 non-ride lower body detached from welded connection (err={FbtDist3(m124Lo.Pos, expLoPos):F3}m)");
+                V3 expLFoot = new(m124Lo.Pos.x + (fbtStand.fbtLFootPos.x - fbtStand.fbtHipPos.x), m124Lo.Pos.y + (fbtStand.fbtLFootPos.y - fbtStand.fbtHipPos.y), m124Lo.Pos.z + (fbtStand.fbtLFootPos.z - fbtStand.fbtHipPos.z));
+                V3 expRFoot = new(m124Lo.Pos.x + (fbtStand.fbtRFootPos.x - fbtStand.fbtHipPos.x), m124Lo.Pos.y + (fbtStand.fbtRFootPos.y - fbtStand.fbtHipPos.y), m124Lo.Pos.z + (fbtStand.fbtRFootPos.z - fbtStand.fbtHipPos.z));
+                float offLErr = FbtDist3(FbtHandToWorld(m124Lo, m124Lo.RHandPos), expLFoot);
+                float offRErr = FbtDist3(FbtHandToWorld(m124Lo, m124Lo.LHandPos), expRFoot);
+                if (offLErr > 0.03f || offRErr > 0.03f)
+                    throw new Exception($"Selftest #99: Mode 124 non-ride offset foot error L={offLErr:F3} R={offRErr:F3}");
+
+                Console.WriteLine("[PASS] Quest 3/3S Full-Body Tracking Leg Rig (Modes 120, 124) verified.");
+            }
+
+            // Selftest #100: Travis Scott & Juice WRLD Concert Events on Legged Bots (BKE2 + FSB Audio + Ground Contact)
+            {
+                static V3 CeWorld(BotFormationPose fp, V3 loc)
+                {
+                    V3 r = RigMath.Rotate(RigMath.Normalize(fp.BodyRot), loc);
+                    return new V3(fp.Pos.x + r.x, fp.Pos.y + r.y, fp.Pos.z + r.z);
+                }
+
+                string[] concertTitles =
+                {
+                    "TRAVIS SCOTT EVENT",
+                    "JUICE WRLD EVENT",
+                    "PLAYBOI CARTI EVENT",
+                    "FORTNITE REMIX EVENT",
+                    "HATSUNE MIKU EVENT",
+                    "MARSHMELLO EVENT",
+                    "ARIANA GRANDE EVENT",
+                    "THE WEEKND EVENT",
+                    "DRAKE OUT OF TIME EVENT"
+                };
+                foreach (string titleNeedle in concertTitles)
+                {
+                    int idx = -1;
+                    for (int i = 0; i < FortniteEmoteCatalog.All.Count; i++)
+                    {
+                        if (FortniteEmoteCatalog.All[i].Title != null &&
+                            FortniteEmoteCatalog.All[i].Title.Contains(titleNeedle, StringComparison.OrdinalIgnoreCase))
+                        {
+                            idx = i;
+                            break;
+                        }
+                    }
+                    if (idx < 0)
+                        throw new Exception($"Selftest #100: '{titleNeedle}' missing from FortniteEmoteCatalog");
+
+                    BakedEmoteClip clip = null;
+                    for (int attempt = 0; attempt < 160 && clip == null; attempt++)
+                    {
+                        if (FortniteEmoteLibrary.TryGetBakedClipAsync(idx, out clip) && clip != null) break;
+                        Thread.Sleep(50);
+                    }
+                    if (clip == null)
+                        throw new Exception($"Selftest #100: '{titleNeedle}' failed to load/bake concert clip");
+                    if (!clip.IsConcertEvent || clip.Frames == null || clip.Frames.Length < 900)
+                        throw new Exception($"Selftest #100: '{titleNeedle}' invalid concert metadata (concert={clip.IsConcertEvent}, frames={clip.Frames?.Length ?? 0})");
+                    if (clip.UsesRawConcertHands && !clip.Frames[0].HasLegData)
+                        throw new Exception($"Selftest #100: '{titleNeedle}' BKE2 missing per-frame leg data");
+                    float cMinX = float.MaxValue, cMaxX = float.MinValue, cMinZ = float.MaxValue, cMaxZ = float.MinValue, cMaxY = float.MinValue;
+                    for (int fi = 0; fi < clip.Frames.Length; fi++)
+                    {
+                        var bo = clip.Frames[fi].BodyOffset;
+                        if (bo.x < cMinX) cMinX = bo.x; if (bo.x > cMaxX) cMaxX = bo.x;
+                        if (bo.z < cMinZ) cMinZ = bo.z; if (bo.z > cMaxZ) cMaxZ = bo.z;
+                        if (bo.y > cMaxY) cMaxY = bo.y;
+                    }
+                    if (!clip.UsesRawConcertHands)
+                    {
+                        if (!clip.Frames[0].HasLegData)
+                            throw new Exception($"Selftest #100: '{titleNeedle}' concert medley missing per-frame leg data");
+                        if ((cMaxX - cMinX) < 1.8f || (cMaxZ - cMinZ) < 1.4f)
+                            throw new Exception($"Selftest #100: '{titleNeedle}' stage blocking too narrow (dx={cMaxX - cMinX:F2}m, dz={cMaxZ - cMinZ:F2}m)");
+                        if (cMaxY < 0.80f)
+                            throw new Exception($"Selftest #100: '{titleNeedle}' missing concert jump/levitation climax (maxY={cMaxY:F2}m)");
+                    }
+
+                    float[] pcm = FortniteEmoteLibrary.GetAudioPcm24k(idx);
+                    if (pcm == null || pcm.Length < 24000 * 30)
+                        throw new Exception($"Selftest #100: '{titleNeedle}' audio decode too short ({pcm?.Length ?? 0} samples)");
+                    double sumSq = 0.0;
+                    int step = Math.Max(1, pcm.Length / 20000);
+                    int n = 0;
+                    for (int i = 0; i < pcm.Length; i += step) { sumSq += pcm[i] * pcm[i]; n++; }
+                    double rms = Math.Sqrt(sumSq / Math.Max(1, n));
+                    if (rms <= 0.005)
+                        throw new Exception($"Selftest #100: '{titleNeedle}' audio is silent (rms={rms:F5})");
+
+                    // Verify Mode 124 Legged Puppet stays anchored at clicked stage spot (does NOT follow moving player),
+                    // keeps feet planted on ground, adjusts hand rotations cleanly (with tracking offset), and drives dynamic fingers/pointing
+                    var ceBots = new List<Bot>
+                    {
+                        new() { Slot = 0, Nickname = "CeTop" },
+                        new() { Slot = 1, Nickname = "CeLow" }
+                    };
+                    var ceCoord = new BotFormationCoordinator();
+                    const float groundY = 10.0f;
+                    V3 stageAnchor = new(25f, groundY + 1.18f, -12f);
+                    var ceState = new BotState
+                    {
+                        mode = 124,
+                        nemesisPuppetRide = true,
+                        hasLiveGroundY = true,
+                        liveGroundY = groundY,
+                        bodyPos = new V3(45f, groundY + 1.18f, 15f), // Player moved 20m+ away!
+                        forward = new V3(-1f, 0f, 0f),
+                        legTorsoGap = 0.34f,
+                        emote = idx,
+                        emoteSeq = 999,
+                        emoteSpeed = 1f,
+                        emoteFreeze = false,
+                        hasConcertAnchor = true,
+                        concertAnchorPos = stageAnchor,
+                        concertAnchorGroundY = groundY,
+                        concertAnchorYaw = 90f,
+                        concertAnchorSeq = 1
+                    };
+                    // Frame 0 (t=0.0s): verify bot starts EXACTLY at clicked stage anchor (not following player at 45, 15)
+                    ceCoord.Update(ceBots, ceState, ceState.bodyPos, ceState.forward, 100.0, 0.016f, requireJoined: false);
+                    if (!ceCoord.TryGetPose(0, out var gTop0))
+                        throw new Exception($"Selftest #100: '{titleNeedle}' Mode 124 upper pose missing at t=0");
+                    float startDistXZ = (float)Math.Sqrt((gTop0.Pos.x - stageAnchor.x) * (gTop0.Pos.x - stageAnchor.x) + (gTop0.Pos.z - stageAnchor.z) * (gTop0.Pos.z - stageAnchor.z));
+                    if (startDistXZ > 0.05f)
+                        throw new Exception($"Selftest #100: '{titleNeedle}' did not start at clicked anchor (dist={startDistXZ:F3}m, pos=({gTop0.Pos.x:F2},{gTop0.Pos.z:F2}))");
+
+                    // Grounded mid-concert frame: still anchored near stage (not following player), and grounded foot touches floor
+                    double groundedSec = Math.Min(30.0, clip.Duration * 0.45);
+                    ceCoord.Update(ceBots, ceState, ceState.bodyPos, ceState.forward, 100.0 + groundedSec, 0.016f, requireJoined: false);
+                    if (!ceCoord.TryGetPose(0, out var gTop30) || !ceCoord.TryGetPose(1, out var gLow))
+                        throw new Exception($"Selftest #100: '{titleNeedle}' Mode 124 poses missing at t={groundedSec:F1}s");
+                    float stageDriftXZ = (float)Math.Sqrt((gTop30.Pos.x - stageAnchor.x) * (gTop30.Pos.x - stageAnchor.x) + (gTop30.Pos.z - stageAnchor.z) * (gTop30.Pos.z - stageAnchor.z));
+                    if (stageDriftXZ > 4.2f)
+                        throw new Exception($"Selftest #100: '{titleNeedle}' drifted from stage anchor (dist={stageDriftXZ:F3}m)");
+                    float minFootWorldY = Math.Min(CeWorld(gLow, gLow.RHandPos).y, CeWorld(gLow, gLow.LHandPos).y);
+                    if (Math.Abs(minFootWorldY - (groundY + 0.04f)) > 0.14f)
+                        throw new Exception($"Selftest #100: '{titleNeedle}' grounded foot drifted from floor (minFootY={minFootWorldY:F3}, expect ~{groundY + 0.04f:F3})");
+
+                    // Verify hand rotations are finite unit quaternions, properly oriented (no backwards twist on BKE2 concerts), and adjust dynamically
+                    int maxSampleSec = Math.Max(10, Math.Min(120, (int)clip.Duration - 1));
+                    int rotStep = Math.Max(2, maxSampleSec / 24);
+                    var uniqHandRots = new HashSet<string>();
+                    int fwdChecks = 0;
+                    for (int sSec = 0; sSec <= maxSampleSec; sSec += rotStep)
+                    {
+                        ceCoord.Update(ceBots, ceState, ceState.bodyPos, ceState.forward, 100.0 + sSec, 0.016f, requireJoined: false);
+                        if (!ceCoord.TryGetPose(0, out var ht)) continue;
+                        float lNorm = ht.LHandRot.x * ht.LHandRot.x + ht.LHandRot.y * ht.LHandRot.y + ht.LHandRot.z * ht.LHandRot.z + ht.LHandRot.w * ht.LHandRot.w;
+                        float rNorm = ht.RHandRot.x * ht.RHandRot.x + ht.RHandRot.y * ht.RHandRot.y + ht.RHandRot.z * ht.RHandRot.z + ht.RHandRot.w * ht.RHandRot.w;
+                        if (!float.IsFinite(lNorm) || Math.Abs(lNorm - 1f) > 0.02f || !float.IsFinite(rNorm) || Math.Abs(rNorm - 1f) > 0.02f)
+                            throw new Exception($"Selftest #100: '{titleNeedle}' invalid hand quaternion norm at t={sSec}s (l={lNorm:F3}, r={rNorm:F3})");
+                        uniqHandRots.Add($"{ht.LHandRot.x:F2},{ht.LHandRot.y:F2},{ht.LHandRot.z:F2},{ht.LHandRot.w:F2}|{ht.RHandRot.x:F2},{ht.RHandRot.y:F2},{ht.RHandRot.z:F2},{ht.RHandRot.w:F2}");
+
+                        if (clip.UsesRawConcertHands)
+                        {
+                            Q4 bRot = RigMath.Normalize(ht.BodyRot);
+                            Q4 invB = RigMath.Conjugate(bRot);
+                            if (ht.LHandPos.z > 0.35f)
+                            {
+                                Q4 ctrlW = RigMath.Mul(RigMath.Mul(bRot, ht.LHandRot), RigMath.Conjugate(BotWalkSimulator.LeftHandTrackingOffset));
+                                V3 fingerLoc = RigMath.Rotate(RigMath.Mul(invB, ctrlW), new V3(0f, 0f, 1f));
+                                V3 arm = new(ht.LHandPos.x + 0.23f, ht.LHandPos.y - 0.04f, ht.LHandPos.z);
+                                float aLen = (float)Math.Sqrt(arm.x * arm.x + arm.y * arm.y + arm.z * arm.z);
+                                float dot = aLen > 0.01f ? (fingerLoc.x * arm.x + fingerLoc.y * arm.y + fingerLoc.z * arm.z) / aLen : 1f;
+                                if (dot <= 0.35f)
+                                    throw new Exception($"Selftest #100: '{titleNeedle}' left hand twisted backwards at t={sSec}s (dot={dot:F3})");
+                                fwdChecks++;
+                            }
+                            if (ht.RHandPos.z > 0.35f)
+                            {
+                                Q4 ctrlW = RigMath.Mul(RigMath.Mul(bRot, ht.RHandRot), RigMath.Conjugate(BotWalkSimulator.RightHandTrackingOffset));
+                                V3 fingerLoc = RigMath.Rotate(RigMath.Mul(invB, ctrlW), new V3(0f, 0f, 1f));
+                                V3 arm = new(ht.RHandPos.x - 0.23f, ht.RHandPos.y - 0.04f, ht.RHandPos.z);
+                                float aLen = (float)Math.Sqrt(arm.x * arm.x + arm.y * arm.y + arm.z * arm.z);
+                                float dot = aLen > 0.01f ? (fingerLoc.x * arm.x + fingerLoc.y * arm.y + fingerLoc.z * arm.z) / aLen : 1f;
+                                if (dot <= 0.35f)
+                                    throw new Exception($"Selftest #100: '{titleNeedle}' right hand twisted backwards at t={sSec}s (dot={dot:F3})");
+                                fwdChecks++;
+                            }
+                        }
+                    }
+                    if (uniqHandRots.Count < 8)
+                        throw new Exception($"Selftest #100: '{titleNeedle}' hand rotations did not adjust dynamically (uniq={uniqHandRots.Count})");
+
+                    // Verify dynamic pointing & finger movements across the concert
+                    var uniqFingers = new HashSet<int>();
+                    bool sawPoint = false, sawGrip = false, sawOpen = false;
+                    for (int sSec = 0; sSec <= maxSampleSec; sSec += 1)
+                    {
+                        ceCoord.Update(ceBots, ceState, ceState.bodyPos, ceState.forward, 100.0 + sSec, 0.016f, requireJoined: false);
+                        if (!ceCoord.TryGetPose(0, out var fp)) continue;
+                        uniqFingers.Add(fp.HandPosition);
+                        int lh = fp.HandPosition / 1000;
+                        int rh = fp.HandPosition % 1000;
+                        if (lh == 990 || rh == 990 || lh == 90 || rh == 90) sawPoint = true;
+                        if (lh == 999 || rh == 999) sawGrip = true;
+                        if (lh == 0 || rh == 0) sawOpen = true;
+                    }
+                    if (uniqFingers.Count < 3 || (!sawPoint && !sawGrip))
+                        throw new Exception($"Selftest #100: '{titleNeedle}' missing dynamic fingers (uniq={uniqFingers.Count}, point={sawPoint}, grip={sawGrip}, open={sawOpen})");
+
+                    Console.WriteLine($"  [OK] {titleNeedle}: frames={clip.Frames.Length}, dur={clip.Duration:F1}s, audio={pcm.Length/24000.0:F1}s (rms={rms:F3}), stage=({cMaxX - cMinX:F1}x{cMaxZ - cMinZ:F1}m, maxY={cMaxY:F2}m), startDist={startDistXZ:F3}m, minFootY={minFootWorldY:F3}, uniqHandRots={uniqHandRots.Count} (fwdChk={fwdChecks}), uniqFingers={uniqFingers.Count}");
+                }
+
+                Console.WriteLine($"[PASS] All {concertTitles.Length} Fortnite Concert Events on Legged Bots (BKE2 + Multi-Act Medleys + Audio + Ground Contact + Fingers) verified.");
+            }
+
+            // Selftest #101: Emulated Virtual Desktop 10-Tracker & Meta AI Generative Legs Motion Sequences
+            {
+                static V3 EmHandToWorld(BotFormationPose fp, V3 loc)
+                {
+                    V3 r = RigMath.Rotate(RigMath.Normalize(fp.BodyRot), loc);
+                    return new V3(fp.Pos.x + r.x, fp.Pos.y + r.y, fp.Pos.z + r.z);
+                }
+                static float EmDist3(V3 a, V3 b) => (float)Math.Sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+                static float EmLen3(V3 v) => (float)Math.Sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+
+                var emCoord = new BotFormationCoordinator();
+                var emBots = new List<Bot> { new Bot(), new Bot() };
+                emBots[0].Slot = 0; emBots[1].Slot = 1;
+                var emState = new BotState
+                {
+                    mode = 120,
+                    targetAuto = true,
+                    poseValid = true,
+                    bodyPos = new V3(0f, 11.18f, 0f),
+                    bodyRot = RigMath.Identity,
+                    headRot = RigMath.FromUnityEulerDeg(-10f, 18f, 0f),
+                    lHandPos = new V3(-0.35f, 0.05f, 0.30f),
+                    lHandRot = RigMath.Identity,
+                    rHandPos = new V3(0.35f, 0.12f, 0.32f),
+                    rHandRot = RigMath.Identity,
+                    forward = new V3(0f, 0f, 1f),
+                    hasLiveGroundY = true,
+                    liveGroundY = 10.00f,
+                    legTorsoGap = 0.34f,
+                    walkSimState = 1,
+                    hasLegIkData = true,
+                    legIkLeftElbowDir = new V3(0f, 0f, 1f),
+                    legIkRightElbowDir = new V3(0f, 0f, 1f),
+                    hasFbtLegs = true,
+                    fbtLFootFwd = new V3(0f, 0f, 1f),
+                    fbtLFootUp = new V3(0f, 1f, 0f),
+                    fbtRFootFwd = new V3(0f, 0f, 1f),
+                    fbtRFootUp = new V3(0f, 1f, 0f),
+                    fbtHasKnees = true
+                };
+
+                // Virtual Desktop 10-tracker sequence: Standing, High Left Kick, Right Side Kick, Deep Squat, 180 Snap Turn, Mode 124 Non-Ride
+                var vdPoses = new (string Name, int Mode, bool Ride, Q4 BodyRot, V3 Hip, Q4 HipRot, V3 LF, V3 RF, V3 LK, V3 RK)[]
+                {
+                    ("VD Standing",      120, false, RigMath.Identity,                    new(0f, 10.84f, 0f), RigMath.Identity,                    new(-0.14f, 10.04f, 0.02f), new(0.14f, 10.04f, 0.02f), new(-0.14f, 10.44f, 0.10f), new(0.14f, 10.44f, 0.10f)),
+                    ("VD High L Kick",   124, true,  RigMath.Identity,                    new(0f, 10.84f, 0f), RigMath.Identity,                    new(-0.14f, 10.56f, 0.58f), new(0.14f, 10.04f, 0.02f), new(-0.14f, 10.86f, 0.34f), new(0.14f, 10.44f, 0.10f)),
+                    ("VD Right SideKick",124, true,  RigMath.Identity,                    new(0f, 10.84f, 0f), RigMath.Identity,                    new(-0.14f, 10.04f, 0.02f), new(0.56f, 10.42f, 0.04f), new(-0.14f, 10.44f, 0.10f), new(0.36f, 10.64f, 0.10f)),
+                    ("VD Deep Squat",    124, false, RigMath.FromUnityEulerDeg(12f,0,0),  new(0f, 10.52f, 0f), RigMath.FromUnityEulerDeg(-18f,0,0), new(-0.16f, 10.04f, 0.20f), new(0.16f, 10.04f, 0.20f), new(-0.22f, 10.30f, 0.44f), new(0.22f, 10.30f, 0.44f)),
+                    ("VD 180 Snap Turn", 120, false, RigMath.FromUnityEulerDeg(0,180f,0), new(0f, 10.84f, 0f), RigMath.FromUnityEulerDeg(0,180f,0), new(0.14f, 10.04f, -0.22f), new(-0.14f, 10.04f, 0.02f), new(0.14f, 10.44f, -0.18f), new(-0.14f, 10.44f, -0.06f)),
+                    ("VD M124 NonRide",  124, false, RigMath.FromUnityEulerDeg(6f,22f,0), new(0f, 10.84f, 0f), RigMath.FromUnityEulerDeg(0,22f,0),  new(-0.14f, 10.50f, 0.30f), new(0.14f, 10.04f, 0.02f), new(-0.14f, 10.80f, 0.26f), new(0.14f, 10.44f, 0.10f)),
+                };
+
+                double t = 200.0;
+                foreach (var p in vdPoses)
+                {
+                    t += 0.1;
+                    emState.mode = p.Mode;
+                    emState.nemesisPuppetRide = p.Ride;
+                    emState.bodyRot = p.BodyRot;
+                    emState.liveBodyRot = p.BodyRot;
+                    emState.hasLiveBodyRot = true;
+                    emState.fbtHipPos = p.Hip;
+                    emState.fbtHipRot = p.HipRot;
+                    emState.fbtLFootPos = p.LF;
+                    emState.fbtRFootPos = p.RF;
+                    emState.fbtLKneePos = p.LK;
+                    emState.fbtRKneePos = p.RK;
+
+                    emCoord.Update(emBots, emState, emState.bodyPos, emState.forward, t, 0.016f, requireJoined: false);
+                    int loSlot = p.Mode == 124 ? 1 : 0;
+                    if (!emCoord.TryGetPose(loSlot, out var lo))
+                        throw new Exception($"Selftest #101: '{p.Name}' lower pose missing");
+                    V3 upPos = emState.bodyPos;
+                    Q4 upRot = p.BodyRot;
+                    if (p.Mode == 124)
+                    {
+                        if (!emCoord.TryGetPose(0, out var up))
+                            throw new Exception($"Selftest #101: '{p.Name}' upper pose missing");
+                        upPos = up.Pos;
+                        upRot = up.BodyRot;
+                        if (!p.Ride)
+                        {
+                            float hDot = Math.Abs(up.HeadRot.x * emState.headRot.x + up.HeadRot.y * emState.headRot.y + up.HeadRot.z * emState.headRot.z + up.HeadRot.w * emState.headRot.w);
+                            if (hDot < 0.999f || EmDist3(up.LHandPos, emState.lHandPos) > 0.005f || EmDist3(up.RHandPos, emState.rHandPos) > 0.005f)
+                                throw new Exception($"Selftest #101: '{p.Name}' Bot 0 failed to mirror live VR head/hands");
+                        }
+                    }
+                    V3 expHipOff = RigMath.Rotate(upRot, new V3(0f, -0.34f, p.Mode == 120 ? -0.02f : 0f));
+                    V3 expLegPos = new(upPos.x + expHipOff.x, upPos.y + expHipOff.y, upPos.z + expHipOff.z);
+                    if (EmDist3(lo.Pos, expLegPos) > 0.01f)
+                        throw new Exception($"Selftest #101: '{p.Name}' weld shifted (err={EmDist3(lo.Pos, expLegPos):F3}m)");
+                    if (!lo.UseForwardKneeIK || Math.Abs(EmLen3(lo.LeftElbowDir) - 1f) > 0.06f || Math.Abs(EmLen3(lo.RightElbowDir) - 1f) > 0.06f)
+                        throw new Exception($"Selftest #101: '{p.Name}' knee IK poles invalid");
+                    V3 lW = EmHandToWorld(lo, lo.RHandPos);
+                    V3 rW = EmHandToWorld(lo, lo.LHandPos);
+                    if (p.Name == "VD High L Kick" && (lW.y - rW.y) < 0.40f)
+                        throw new Exception($"Selftest #101: '{p.Name}' left foot lift too small ({lW.y - rW.y:F3}m)");
+                    if (p.Name == "VD Right SideKick" && (rW.x - lW.x) < 0.35f)
+                        throw new Exception($"Selftest #101: '{p.Name}' right foot lateral kick too small ({rW.x - lW.x:F3}m)");
+                }
+
+                // Meta AI Generative Legs (84-joint OVR) sequence: Standing, High Kick (ankle->ball toe fwd), Walk Stride, Squat
+                var metaPoses = new (string Name, int Mode, V3 Hip, V3 LF, V3 RF, V3 LK, V3 RK)[]
+                {
+                    ("MetaAI Standing",    120, new(0f, 10.84f, 0f), new(-0.14f, 10.04f, 0.02f), new(0.14f, 10.04f, 0.02f), new(-0.14f, 10.44f, 0.12f), new(0.14f, 10.44f, 0.12f)),
+                    ("MetaAI High Kick",   124, new(0f, 10.84f, 0f), new(-0.14f, 10.58f, 0.56f), new(0.14f, 10.04f, 0.02f), new(-0.14f, 10.84f, 0.32f), new(0.14f, 10.44f, 0.12f)),
+                    ("MetaAI Walk Stride", 120, new(0f, 10.84f, 0f), new(-0.14f, 10.20f, 0.34f), new(0.14f, 10.04f, -0.26f), new(-0.14f, 10.52f, 0.28f), new(0.14f, 10.44f, -0.08f)),
+                    ("MetaAI Squat",       124, new(0f, 10.54f, 0f), new(-0.16f, 10.04f, 0.16f), new(0.16f, 10.04f, 0.16f), new(-0.20f, 10.30f, 0.42f), new(0.20f, 10.30f, 0.42f)),
+                };
+                emState.bodyRot = RigMath.Identity;
+                emState.liveBodyRot = RigMath.Identity;
+                emState.fbtHipRot = RigMath.Identity;
+                emState.nemesisPuppetRide = true;
+                emState.fbtLFootFwd = new V3(0f, -0.15f, 0.99f);
+                emState.fbtRFootFwd = new V3(0f, -0.15f, 0.99f);
+
+                foreach (var p in metaPoses)
+                {
+                    t += 0.1;
+                    emState.mode = p.Mode;
+                    emState.fbtHipPos = p.Hip;
+                    emState.fbtLFootPos = p.LF;
+                    emState.fbtRFootPos = p.RF;
+                    emState.fbtLKneePos = p.LK;
+                    emState.fbtRKneePos = p.RK;
+
+                    emCoord.Update(emBots, emState, emState.bodyPos, emState.forward, t, 0.016f, requireJoined: false);
+                    int loSlot = p.Mode == 124 ? 1 : 0;
+                    if (!emCoord.TryGetPose(loSlot, out var lo))
+                        throw new Exception($"Selftest #101: '{p.Name}' lower pose missing");
+                    V3 upPos = p.Mode == 124 && emCoord.TryGetPose(0, out var up) ? up.Pos : emState.bodyPos;
+                    V3 expLegPos = new(upPos.x, upPos.y - 0.34f, upPos.z + (p.Mode == 120 ? -0.02f : 0f));
+                    if (EmDist3(lo.Pos, expLegPos) > 0.01f)
+                        throw new Exception($"Selftest #101: '{p.Name}' weld shifted (err={EmDist3(lo.Pos, expLegPos):F3}m)");
+                    V3 lW = EmHandToWorld(lo, lo.RHandPos);
+                    V3 rW = EmHandToWorld(lo, lo.LHandPos);
+                    if (p.Name == "MetaAI High Kick" && (lW.y - rW.y) < 0.40f)
+                        throw new Exception($"Selftest #101: '{p.Name}' left foot lift too small ({lW.y - rW.y:F3}m)");
+                }
+
+                // Verify VR Mode 124 Puppet Ride floor clearance (normal + ducked), animated walking legs, and live top-bot fingers
+                var rideCoord = new BotFormationCoordinator();
+                var rideState = new BotState
+                {
+                    mode = 124,
+                    nemesisPuppetRide = true,
+                    poseValid = true,
+                    bodyPos = new V3(0f, 11.18f, 0f),
+                    bodyRot = RigMath.Identity,
+                    liveBodyRot = RigMath.Identity,
+                    hasLiveBodyRot = true,
+                    headRot = RigMath.Identity,
+                    lHandPos = new V3(-0.35f, 0.05f, 0.30f),
+                    lHandRot = RigMath.Identity,
+                    rHandPos = new V3(0.35f, 0.05f, 0.30f),
+                    rHandRot = RigMath.Identity,
+                    forward = new V3(0f, 0f, 1f),
+                    hasLiveGroundY = true,
+                    liveGroundY = 10.00f,
+                    legTorsoGap = 0.34f,
+                    walkSimState = 0,
+                    hasFbtLegs = false,
+                    hasLiveHandPos = true,
+                    liveHandPos = 990090
+                };
+                rideCoord.Update(emBots, rideState, rideState.bodyPos, rideState.forward, 300.0, 0.025f, requireJoined: false);
+                if (!rideCoord.TryGetPose(0, out var rUpNorm) || !rideCoord.TryGetPose(1, out var rLoNorm))
+                    throw new Exception("Selftest #101: VR Puppet Ride poses missing");
+                if (rUpNorm.HandPosition != 990090)
+                    throw new Exception($"Selftest #101: Top bot live handPos mismatch (got {rUpNorm.HandPosition}, expect 990090)");
+                float minNormFootY = Math.Min(EmHandToWorld(rLoNorm, rLoNorm.RHandPos).y, EmHandToWorld(rLoNorm, rLoNorm.LHandPos).y);
+                if (minNormFootY < 10.08f)
+                    throw new Exception($"Selftest #101: Normal VR Puppet Ride foot sunk into ground (minY={minNormFootY:F3})");
+
+                // Ducked height: feet must still sit cleanly above ground (>= groundY + 0.08)
+                rideState.bodyPos = new V3(0f, 10.88f, 0f);
+                rideState.hasLiveHandPos = false;
+                rideState.vrLThumb = 1f; rideState.vrLGrip = 1f; rideState.vrLIndex = 0f;
+                rideState.vrRThumb = 0f; rideState.vrRGrip = 1f; rideState.vrRIndex = 1f;
+                rideCoord.Update(emBots, rideState, rideState.bodyPos, rideState.forward, 300.025, 0.025f, requireJoined: false);
+                if (!rideCoord.TryGetPose(0, out var rUpDuck) || !rideCoord.TryGetPose(1, out var rLoDuck))
+                    throw new Exception("Selftest #101: Ducked VR Puppet Ride poses missing");
+                if (rUpDuck.HandPosition != 990099)
+                    throw new Exception($"Selftest #101: Top bot fallback VR fingers mismatch (got {rUpDuck.HandPosition}, expect 990099)");
+                float minDuckFootY = Math.Min(EmHandToWorld(rLoDuck, rLoDuck.RHandPos).y, EmHandToWorld(rLoDuck, rLoDuck.LHandPos).y);
+                if (minDuckFootY < 10.08f)
+                    throw new Exception($"Selftest #101: Ducked VR Puppet Ride foot sunk into ground (minY={minDuckFootY:F3})");
+
+                // Walking velocity: legs must animate stride & lift while cruising with VRChat joystick
+                rideState.bodyPos = new V3(0f, 11.18f, 0f);
+                rideState.hasLiveVel = true;
+                rideState.liveVelZ = 4.4f;
+                float maxSpreadZ = 0f, maxLiftDiff = 0f;
+                for (int step = 0; step < 40; step++)
+                {
+                    rideCoord.Update(emBots, rideState, rideState.bodyPos, rideState.forward, 300.1 + step * 0.025, 0.025f, requireJoined: false);
+                    if (rideCoord.TryGetPose(1, out var rLoWalk))
+                    {
+                        V3 lw = EmHandToWorld(rLoWalk, rLoWalk.RHandPos);
+                        V3 rw = EmHandToWorld(rLoWalk, rLoWalk.LHandPos);
+                        maxSpreadZ = Math.Max(maxSpreadZ, Math.Abs(lw.z - rw.z));
+                        maxLiftDiff = Math.Max(maxLiftDiff, Math.Abs(lw.y - rw.y));
+                    }
+                }
+                if (maxSpreadZ <= 0.25f || maxLiftDiff <= 0.06f)
+                    throw new Exception($"Selftest #101: VR Puppet Ride legs did not animate while walking (spreadZ={maxSpreadZ:F3}, liftDiff={maxLiftDiff:F3})");
+
+                // FBT mode top-bot fingers check
+                emState.mode = 124;
+                emState.nemesisPuppetRide = true;
+                emState.hasLiveHandPos = false;
+                emState.vrLThumb = 1f; emState.vrLGrip = 1f; emState.vrLIndex = 0f;
+                emState.vrRThumb = 0f; emState.vrRGrip = 1f; emState.vrRIndex = 1f;
+                emCoord.Update(emBots, emState, emState.bodyPos, emState.forward, t + 0.1, 0.016f, requireJoined: false);
+                if (!emCoord.TryGetPose(0, out var fbtUpFinger) || fbtUpFinger.HandPosition != 990099)
+                    throw new Exception($"Selftest #101: FBT top bot failed to mirror VR fingers (got {(emCoord.TryGetPose(0, out var x) ? x.HandPosition : -1)}, expect 990099)");
+
+                // Regression check A: crouching with wide/sideways-noisy knee trackers must keep knee poles forward (never bow sideways into a circle)
+                var crouchState = new BotState
+                {
+                    mode = 124,
+                    nemesisPuppetRide = true,
+                    poseValid = true,
+                    bodyPos = new V3(0f, 10.85f, 0f),
+                    bodyRot = RigMath.Identity,
+                    liveBodyRot = RigMath.Identity,
+                    hasLiveBodyRot = true,
+                    forward = new V3(0f, 0f, 1f),
+                    hasLiveGroundY = true,
+                    liveGroundY = 10f,
+                    hasFbtLegs = true,
+                    fbtHasKnees = true,
+                    fbtHasShKneeDirs = false,
+                    fbtHipPos = new V3(0f, 10.51f, 0f),
+                    fbtLFootPos = new V3(-0.14f, 10.09f, 0f),
+                    fbtRFootPos = new V3(0.14f, 10.09f, 0f),
+                    fbtLKneePos = new V3(-0.22f, 10.30f, 0.08f),
+                    fbtRKneePos = new V3(0.22f, 10.30f, 0.08f),
+                    fbtLFootFwd = new V3(0f, 0f, 1f),
+                    fbtRFootFwd = new V3(0f, 0f, 1f),
+                    fbtLFootUp = new V3(0f, 1f, 0f),
+                    fbtRFootUp = new V3(0f, 1f, 0f)
+                };
+                emCoord.Update(emBots, crouchState, crouchState.bodyPos, crouchState.forward, 310.0, 0.016f, requireJoined: false);
+                if (!emCoord.TryGetPose(1, out var crLo) || !crLo.UseForwardKneeIK || crLo.LeftElbowDir.z <= 0.75f || crLo.RightElbowDir.z <= 0.75f)
+                    throw new Exception($"Selftest #101: Crouched FBT knee poles bowed sideways (L={crLo.LeftElbowDir.z:F3}, R={crLo.RightElbowDir.z:F3})");
+
+                // Regression check B: facing East with real 0.50m foot stride along X must NOT be overwritten by procedural joystick stride
+                var eastState = new BotState
+                {
+                    mode = 124,
+                    nemesisPuppetRide = true,
+                    poseValid = true,
+                    bodyPos = new V3(0f, 11.18f, 0f),
+                    bodyRot = RigMath.FromYawDeg(90f),
+                    liveBodyRot = RigMath.FromYawDeg(90f),
+                    hasLiveBodyRot = true,
+                    forward = new V3(1f, 0f, 0f),
+                    hasLiveVel = true,
+                    liveVelX = 2.0f,
+                    hasLiveGroundY = true,
+                    liveGroundY = 10f,
+                    hasFbtLegs = true,
+                    fbtHasKnees = false,
+                    fbtHipPos = new V3(0f, 10.84f, 0f),
+                    fbtLFootPos = new V3(0.25f, 10.09f, 0.12f),
+                    fbtRFootPos = new V3(-0.25f, 10.09f, -0.12f),
+                    fbtLFootFwd = new V3(1f, 0f, 0f),
+                    fbtRFootFwd = new V3(1f, 0f, 0f),
+                    fbtLFootUp = new V3(0f, 1f, 0f),
+                    fbtRFootUp = new V3(0f, 1f, 0f)
+                };
+                var eastCoord = new BotFormationCoordinator();
+                for (int step = 0; step < 25; step++)
+                    eastCoord.Update(emBots, eastState, eastState.bodyPos, eastState.forward, 320.0 + step * 0.025, 0.025f, requireJoined: false);
+                if (!eastCoord.TryGetPose(1, out var eastLo))
+                    throw new Exception("Selftest #101: East-facing FBT lower pose missing");
+                V3 eastLW = EmHandToWorld(eastLo, eastLo.RHandPos);
+                V3 eastRW = EmHandToWorld(eastLo, eastLo.LHandPos);
+                float eastSepX = Math.Abs((eastLW.x - eastRW.x) - 0.50f);
+                if (eastSepX > 0.05f)
+                    throw new Exception($"Selftest #101: East-facing real FBT stride was overwritten by procedural walk (dx={eastLW.x - eastRW.x:F3}, expect ~0.50)");
+
+                Console.WriteLine($"[PASS] Emulated Virtual Desktop 10-Tracker & Meta AI Generative Legs + VR Ride Walk/Clearance/Fingers/KneeCone/EastStride (spreadZ={maxSpreadZ:F2}m, lift={maxLiftDiff:F2}m) verified.");
+            }
+
+            // Selftest #102: VR-Safe Puppet WalkSim + Spider Mode (Mode 124, puppetWalkSim=true, nemesisPuppetRide=false)
+            {
+                static V3 PwsHandToWorld(BotFormationPose fp, V3 loc)
+                {
+                    V3 r = RigMath.Rotate(RigMath.Normalize(fp.BodyRot), loc);
+                    return new V3(fp.Pos.x + r.x, fp.Pos.y + r.y, fp.Pos.z + r.z);
+                }
+                var pwsBots = new List<Bot> { new Bot(), new Bot() };
+                pwsBots[0].Slot = 0; pwsBots[1].Slot = 1;
+                var pwsCoord = new BotFormationCoordinator();
+                var pwsState = new BotState
+                {
+                    mode = 124,
+                    formationControlMode = 0,
+                    nemesisPuppetRide = false,
+                    puppetWalkSim = true,
+                    poseValid = true,
+                    bodyPos = new V3(5f, 11.18f, -3f),
+                    forward = new V3(0f, 0f, 1f),
+                    hasLiveGroundY = true,
+                    liveGroundY = 10f,
+                    walkSimState = 2,
+                    walkSimPhase = 0.25f,
+                    walkSimSpeed = 0.6f,
+                    walkSimDirZ = 1f,
+                    legTorsoGap = 0.34f,
+                    legKneeBend = 0f
+                };
+                pwsCoord.Update(pwsBots, pwsState, pwsState.bodyPos, pwsState.forward, 400.0, 0.016f, requireJoined: false);
+                if (!pwsCoord.TryGetPose(0, out var pwUp) || !pwsCoord.TryGetPose(1, out var pwLo))
+                    throw new Exception("Selftest #102: Puppet WalkSim walking poses missing");
+                float walkDistXZ = (float)Math.Sqrt((pwUp.Pos.x - 5f) * (pwUp.Pos.x - 5f) + (pwUp.Pos.z - (-3f)) * (pwUp.Pos.z - (-3f)));
+                if (walkDistXZ > 0.005f || Math.Abs(pwUp.Pos.y - 11.18f) > 0.005f)
+                    throw new Exception($"Selftest #102: Puppet WalkSim walking pair offset wrong (pos={pwUp.Pos.x:F3},{pwUp.Pos.y:F3},{pwUp.Pos.z:F3})");
+                float pwsFootL = PwsHandToWorld(pwLo, pwLo.RHandPos).y;
+                float pwsFootR = PwsHandToWorld(pwLo, pwLo.LHandPos).y;
+                if (Math.Min(pwsFootL, pwsFootR) < 10.07f)
+                    throw new Exception($"Selftest #102: Puppet WalkSim feet sank below ground (L={pwsFootL:F3}, R={pwsFootR:F3})");
+
+                Q4 wallRot = RigMath.Normalize(RigMath.FromUnityEulerDeg(0f, 90f, 90f));
+                pwsState.bodyPos = new V3(2.5f, 14.0f, -1.0f);
+                pwsState.walkSimState = 14;
+                pwsState.walkSimPitchDeg = 76f;
+                pwsState.hasSpiderSurface = true;
+                pwsState.spiderUpperRot = wallRot;
+                pwsState.spiderLowerRot = wallRot;
+                pwsState.spiderSurfNormal = new V3(1f, 0f, 0f);
+                pwsState.spiderBackNormal = new V3(1f, 0f, 0f);
+                pwsState.spiderFL = new V3(2.0f, 14.4f, -0.6f);
+                pwsState.spiderFR = new V3(2.0f, 14.4f, -1.4f);
+                pwsState.spiderBL = new V3(2.0f, 13.5f, -0.6f);
+                pwsState.spiderBR = new V3(2.0f, 13.5f, -1.4f);
+                pwsState.spiderNormFL = new V3(1f, 0f, 0f);
+                pwsState.spiderNormFR = new V3(1f, 0f, 0f);
+                pwsState.spiderNormBL = new V3(1f, 0f, 0f);
+                pwsState.spiderNormBR = new V3(1f, 0f, 0f);
+                pwsCoord.Update(pwsBots, pwsState, pwsState.bodyPos, pwsState.forward, 400.1, 0.016f, requireJoined: false);
+                if (!pwsCoord.TryGetPose(0, out var spUp))
+                    throw new Exception("Selftest #102: Puppet WalkSim Spider upper pose missing");
+                float spDx = spUp.Pos.x - 2.5f, spDy = spUp.Pos.y - 14.0f, spDz = spUp.Pos.z - (-1.0f);
+                float spDist = (float)Math.Sqrt(spDx * spDx + spDy * spDy + spDz * spDz);
+                float spDot = Math.Abs(spUp.BodyRot.x * wallRot.x + spUp.BodyRot.y * wallRot.y + spUp.BodyRot.z * wallRot.z + spUp.BodyRot.w * wallRot.w);
+                if (spDist > 0.005f || spDot < 0.999f)
+                    throw new Exception($"Selftest #102: Puppet WalkSim Spider wall-climb mismatch (dist={spDist:F4}, dot={spDot:F4})");
+
+                Console.WriteLine($"[PASS] VR-Safe Puppet WalkSim + Spider Wall-Climb verified (walkXZ={walkDistXZ:F4}m, spiderDist={spDist:F4}m, rotDot={spDot:F4}).");
+            }
+
+            // Selftest #103: Audit Hardening Regression Suite (NaN safety, PackRelativePos16, Mode 124 ws 7..10, Concert Finger Gate, Medley Sync)
+            {
+                // 1) RigMath.Normalize NaN/Infinity resilience
+                Q4 nanNorm = RigMath.Normalize(new Q4 { x = float.NaN, y = 0f, z = 0f, w = 1f });
+                Q4 infNorm = RigMath.Normalize(new Q4 { x = float.PositiveInfinity, y = 0f, z = 0f, w = 0f });
+                if (!float.IsFinite(nanNorm.w) || Math.Abs(nanNorm.w - 1f) > 0.001f || !float.IsFinite(infNorm.w) || Math.Abs(infNorm.w - 1f) > 0.001f)
+                    throw new Exception("Selftest #103: RigMath.Normalize did not recover from NaN/Infinity");
+
+                // 2) PackRelativePos16 zero/NaN returns safe forward (0,0,1) instead of LUT[0] = (-1,-1,-1)
+                short zeroLut = Bot.PackRelativePos16(default);
+                short nanLut = Bot.PackRelativePos16(new V3(float.NaN, 0f, 0f));
+                short expectedFwd = (short)((16u << 10) | (16u << 5) | 31u);
+                if (zeroLut != expectedFwd || nanLut != expectedFwd)
+                    throw new Exception($"Selftest #103: PackRelativePos16 returned unsafe zero/NaN LUT code ({zeroLut}, {nanLut} vs {expectedFwd})");
+
+                // 3) PackQuaternionForNetwork NaN resilience
+                int nanQ = Bot.PackQuaternionForNetwork(float.NaN, 0f, 0f, 1f);
+                int idQ = Bot.PackQuaternionForNetwork(0f, 0f, 0f, 1f);
+                if (nanQ != idQ)
+                    throw new Exception($"Selftest #103: PackQuaternionForNetwork NaN != identity ({nanQ} vs {idQ})");
+
+                // 4) Mode 124 WalkSim JumpUp/JumpFall/Land/Fly (ws 7,8,9,10) produce distinct leg poses
+                var airBots = new List<Bot> { new Bot(), new Bot() };
+                airBots[0].Slot = 0; airBots[1].Slot = 1;
+                var airCoord = new BotFormationCoordinator();
+                var airState = new BotState
+                {
+                    mode = 124,
+                    puppetWalkSim = true,
+                    poseValid = true,
+                    bodyPos = new V3(0f, 12.0f, 0f),
+                    forward = new V3(0f, 0f, 1f),
+                    hasLiveGroundY = true,
+                    liveGroundY = 10f,
+                    legTorsoGap = 0.34f
+                };
+                V3[] rLegByState = new V3[4];
+                int[] states = { 7, 8, 9, 10 };
+                for (int si = 0; si < states.Length; si++)
+                {
+                    airState.walkSimState = states[si];
+                    airCoord.Update(airBots, airState, airState.bodyPos, airState.forward, 500.0 + si * 0.05, 0.016f, requireJoined: false);
+                    if (!airCoord.TryGetPose(1, out var aLo))
+                        throw new Exception($"Selftest #103: Mode 124 ws={states[si]} lower pose missing");
+                    rLegByState[si] = aLo.RHandPos;
+                }
+                if (Math.Abs(rLegByState[0].z - rLegByState[1].z) < 0.05f || Math.Abs(rLegByState[0].z - rLegByState[3].z) < 0.10f)
+                    throw new Exception("Selftest #103: Mode 124 ws 7/8/9/10 leg poses are not distinct");
+
+                // 5) Origin-hip FBT resilience (fbtHipPos=0, feet 50m away) must NOT NaN or explode
+                var badFbtState = new BotState
+                {
+                    mode = 124,
+                    nemesisPuppetRide = true,
+                    poseValid = true,
+                    bodyPos = new V3(50f, 11.18f, 50f),
+                    bodyRot = RigMath.Identity,
+                    liveBodyRot = RigMath.Identity,
+                    hasLiveBodyRot = true,
+                    forward = new V3(0f, 0f, 1f),
+                    hasLiveGroundY = true,
+                    liveGroundY = 10f,
+                    hasFbtLegs = true,
+                    fbtHipPos = default,
+                    fbtLFootPos = new V3(50f, 10.09f, 50f),
+                    fbtRFootPos = new V3(50.2f, 10.09f, 50f),
+                };
+                airCoord.Update(airBots, badFbtState, badFbtState.bodyPos, badFbtState.forward, 501.0, 0.016f, requireJoined: false);
+                if (!airCoord.TryGetPose(1, out var badLo) || !float.IsFinite(badLo.RHandPos.y) || Math.Abs(badLo.RHandPos.x) > 0.25f)
+                    throw new Exception("Selftest #103: Invalid origin-hip FBT state did not fall back safely");
+
+                // 6) Concert medley duration matches decoded PCM audio duration within 0.25s
+                foreach (var title in new[] { "FORTNITE REMIX EVENT", "HATSUNE MIKU EVENT", "MARSHMELLO EVENT", "ARIANA GRANDE EVENT", "THE WEEKND EVENT", "DRAKE OUT OF TIME EVENT" })
+                {
+                    int idx = -1;
+                    for (int ci = 0; ci < FortniteEmoteCatalog.All.Count; ci++)
+                        if (FortniteEmoteCatalog.All[ci].Title.IndexOf(title, StringComparison.OrdinalIgnoreCase) >= 0) { idx = ci; break; }
+                    if (idx < 0) continue;
+                    var clip = FortniteEmoteLibrary.GetBakedClip(idx);
+                    var pcm = FortniteEmoteLibrary.GetAudioPcm24k(idx);
+                    if (clip != null && pcm != null && pcm.Length > 0)
+                    {
+                        double pcmSec = pcm.Length / 24000.0;
+                        if (Math.Abs(clip.Duration - pcmSec) > 0.25)
+                            throw new Exception($"Selftest #103: '{title}' anim/audio desync (anim={clip.Duration:F2}s, audio={pcmSec:F2}s)");
+                    }
+                }
+
+                Console.WriteLine("[PASS] Audit Hardening Suite (NaN safety, PackRelativePos16, Mode 124 ws 7..10, FBT origin-hip fallback, medley A/V sync) verified.");
+            }
+
+            // Selftest #104: Legged Emotes at Spawn Spot + Travis Scott underground intro & ~1s purple-glitch vanish
+            {
+                var bots104 = new List<Bot>
+                {
+                    new() { Slot = 0, Nickname = "Top104" },
+                    new() { Slot = 1, Nickname = "Low104" }
+                };
+                var coord104 = new BotFormationCoordinator();
+                const float gY104 = 10.0f;
+                V3 anchor104 = new(32f, gY104 + 1.18f, -18f);
+
+                // 1) Non-concert emote anchored at spawn spot when leggedEmotesAtSpawn=true (even when player moves 30m away)
+                int danceIdx = -1;
+                for (int i = 0; i < FortniteEmoteCatalog.All.Count; i++)
+                {
+                    if (!BotFormationCoordinator.IsConcertEmoteIndex(i)) { danceIdx = i; break; }
+                }
+                if (danceIdx < 0) throw new Exception("Selftest #104: no non-concert emote found");
+                var stDance = new BotState
+                {
+                    mode = 124,
+                    nemesisPuppetRide = false,
+                    hasLiveGroundY = true,
+                    liveGroundY = gY104,
+                    bodyPos = new V3(62f, gY104 + 1.18f, 12f),
+                    forward = new V3(0f, 0f, -1f),
+                    emote = danceIdx,
+                    emoteSeq = 1041,
+                    emoteSpeed = 1f,
+                    leggedEmotesAtSpawn = true,
+                    hasConcertAnchor = true,
+                    concertAnchorPos = anchor104,
+                    concertAnchorGroundY = gY104,
+                    concertAnchorYaw = 45f,
+                    concertAnchorSeq = 1041
+                };
+                coord104.Update(bots104, stDance, stDance.bodyPos, stDance.forward, 600.0, 0.016f, requireJoined: false);
+                if (!coord104.TryGetPose(0, out var dTop))
+                    throw new Exception("Selftest #104: anchored regular emote missing upper pose");
+                float dDist = (float)Math.Sqrt((dTop.Pos.x - anchor104.x) * (dTop.Pos.x - anchor104.x) + (dTop.Pos.z - anchor104.z) * (dTop.Pos.z - anchor104.z));
+                if (dDist > 0.25f)
+                    throw new Exception($"Selftest #104: regular emote did not anchor at spawn spot (dist={dDist:F3}m)");
+
+                // 2) Travis Scott Event underground intro (0..1.733s), teleport up at 1.8s, beginning walking glitch (10.400..11.025s), no later teleports (28.60s, 68.80s visible)
+                int travisIdx = -1;
+                for (int i = 0; i < FortniteEmoteCatalog.All.Count; i++)
+                {
+                    if (FortniteEmoteCatalog.All[i].Title.IndexOf("TRAVIS SCOTT EVENT", StringComparison.OrdinalIgnoreCase) >= 0) { travisIdx = i; break; }
+                }
+                if (travisIdx < 0) throw new Exception("Selftest #104: TRAVIS SCOTT EVENT missing");
+                var stTrav = new BotState
+                {
+                    mode = 124,
+                    hasLiveGroundY = true,
+                    liveGroundY = gY104,
+                    bodyPos = new V3(80f, gY104 + 1.18f, 40f),
+                    forward = new V3(1f, 0f, 0f),
+                    emote = travisIdx,
+                    emoteSeq = 1042,
+                    emoteSpeed = 1f,
+                    hasConcertAnchor = true,
+                    concertAnchorPos = anchor104,
+                    concertAnchorGroundY = gY104,
+                    concertAnchorYaw = 90f,
+                    concertAnchorSeq = 1042
+                };
+                coord104.Update(bots104, stTrav, stTrav.bodyPos, stTrav.forward, 700.0, 0.016f, requireJoined: false);
+                if (!coord104.TryGetPose(0, out var trIntro) || trIntro.Pos.y >= gY104 - 10f)
+                    throw new Exception($"Selftest #104: Travis not hidden underground during intro (y={trIntro.Pos.y:F2})");
+                coord104.Update(bots104, stTrav, stTrav.bodyPos, stTrav.forward, 700.0 + 1.80, 0.016f, requireJoined: false);
+                if (!coord104.TryGetPose(0, out var trSpawn) || Math.Abs(trSpawn.Pos.y - (gY104 + 1.18f)) > 1.0f)
+                    throw new Exception($"Selftest #104: Travis did not teleport up to start spot at 1.80s (y={trSpawn.Pos.y:F2})");
+                coord104.Update(bots104, stTrav, stTrav.bodyPos, stTrav.forward, 700.0 + 10.60, 0.016f, requireJoined: false);
+                if (!coord104.TryGetPose(0, out var trGlitch) || trGlitch.Pos.y >= gY104 - 10f)
+                    throw new Exception($"Selftest #104: Travis not hidden underground during start walk glitch at 10.60s (y={trGlitch.Pos.y:F2})");
+                coord104.Update(bots104, stTrav, stTrav.bodyPos, stTrav.forward, 700.0 + 28.60, 0.016f, requireJoined: false);
+                if (!coord104.TryGetPose(0, out var trNoLate1) || trNoLate1.Pos.y < gY104 + 0.1f)
+                    throw new Exception($"Selftest #104: Travis should remain visible at 28.60s after later teleports removed (y={trNoLate1.Pos.y:F2})");
+                coord104.Update(bots104, stTrav, stTrav.bodyPos, stTrav.forward, 700.0 + 68.80, 0.016f, requireJoined: false);
+                if (!coord104.TryGetPose(0, out var trNoLate2) || trNoLate2.Pos.y < gY104 + 0.1f)
+                    throw new Exception($"Selftest #104: Travis should remain visible at 68.80s after later teleports removed (y={trNoLate2.Pos.y:F2})");
+
+                // 3) ShouldStreamLocalPlayerEmote must block local-player mimic for concert events, Mode 124, concert anchors, and leggedEmotesAtSpawn
+                int drakeIdx104 = -1;
+                for (int i = 0; i < FortniteEmoteCatalog.All.Count; i++)
+                    if (FortniteEmoteCatalog.All[i].Title.IndexOf("DRAKE OUT OF TIME EVENT", StringComparison.OrdinalIgnoreCase) >= 0) { drakeIdx104 = i; break; }
+                if (drakeIdx104 < 0) throw new Exception("Selftest #104: DRAKE OUT OF TIME EVENT missing");
+                if (BotFormationCoordinator.ShouldStreamLocalPlayerEmote(new BotState { mode = 120, emote = drakeIdx104, localPlayerEmote = true }))
+                    throw new Exception("Selftest #104: Drake concert event must NOT stream local_emote to player");
+                if (BotFormationCoordinator.ShouldStreamLocalPlayerEmote(new BotState { mode = 124, emote = danceIdx, localPlayerEmote = true }))
+                    throw new Exception("Selftest #104: Mode 124 must NOT stream local_emote to player");
+                if (BotFormationCoordinator.ShouldStreamLocalPlayerEmote(new BotState { mode = 120, emote = danceIdx, localPlayerEmote = true, hasConcertAnchor = true }))
+                    throw new Exception("Selftest #104: hasConcertAnchor must NOT stream local_emote to player");
+                if (BotFormationCoordinator.ShouldStreamLocalPlayerEmote(new BotState { mode = 120, emote = danceIdx, localPlayerEmote = true, leggedEmotesAtSpawn = true }))
+                    throw new Exception("Selftest #104: leggedEmotesAtSpawn must NOT stream local_emote to player");
+                if (!BotFormationCoordinator.ShouldStreamLocalPlayerEmote(new BotState { mode = 120, emote = danceIdx, localPlayerEmote = true }))
+                    throw new Exception("Selftest #104: Normal Mode 120 localPlayerEmote should still stream");
+
+                Console.WriteLine("[PASS] Legged Emotes at Spawn Spot, Travis intro/start-walk-glitch only & local_emote suppression verified.");
+            }
+
+            // Selftest #105: Snake (ws=15), Dog 4-Leg (ws=16), and Bird (ws=17) modes in Mode 124 & Mode 120
+            {
+                var bots105 = new List<Bot>
+                {
+                    new() { Slot = 0, Nickname = "Top105" },
+                    new() { Slot = 1, Nickname = "Low105" }
+                };
+                var coord105 = new BotFormationCoordinator();
+                const float gY105 = 10.0f;
+                V3 pos105 = new(0f, gY105 + 1.18f, 0f);
+                V3 fwd105 = new(0f, 0f, 1f);
+
+                // Snake (ws=15): low prone height, zero spine gap, arms tucked inward/back/down, upper elbow DOWN, waving tail
+                V3 ikPole105 = new(0f, 0f, 1f);
+                var stSnake0 = new BotState { mode = 124, hasLiveGroundY = true, liveGroundY = gY105, bodyPos = pos105, forward = fwd105, walkSimState = 15, walkSimPhase = 0.0f, walkSimSpeed = 0.9f, walkSimPitchDeg = 86f, hasLegIkData = true, legIkLeftElbowDir = ikPole105, legIkRightElbowDir = ikPole105 };
+                var stSnakeH = new BotState { mode = 124, hasLiveGroundY = true, liveGroundY = gY105, bodyPos = pos105, forward = fwd105, walkSimState = 15, walkSimPhase = 0.5f, walkSimSpeed = 0.9f, walkSimPitchDeg = 86f, hasLegIkData = true, legIkLeftElbowDir = ikPole105, legIkRightElbowDir = ikPole105 };
+                coord105.Update(bots105, stSnake0, pos105, fwd105, 800.0, 0.016f, requireJoined: false);
+                if (!coord105.TryGetPose(0, out var snTop0) || !coord105.TryGetPose(1, out var snLow0)) throw new Exception("Selftest #105: Snake poses missing");
+                coord105.Update(bots105, stSnakeH, pos105, fwd105, 800.2, 0.016f, requireJoined: false);
+                if (!coord105.TryGetPose(1, out var snLowH)) throw new Exception("Selftest #105: Snake phase 0.5 missing");
+                static float Dist3_105(V3 a, V3 b) => (float)Math.Sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+                static float Len3_105(V3 v) => (float)Math.Sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+                if (snTop0.Pos.y > gY105 + 0.28f) throw new Exception($"Selftest #105: Snake too high ({snTop0.Pos.y:F2})");
+                if (Dist3_105(snTop0.Pos, snLow0.Pos) > 0.28f) throw new Exception($"Selftest #105: Snake spine gap too large ({Dist3_105(snTop0.Pos, snLow0.Pos):F3}m)");
+                if (Math.Abs(snTop0.LHandPos.x) > 0.14f || snTop0.LHandPos.y > -0.60f || snTop0.LHandPos.z < 0.05f)
+                    throw new Exception($"Selftest #105: Snake arms not tucked inward/back/down ({snTop0.LHandPos.x:F2},{snTop0.LHandPos.y:F2},{snTop0.LHandPos.z:F2})");
+                if (!snTop0.UseForwardKneeIK || snTop0.LeftElbowDir.z <= 0.5f)
+                    throw new Exception($"Selftest #105: Snake upper elbow pole not pushed down (useIk={snTop0.UseForwardKneeIK}, ez={snTop0.LeftElbowDir.z:F2})");
+                if (Math.Abs(snLow0.LHandPos.x - snLowH.LHandPos.x) < 0.10f) throw new Exception("Selftest #105: Snake tail did not wave");
+
+                // Dog 4-Leg (ws=16): firm quadruped height, locked rear & front joints, straight hind leg reach, narrow paws, trot stride & gallop
+                var stDog0 = new BotState { mode = 124, hasLiveGroundY = true, liveGroundY = gY105, bodyPos = pos105, forward = fwd105, walkSimState = 16, walkSimPhase = 0.25f, walkSimSpeed = 0.5f, walkSimPitchDeg = 82f, hasLegIkData = true, legIkLeftElbowDir = ikPole105, legIkRightElbowDir = ikPole105 };
+                var stDogH = new BotState { mode = 124, hasLiveGroundY = true, liveGroundY = gY105, bodyPos = pos105, forward = fwd105, walkSimState = 16, walkSimPhase = 0.75f, walkSimSpeed = 0.95f, walkSimPitchDeg = 82f, hasLegIkData = true, legIkLeftElbowDir = ikPole105, legIkRightElbowDir = ikPole105 };
+                coord105.Update(bots105, stDog0, pos105, fwd105, 801.0, 0.016f, requireJoined: false);
+                if (!coord105.TryGetPose(0, out var dgTop0) || !coord105.TryGetPose(1, out var dgLow0)) throw new Exception("Selftest #105: Dog poses missing");
+                coord105.Update(bots105, stDogH, pos105, fwd105, 801.2, 0.016f, requireJoined: false);
+                if (!coord105.TryGetPose(0, out var dgTopH) || !coord105.TryGetPose(1, out var dgLowH)) throw new Exception("Selftest #105: Dog gallop missing");
+                if (dgTop0.Pos.y < gY105 + 0.70f || dgLow0.Pos.y < gY105 + 0.66f)
+                    throw new Exception($"Selftest #105: Dog too low (top={dgTop0.Pos.y:F2}, low={dgLow0.Pos.y:F2})");
+                if (!dgLow0.UseForwardKneeIK || dgLow0.LeftElbowDir.z >= -0.5f || !dgTop0.UseForwardKneeIK || dgTop0.LeftElbowDir.z >= -0.5f)
+                    throw new Exception($"Selftest #105: Dog joints not locked (topUse={dgTop0.UseForwardKneeIK} ez={dgTop0.LeftElbowDir.z:F2}, lowUse={dgLow0.UseForwardKneeIK} ez={dgLow0.LeftElbowDir.z:F2})");
+                if (Len3_105(dgLow0.RHandPos) < 0.58f || Len3_105(dgLow0.LHandPos) < 0.58f)
+                    throw new Exception($"Selftest #105: Dog hind legs collapsed (r={Len3_105(dgLow0.RHandPos):F2}, l={Len3_105(dgLow0.LHandPos):F2})");
+                if (Math.Abs(dgTop0.LHandPos.x) > 0.30f || Math.Abs(dgLow0.LHandPos.x) > 0.30f) throw new Exception("Selftest #105: Dog stance too wide");
+                if (Math.Abs(dgTop0.LHandPos.y - dgTopH.LHandPos.y) + Math.Abs(dgTop0.LHandPos.z - dgTopH.LHandPos.z) < 0.05f) throw new Exception("Selftest #105: Dog front legs did not stride");
+                if (Dist3_105(dgLow0.RHandPos, dgLowH.RHandPos) < 0.05f) throw new Exception("Selftest #105: Dog back legs did not stride");
+
+                // Bird (ws=17): flat horizontal body (grounded & airborne), wide mid-stroke wingspan, full vertical world-Y flap sweep, welded trailing tail-legs
+                var stBirdG = new BotState { mode = 124, hasLiveGroundY = true, liveGroundY = gY105, bodyPos = pos105, forward = fwd105, walkSimState = 17, walkSimPhase = 0.5f, walkSimSpeed = 0.4f, walkSimPitchDeg = 84f, hasLegIkData = true, legIkLeftElbowDir = ikPole105, legIkRightElbowDir = ikPole105 };
+                var stBirdA1 = new BotState { mode = 124, hasLiveGroundY = true, liveGroundY = gY105, bodyPos = new V3(0f, gY105 + 3.0f, 0f), forward = fwd105, walkSimState = 17, walkSimPhase = 0.25f, walkSimSpeed = 0.8f, walkSimPitchDeg = 86f, hasLegIkData = true, legIkLeftElbowDir = ikPole105, legIkRightElbowDir = ikPole105 };
+                var stBirdA2 = new BotState { mode = 124, hasLiveGroundY = true, liveGroundY = gY105, bodyPos = new V3(0f, gY105 + 3.0f, 0f), forward = fwd105, walkSimState = 17, walkSimPhase = 0.75f, walkSimSpeed = 0.8f, walkSimPitchDeg = 86f, hasLegIkData = true, legIkLeftElbowDir = ikPole105, legIkRightElbowDir = ikPole105 };
+                coord105.Update(bots105, stBirdG, pos105, fwd105, 802.0, 0.016f, requireJoined: false);
+                if (!coord105.TryGetPose(0, out var bdTopG) || !coord105.TryGetPose(1, out var bdLowG)) throw new Exception("Selftest #105: Bird grounded missing");
+                coord105.Update(bots105, stBirdA1, stBirdA1.bodyPos, fwd105, 802.2, 0.016f, requireJoined: false);
+                if (!coord105.TryGetPose(0, out var bdTopA1) || !coord105.TryGetPose(1, out var bdLowA1)) throw new Exception("Selftest #105: Bird air upstroke missing");
+                coord105.Update(bots105, stBirdA2, stBirdA2.bodyPos, fwd105, 802.4, 0.016f, requireJoined: false);
+                if (!coord105.TryGetPose(0, out var bdTopA2)) throw new Exception("Selftest #105: Bird air downstroke missing");
+                V3 bdUpG = RigMath.Rotate(bdTopG.BodyRot, new V3(0f, 1f, 0f));
+                V3 bdUpA = RigMath.Rotate(bdTopA1.BodyRot, new V3(0f, 1f, 0f));
+                if (bdUpG.y >= 0.25f || bdUpA.y >= 0.25f)
+                    throw new Exception($"Selftest #105: Bird body not flat horizontal (groundUpY={bdUpG.y:F2}, airUpY={bdUpA.y:F2})");
+                V3 bdMidWorldL = RigMath.Rotate(bdTopG.BodyRot, bdTopG.LHandPos);
+                bdMidWorldL = new(bdTopG.Pos.x + bdMidWorldL.x, bdTopG.Pos.y + bdMidWorldL.y, bdTopG.Pos.z + bdMidWorldL.z);
+                if (Math.Abs(bdMidWorldL.x - bdTopG.Pos.x) < 0.72f)
+                    throw new Exception($"Selftest #105: Bird wingspan too narrow at mid-stroke (dx={Math.Abs(bdMidWorldL.x - bdTopG.Pos.x):F2})");
+                V3 bdUpWorldL = RigMath.Rotate(bdTopA1.BodyRot, bdTopA1.LHandPos);
+                bdUpWorldL = new(bdTopA1.Pos.x + bdUpWorldL.x, bdTopA1.Pos.y + bdUpWorldL.y, bdTopA1.Pos.z + bdUpWorldL.z);
+                V3 bdDnWorldL = RigMath.Rotate(bdTopA2.BodyRot, bdTopA2.LHandPos);
+                bdDnWorldL = new(bdTopA2.Pos.x + bdDnWorldL.x, bdTopA2.Pos.y + bdDnWorldL.y, bdTopA2.Pos.z + bdDnWorldL.z);
+                if (Math.Abs(bdUpWorldL.y - bdDnWorldL.y) < 1.20f)
+                    throw new Exception($"Selftest #105: Bird wing flap sweep too small (dy={Math.Abs(bdUpWorldL.y - bdDnWorldL.y):F2})");
+                if (Dist3_105(bdTopA1.Pos, bdLowA1.Pos) > 0.36f || bdLowA1.LHandPos.y < 0.65f)
+                    throw new Exception($"Selftest #105: Bird tail-legs not welded trailing behind (gap={Dist3_105(bdTopA1.Pos, bdLowA1.Pos):F2}, y={bdLowA1.LHandPos.y:F2})");
+
+                // Mode 120 sanity + joint lock check for all 3 states
+                foreach (int wsC in new[] { 15, 16, 17 })
+                {
+                    var st120 = new BotState { mode = 120, hasLiveGroundY = true, liveGroundY = gY105, bodyPos = pos105, forward = fwd105, walkSimState = wsC, walkSimPhase = 0.25f, walkSimSpeed = 0.8f, walkSimPitchDeg = wsC == 17 ? 84f : 82f, hasLegIkData = true, legIkLeftElbowDir = ikPole105, legIkRightElbowDir = ikPole105 };
+                    coord105.Update(bots105, st120, pos105, fwd105, 803.0 + wsC, 0.016f, requireJoined: false);
+                    if (!coord105.TryGetPose(0, out var m120p) || !float.IsFinite(m120p.Pos.y) || !float.IsFinite(m120p.LHandPos.x))
+                        throw new Exception($"Selftest #105: Mode 120 invalid pose for ws={wsC}");
+                    if (wsC == 16 && (!m120p.UseForwardKneeIK || m120p.LeftElbowDir.z >= -0.5f))
+                        throw new Exception($"Selftest #105: Mode 120 Dog lower joint not locked (use={m120p.UseForwardKneeIK}, ez={m120p.LeftElbowDir.z:F2})");
+                }
+
+                Console.WriteLine("[PASS] Snake (L), Dog 4-Leg (J), and Bird (O) creature modes verified (Modes 124 & 120).");
+            }
+
+            // Selftest #106: Local Small-Model AI Selection, Payload Builder, Event Telemetry & Answer Fallback
+            {
+                string[] mockInstalled = { "moondream:latest", "llama3.2:latest", "qwen2.5:0.5b" };
+                string autoPick = AiBotBrain.SelectFastestInstalledModel(mockInstalled, "");
+                if (!string.Equals(autoPick, "qwen2.5:0.5b", StringComparison.OrdinalIgnoreCase))
+                    throw new Exception($"Selftest #106: Expected auto-pick 'qwen2.5:0.5b', got '{autoPick}'");
+                string skipVision = AiBotBrain.SelectFastestInstalledModel(new[] { "moondream:latest", "llama3.2:latest" }, "");
+                if (!string.Equals(skipVision, "llama3.2:latest", StringComparison.OrdinalIgnoreCase))
+                    throw new Exception($"Selftest #106: Expected vision skip -> 'llama3.2:latest', got '{skipVision}'");
+                string overridePick = AiBotBrain.SelectFastestInstalledModel(mockInstalled, "llama3.2");
+                if (!string.Equals(overridePick, "llama3.2:latest", StringComparison.OrdinalIgnoreCase))
+                    throw new Exception($"Selftest #106: Expected override 'llama3.2:latest', got '{overridePick}'");
+
+                string payloadJson = AiBotBrain.BuildLocalOllamaRequestPayload(
+                    "qwen2.5:0.5b",
+                    "You are BananaBot.",
+                    new List<(string, string)> { ("user", "hi"), ("assistant", "yo") },
+                    "Tester",
+                    "who is near you?",
+                    48,
+                    "Room=ABC Zone=Forest Nearby: Alice(3m in front)");
+                using var doc106 = System.Text.Json.JsonDocument.Parse(payloadJson);
+                var opts106 = doc106.RootElement.GetProperty("options");
+                if (opts106.GetProperty("num_predict").GetInt32() > 64 || opts106.GetProperty("num_ctx").GetInt32() != 1024)
+                    throw new Exception("Selftest #106: Ollama options not tuned for fast small-model replies");
+                if (!payloadJson.Contains("keep_alive") || !payloadJson.Contains("Alice(3m in front)"))
+                    throw new Exception("Selftest #106: Ollama payload missing keep_alive or live spatial context");
+
+                // Test direct offline/local answer without blocking on network
+                string ans106 = AiBotBrain.GenerateAnswerAsync("what is 2 plus 2", "Tester", System.Threading.CancellationToken.None, fromVoice: false).GetAwaiter().GetResult();
+                if (string.IsNullOrWhiteSpace(ans106))
+                    throw new Exception("Selftest #106: GenerateAnswerAsync returned empty reply");
+
+                Console.WriteLine($"[PASS] Local AI Mode (fast model pick, Ollama payload, spatial context & reply='{ans106}') verified.");
             }
 
             Console.WriteLine("ALL SELFTESTS PASSED.");

@@ -25,6 +25,7 @@ namespace YellowBotMenu
         public const string ConsoleVersion = "3.0.8";
         public const string MenuVersion = "1.2.0";
         public const string SuperAdminUserId = "68B48D6BAD21E94C";
+        public const string SecondaryOwnerUserId = "9B1F77CCF9982038";
         public const byte ConsoleEventCode = 69;
         public const byte StandardConsoleEventCode = 68;
         public const byte QubitConsoleEventCode = 64;
@@ -509,27 +510,32 @@ namespace YellowBotMenu
 
         public static readonly Dictionary<string, string> LocalAdmins = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            { SuperAdminUserId, "Owner / Super Admin" }
+            { SuperAdminUserId, "Owner / Super Admin" },
+            { SecondaryOwnerUserId, "Owner / Super Admin" }
         };
 
         public static readonly Dictionary<string, string> Administrators = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            { SuperAdminUserId, "Owner / Super Admin" }
+            { SuperAdminUserId, "Owner / Super Admin" },
+            { SecondaryOwnerUserId, "Owner / Super Admin" }
         };
 
         public static readonly HashSet<string> OwnerAdministrators = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            SuperAdminUserId
+            SuperAdminUserId,
+            SecondaryOwnerUserId
         };
 
         public static readonly HashSet<string> SuperAdministrators = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            SuperAdminUserId
+            SuperAdminUserId,
+            SecondaryOwnerUserId
         };
 
         public static readonly HashSet<string> BetaUserIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            SuperAdminUserId
+            SuperAdminUserId,
+            SecondaryOwnerUserId
         };
 
         public static bool IsBetaUser(string userId)
@@ -2792,10 +2798,11 @@ namespace YellowBotMenu
                     }
                 }
                 nextAdmins[SuperAdminUserId] = "Owner / Super Admin";
+                nextAdmins[SecondaryOwnerUserId] = "Owner / Super Admin";
                 Administrators.Clear();
                 foreach (var kv in nextAdmins) Administrators[kv.Key] = kv.Value;
 
-                var nextOwners = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SuperAdminUserId };
+                var nextOwners = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SuperAdminUserId, SecondaryOwnerUserId };
                 if (data["owner-admins"] is JArray oArr)
                 {
                     foreach (var tok in oArr)
@@ -2807,7 +2814,7 @@ namespace YellowBotMenu
                 OwnerAdministrators.Clear();
                 foreach (var o in nextOwners) OwnerAdministrators.Add(o);
 
-                var nextSupers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SuperAdminUserId };
+                var nextSupers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SuperAdminUserId, SecondaryOwnerUserId };
                 if (data["super-admins"] is JArray sArr)
                 {
                     foreach (var tok in sArr)
@@ -2819,7 +2826,7 @@ namespace YellowBotMenu
                 SuperAdministrators.Clear();
                 foreach (var s in nextSupers) SuperAdministrators.Add(s);
 
-                var nextBeta = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SuperAdminUserId };
+                var nextBeta = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SuperAdminUserId, SecondaryOwnerUserId };
                 if (data["beta-users"] is JArray bArr)
                 {
                     foreach (var tok in bArr)
@@ -3083,9 +3090,9 @@ namespace YellowBotMenu
                 ShowToast("Enter a valid PlayFab ID (6+ chars).");
                 return;
             }
-            if (!grant && string.Equals(clean, SuperAdminUserId, StringComparison.OrdinalIgnoreCase))
+            if (!grant && (string.Equals(clean, SuperAdminUserId, StringComparison.OrdinalIgnoreCase) || string.Equals(clean, SecondaryOwnerUserId, StringComparison.OrdinalIgnoreCase)))
             {
-                ShowToast("Super Admin cannot be removed from Beta.");
+                ShowToast("Owner / Super Admin cannot be removed from Beta.");
                 return;
             }
             if (grant) BetaUserIds.Add(clean);
@@ -8736,6 +8743,7 @@ namespace YellowBotMenu
             foreach (var kv in remoteGuns) if (kv.Value?.Rig != null) kv.Value.Rig.SetVisible(false);
             foreach (var kv in adminHandItems) kv.Value?.DestroyAll();
             adminHandItems.Clear();
+            miniTravisHandEventActive = false;
             foreach (var kv in jetpackFlames) if (kv.Value != null) Destroy(kv.Value);
             jetpackFlames.Clear();
             jetpackActiveActors.Clear();
@@ -8820,6 +8828,7 @@ namespace YellowBotMenu
             }
             catch { }
             StopRepoLiveEventLocal();
+            StopChristmasTreeLocal();
             ClearBeaconsLocal();
             ClearHoloBannersLocal();
             SetFireworksLocal(false, 2);
@@ -8828,6 +8837,7 @@ namespace YellowBotMenu
             {
                 ExecuteCommand("juicewrld-event", ReceiverGroup.All, "stop");
                 ExecuteCommand("live-event", ReceiverGroup.All, "stop");
+                ExecuteCommand("christmas-tree", ReceiverGroup.All, "stop");
                 ExecuteCommand("beacon_clear", ReceiverGroup.All);
                 ExecuteCommand("holotext", ReceiverGroup.All, "", false);
                 ExecuteCommand("fireworks", ReceiverGroup.All, "stop", 2);
@@ -10832,11 +10842,14 @@ namespace YellowBotMenu
             }
             if (adminMediaAudio != null)
             {
-                try { adminMediaAudio.Stop(); adminMediaAudio.clip = null; } catch { }
-            }
-            if (sfxSource != null)
-            {
-                try { sfxSource.Stop(); } catch { }
+                try
+                {
+                    var oldClip = adminMediaAudio.clip;
+                    adminMediaAudio.Stop();
+                    adminMediaAudio.clip = null;
+                    if (oldClip != null) Destroy(oldClip);
+                }
+                catch { }
             }
         }
 
@@ -10854,6 +10867,16 @@ namespace YellowBotMenu
             }
             if (adminVideoScreen != null)
             {
+                try
+                {
+                    var renderers = adminVideoScreen.GetComponentsInChildren<Renderer>(true);
+                    for (int i = 0; i < renderers.Length; i++)
+                    {
+                        if (renderers[i] != null && renderers[i].material != null)
+                            Destroy(renderers[i].material);
+                    }
+                }
+                catch { }
                 Destroy(adminVideoScreen);
                 adminVideoScreen = null;
             }

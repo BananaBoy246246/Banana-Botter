@@ -64,6 +64,8 @@ public sealed class BakedEmoteClip
     public float SampleRate { get; init; }
     public bool Loop { get; init; }
     public bool HasFullBodyRotation { get; init; }
+    public bool IsConcertEvent { get; init; }
+    public bool UsesRawConcertHands { get; init; }
     public EmoteFrame[] Frames { get; init; }
 
     public EmoteFrame Sample(double elapsedSeconds, bool loop)
@@ -831,7 +833,7 @@ public static class FortniteEmoteLibrary
                 }
 
                 List<FortniteEmoteDef> extraDefs = null;
-                foreach (var (title, animName, soundName) in EmbeddedColossalEmotes)
+                foreach (var (title, animName, soundName, category, loop) in EmbeddedColossalEmotes)
                 {
                     string nk = NormEmoteKey(animName);
                     if (string.IsNullOrEmpty(nk) || seenAll.Contains(nk))
@@ -841,16 +843,46 @@ public static class FortniteEmoteLibrary
                     extraDefs ??= new List<FortniteEmoteDef>();
                     extraDefs.Add(new FortniteEmoteDef
                     {
-                        Category = "COLOSSAL",
+                        Category = category,
                         Title = title,
                         AnimationName = animName,
                         SoundName = HasEmbeddedAudioResource(soundName) ? soundName : null,
-                        Loop = true,
+                        Loop = loop,
                         BundleKey = "colossal_embedded"
                     });
                     seenAll.Add(nk);
                 }
 
+                ExtraEmbeddedEmoteCount = extraDefs?.Count ?? 0;
+                foreach (var (title, key, acts) in MultiActConcertEvents)
+                {
+                    string nk = NormEmoteKey(key);
+                    if (string.IsNullOrEmpty(nk) || seenAll.Contains(nk))
+                        continue;
+                    bool hasAnyAct = false;
+                    foreach (var act in acts)
+                    {
+                        var actCtx = ResolveBundle(act.BundleKey);
+                        if (actCtx != null && actCtx.AnimClips.ContainsKey(act.AnimName))
+                        {
+                            hasAnyAct = true;
+                            break;
+                        }
+                    }
+                    if (!hasAnyAct) continue;
+                    extraDefs ??= new List<FortniteEmoteDef>();
+                    extraDefs.Add(new FortniteEmoteDef
+                    {
+                        Category = "LIVE EVENTS",
+                        Title = title,
+                        AnimationName = key,
+                        SoundName = key,
+                        Loop = false,
+                        BundleKey = "concert_medley",
+                        AudioBundleKey = "concert_medley"
+                    });
+                    seenAll.Add(nk);
+                }
                 ExtraEmbeddedEmoteCount = extraDefs?.Count ?? 0;
                 FortniteEmoteCatalog.SetExtraEmotes(atlasDefs, zlothDefs, extraDefs);
 
@@ -876,13 +908,361 @@ public static class FortniteEmoteLibrary
     }
 
     private const uint BakedMagic = 0x424B4531; // "BKE1"
+    private const uint BakedMagicV2 = 0x424B4532; // "BKE2" (concert events with per-frame legs)
     private const string EmbeddedEmotePrefix = "BotEngine.EmbeddedEmotes.";
 
-    private static readonly (string Title, string AnimName, string SoundName)[] EmbeddedColossalEmotes =
+    public const double TravisIntroHideSec = 1.733; // Start1 activation time decoded from 'travis' AssetBundle event clip
+    public const float TravisUndergroundDepth = 22.0f;
+
+    // Only keep the beginning walking purple-glitch flashes during StartAnimation (event time = baked + 1.733s).
+    private static readonly (double Start, double End)[] TravisGlitchHideWindows =
     {
-        ("TETO WIGGLE", "tetowiggle", "tetowiggle"),
-        ("BIRDBRAIN (TETO)", "birdbrain", "birdbrain")
+        (7.108, 7.441),
+        (7.900, 8.108),
+        (8.941, 9.191),
+        (9.441, 9.816),
+        (10.400, 11.025)
     };
+
+    public static bool IsTravisConcertClip(BakedEmoteClip clip) =>
+        clip != null && string.Equals(clip.Name, "travis_concert", StringComparison.OrdinalIgnoreCase);
+
+    public static bool EvaluateTravisVisibility(BakedEmoteClip clip, double sampleTime, out double animTime)
+    {
+        if (!IsTravisConcertClip(clip))
+        {
+            animTime = sampleTime;
+            return false;
+        }
+        if (sampleTime < TravisIntroHideSec)
+        {
+            animTime = 0.0;
+            return true;
+        }
+        animTime = sampleTime - TravisIntroHideSec;
+        for (int i = 0; i < TravisGlitchHideWindows.Length; i++)
+        {
+            var (st, en) = TravisGlitchHideWindows[i];
+            if (sampleTime >= st && sampleTime < en)
+                return true;
+        }
+        return false;
+    }
+
+    private static readonly (string Title, string AnimName, string SoundName, string Category, bool Loop)[] EmbeddedColossalEmotes =
+    {
+        ("TRAVIS SCOTT EVENT", "travis_concert", "travis_concert", "LIVE EVENTS", false),
+        ("JUICE WRLD EVENT", "juicewrld_concert", "juicewrld_concert", "LIVE EVENTS", false),
+        ("PLAYBOI CARTI EVENT", "carti_concert", "carti_concert", "LIVE EVENTS", false),
+        ("TETO WIGGLE", "tetowiggle", "tetowiggle", "COLOSSAL", true),
+        ("BIRDBRAIN (TETO)", "birdbrain", "birdbrain", "COLOSSAL", true)
+    };
+
+    private sealed record ConcertChoreoCue(string BundleKey, string AnimName);
+    private sealed record ConcertMedleyAct(string BundleKey, string AnimName, string SoundName, int AudioRepeats, ConcertChoreoCue[] ExtraAnims = null);
+
+    private static readonly (string Title, string Key, ConcertMedleyAct[] Acts)[] MultiActConcertEvents =
+    {
+        ("FORTNITE REMIX EVENT", "remix_concert", new[]
+        {
+            new ConcertMedleyAct("fn", "SnoopWalk", "snoopwalk", 2, new[] { new ConcertChoreoCue("fn", "Get Griddy"), new ConcertChoreoCue("fn", "pointandstrut") }),
+            new ConcertMedleyAct("fn", "realslimshady", "slim", 2, new[] { new ConcertChoreoCue("fn", "Hype"), new ConcertChoreoCue("fn", "Freestylin'") }),
+            new ConcertMedleyAct("atlas", "Boy\u00b4s A Liar Ice Spice", "boysaliaricespice", 2, new[] { new ConcertChoreoCue("fn", "Say So"), new ConcertChoreoCue("fn", "partyhips") })
+        }),
+        ("HATSUNE MIKU EVENT", "miku_concert", new[]
+        {
+            new ConcertMedleyAct("zloth", "MikuLive", "mikulive", 1, new[] { new ConcertChoreoCue("zloth", "MikuSpin") }),
+            new ConcertMedleyAct("zloth", "MikuMikuBeam", "mikumikubeam", 1, new[] { new ConcertChoreoCue("atlas", "StarPower") }),
+            new ConcertMedleyAct("fn", "miku", "miku", 1, new[] { new ConcertChoreoCue("zloth", "MikuSpin"), new ConcertChoreoCue("fn", "BoogieDownLoop") }),
+            new ConcertMedleyAct("zloth", "vegtablejuice", "vegetablejuice", 1, new[] { new ConcertChoreoCue("atlas", "StarPower"), new ConcertChoreoCue("fn", "Celebrate Me") })
+        }),
+        ("MARSHMELLO EVENT", "marshmello_concert", new[]
+        {
+            new ConcertMedleyAct("zloth", "Marsh Walk", "marshwalk", 2, new[] { new ConcertChoreoCue("fn", "ElectroShuffle"), new ConcertChoreoCue("fn", "Hype") }),
+            new ConcertMedleyAct("zloth", "Lean On", "leanon", 1, new[] { new ConcertChoreoCue("fn", "ElectroSwing"), new ConcertChoreoCue("fn", "Go Mufasa"), new ConcertChoreoCue("fn", "RunningMan"), new ConcertChoreoCue("fn", "Celebrate Me") })
+        }),
+        ("ARIANA GRANDE EVENT", "ariana_concert", new[]
+        {
+            new ConcertMedleyAct("zloth", "Seven Rings", "7rings", 1, new[] { new ConcertChoreoCue("fn", "Say So"), new ConcertChoreoCue("fn", "moongazer") }),
+            new ConcertMedleyAct("zloth", "Cupid's Arrow Loop", "cupidsarrow", 1, new[] { new ConcertChoreoCue("fn", "Takeitslow"), new ConcertChoreoCue("atlas", "StarPower"), new ConcertChoreoCue("fn", "Celebrate Me") })
+        }),
+        ("THE WEEKND EVENT", "weeknd_concert", new[]
+        {
+            new ConcertMedleyAct("atlas", "Blinding Lights Loop", "blindinglights", 2, new[] { new ConcertChoreoCue("fn", "Night Out"), new ConcertChoreoCue("fn", "ElectroSwing") }),
+            new ConcertMedleyAct("atlas", "Popular Vibe", "popularvibe", 2, new[] { new ConcertChoreoCue("fn", "Takeitslow"), new ConcertChoreoCue("fn", "Celebrate Me") })
+        }),
+        ("DRAKE OUT OF TIME EVENT", "drake_concert", new[]
+        {
+            new ConcertMedleyAct("atlas", "godsplan", "godsplan", 2, new[] { new ConcertChoreoCue("fn", "BillyBounce"), new ConcertChoreoCue("fn", "Get Griddy"), new ConcertChoreoCue("fn", "Hype") }),
+            new ConcertMedleyAct("atlas", "Toosie Slide", "toosieslide", 1, new[] { new ConcertChoreoCue("fn", "Rollie"), new ConcertChoreoCue("fn", "pointandstrut"), new ConcertChoreoCue("fn", "Pull Up") }),
+            new ConcertMedleyAct("atlas", "godsplan", "godsplan", 1, new[] { new ConcertChoreoCue("fn", "Celebrate Me"), new ConcertChoreoCue("fn", "SwitchStep") })
+        })
+    };
+
+    private static ConcertMedleyAct[] FindMedleyActs(string key)
+    {
+        foreach (var m in MultiActConcertEvents)
+            if (string.Equals(m.Key, key, StringComparison.OrdinalIgnoreCase))
+                return m.Acts;
+        return null;
+    }
+
+    private static float[] DecodeBundleAudioPcm24k(string bundleKey, string soundName)
+    {
+        if (string.IsNullOrEmpty(soundName)) return null;
+        var ctx = ResolveBundle(bundleKey);
+        if (ctx == null || ctx.ResourceBytes == null) return null;
+        if (!ctx.AudioClips.TryGetValue(soundName, out var meta)) return null;
+        if (meta.Offset + meta.Size > (ulong)ctx.ResourceBytes.Length || meta.Size == 0) return null;
+        var fsbBytes = new byte[meta.Size];
+        Buffer.BlockCopy(ctx.ResourceBytes, (int)meta.Offset, fsbBytes, 0, (int)meta.Size);
+        return DecodeFsbToMono24k(fsbBytes);
+    }
+
+    private static EmoteFrame LerpEmoteFrame(in EmoteFrame a, in EmoteFrame b, float t) => new()
+    {
+        BodyOffset = RigMath.Lerp(a.BodyOffset, b.BodyOffset, t),
+        BodyRot = RigMath.Slerp(a.BodyRot, b.BodyRot, t),
+        HeadRot = RigMath.Slerp(a.HeadRot, b.HeadRot, t),
+        LHandPos = RigMath.Lerp(a.LHandPos, b.LHandPos, t),
+        LHandRot = RigMath.Slerp(a.LHandRot, b.LHandRot, t),
+        RHandPos = RigMath.Lerp(a.RHandPos, b.RHandPos, t),
+        RHandRot = RigMath.Slerp(a.RHandRot, b.RHandRot, t),
+        HasLegData = a.HasLegData || b.HasLegData,
+        LegHipsOffset = RigMath.Lerp(a.LegHipsOffset, b.LegHipsOffset, t),
+        LFootLocal = RigMath.Lerp(a.LFootLocal, b.LFootLocal, t),
+        RFootLocal = RigMath.Lerp(a.RFootLocal, b.RFootLocal, t),
+        LFootPitchDeg = a.LFootPitchDeg + (b.LFootPitchDeg - a.LFootPitchDeg) * t,
+        RFootPitchDeg = a.RFootPitchDeg + (b.RFootPitchDeg - a.RFootPitchDeg) * t,
+        LegHipRollDeg = a.LegHipRollDeg + (b.LegHipRollDeg - a.LegHipRollDeg) * t,
+        LegHipYawDeg = a.LegHipYawDeg + (b.LegHipYawDeg - a.LegHipYawDeg) * t
+    };
+
+    private static float ConcertSmoothStep(float a, float b, float x)
+    {
+        float t = Math.Clamp((x - a) / Math.Max(1e-5f, b - a), 0f, 1f);
+        return t * t * (3f - 2f * t);
+    }
+
+    private static float ConcertBell(float x, float start, float end, float ramp)
+    {
+        if (x <= start || x >= end) return 0f;
+        float r = Math.Min(ramp, (end - start) * 0.45f);
+        return ConcertSmoothStep(start, start + r, x) * (1f - ConcertSmoothStep(end - r, end, x));
+    }
+
+    private static void ApplyLiveConcertChoreography(EmoteFrame[] frames, string concertKey, float fps)
+    {
+        if (frames == null || frames.Length == 0) return;
+        float dur = frames.Length / Math.Max(1f, fps);
+        float dt = 1f / Math.Max(1f, fps);
+
+        float levPeak = 1.35f;
+        float orbitSign = 1f;
+        float jumpPeak = 0.85f;
+        switch ((concertKey ?? "").ToLowerInvariant())
+        {
+            case "drake_concert":      levPeak = 1.35f; orbitSign =  1f; jumpPeak = 0.85f; break;
+            case "ariana_concert":     levPeak = 1.60f; orbitSign = -1f; jumpPeak = 0.80f; break;
+            case "marshmello_concert": levPeak = 1.45f; orbitSign =  1f; jumpPeak = 0.95f; break;
+            case "miku_concert":       levPeak = 1.40f; orbitSign = -1f; jumpPeak = 0.90f; break;
+            case "weeknd_concert":     levPeak = 1.25f; orbitSign =  1f; jumpPeak = 0.80f; break;
+            case "remix_concert":      levPeak = 1.15f; orbitSign = -1f; jumpPeak = 0.85f; break;
+        }
+
+        // Smooth Hermite stage blocking waypoints (u, x, z, yawDeg); strictly anchored at (0,0,0) at u=0
+        float s = orbitSign;
+        (float u, float x, float z, float yaw)[] wps =
+        {
+            (0.00f,  0.00f,      0.00f,   0f),
+            (0.05f,  0.00f,      0.55f,   0f),
+            (0.14f,  1.35f * s,  1.35f,  28f * s),
+            (0.26f, -1.45f * s,  1.05f, -30f * s),
+            (0.34f,  0.00f,     -0.30f, 360f * s),
+            (0.44f, -0.85f * s,  0.90f, 344f * s),
+            (0.54f,  0.95f * s,  0.85f, 378f * s),
+            (0.64f,  1.50f * s, -0.65f, 336f * s),
+            (0.74f,  0.00f,      0.35f, 360f * s),
+            (0.83f, -1.25f * s, -0.35f, 386f * s),
+            (0.91f,  0.00f,      1.45f, 720f * s),
+            (0.96f,  0.00f,      0.45f, 720f * s),
+            (1.00f,  0.00f,      0.30f, 720f * s)
+        };
+
+        void SampleStage(float u, out float sx, out float sz, out float syaw, out float sy)
+        {
+            u = Math.Clamp(u, 0f, 1f);
+            int idx = 0;
+            while (idx < wps.Length - 2 && u > wps[idx + 1].u) idx++;
+            var p0 = wps[idx];
+            var p1 = wps[idx + 1];
+            float tLocal = Math.Clamp((u - p0.u) / Math.Max(1e-5f, p1.u - p0.u), 0f, 1f);
+            float h = tLocal * tLocal * (3f - 2f * tLocal);
+            sx = p0.x + (p1.x - p0.x) * h;
+            sz = p0.z + (p1.z - p0.z) * h;
+            syaw = p0.yaw + (p1.yaw - p0.yaw) * h;
+
+            // Vertical setpiece curve: stays strictly 0 on 0.16..0.28 and 0.38..0.60 so mid-concert frames are grounded
+            sy = 0f;
+            if (u >= 0.025f && u <= 0.060f)
+                sy = (float)Math.Sin(((u - 0.025f) / 0.035f) * Math.PI) * 0.45f;
+            else if (u >= 0.30f && u <= 0.355f)
+                sy = (float)Math.Sin(((u - 0.30f) / 0.055f) * Math.PI) * jumpPeak;
+            else if (u >= 0.66f && u <= 0.82f)
+            {
+                float frac = (u - 0.66f) / 0.16f;
+                float env = (float)Math.Pow(Math.Max(0.0, Math.Sin(frac * Math.PI)), 1.2);
+                float hover = (float)Math.Sin(u * 48f) * 0.08f * env;
+                sy = env * levPeak + hover;
+            }
+            else if (u >= 0.87f && u <= 0.925f)
+                sy = (float)Math.Sin(((u - 0.87f) / 0.055f) * Math.PI) * jumpPeak;
+        }
+
+        float prevSX = 0f, prevSZ = 0f;
+        float walkCycleRad = 0f;
+
+        for (int i = 0; i < frames.Length; i++)
+        {
+            float t = i * dt;
+            float u = frames.Length > 1 ? (float)i / (frames.Length - 1) : 0f;
+            float stageX, stageZ, stageYawDeg, stageY;
+            if (i == 0)
+            {
+                stageX = 0f; stageZ = 0f; stageYawDeg = 0f; stageY = 0f;
+            }
+            else
+            {
+                SampleStage(u, out stageX, out stageZ, out stageYawDeg, out stageY);
+            }
+
+            float vx = i > 0 ? (stageX - prevSX) / dt : 0f;
+            float vz = i > 0 ? (stageZ - prevSZ) / dt : 0f;
+            float speedXZ = (float)Math.Sqrt(vx * vx + vz * vz);
+            prevSX = stageX;
+            prevSZ = stageZ;
+            walkCycleRad += speedXZ * dt * 6.5f;
+
+            EmoteFrame f = frames[i];
+
+            // 1) Base legs from clip or groove fallback, then layer stage-walk stride or mid-air tuck
+            V3 hipsOff, lFoot, rFoot;
+            float lPitch, rPitch, hipRoll, hipYaw;
+            if (f.HasLegData)
+            {
+                hipsOff = f.LegHipsOffset;
+                lFoot = f.LFootLocal;
+                rFoot = f.RFootLocal;
+                lPitch = f.LFootPitchDeg;
+                rPitch = f.RFootPitchDeg;
+                hipRoll = f.LegHipRollDeg;
+                hipYaw = f.LegHipYawDeg;
+            }
+            else
+            {
+                ResolveEmoteLegPose(f, t, out hipsOff, out lFoot, out rFoot, out lPitch, out rPitch, out hipRoll, out hipYaw);
+            }
+
+            if (stageY < 0.12f && speedXZ > 0.18f)
+            {
+                float strideB = Math.Clamp((speedXZ - 0.18f) / 0.90f, 0f, 0.85f);
+                float sinW = (float)Math.Sin(walkCycleRad);
+                float liftL = Math.Max(0f, (float)Math.Cos(walkCycleRad)) * 0.12f;
+                float liftR = Math.Max(0f, -(float)Math.Cos(walkCycleRad)) * 0.12f;
+                V3 strideL = new(0.15f, Math.Clamp(0.60f - liftL, 0.40f, 0.66f), sinW * 0.24f);
+                V3 strideR = new(-0.15f, Math.Clamp(0.60f - liftR, 0.40f, 0.66f), -sinW * 0.24f);
+                lFoot = RigMath.Lerp(lFoot, strideL, strideB);
+                rFoot = RigMath.Lerp(rFoot, strideR, strideB);
+                lPitch = lPitch + (Math.Clamp(sinW * 18f, -20f, 20f) - lPitch) * strideB;
+                rPitch = rPitch + (Math.Clamp(-sinW * 18f, -20f, 20f) - rPitch) * strideB;
+                hipRoll += sinW * 3.5f * strideB;
+            }
+            else if (stageY > 0.15f)
+            {
+                float airB = Math.Clamp((stageY - 0.15f) / 0.45f, 0f, 0.85f);
+                V3 airL = new(0.16f, 0.56f, 0.16f);
+                V3 airR = new(-0.16f, 0.64f, -0.14f);
+                lFoot = RigMath.Lerp(lFoot, airL, airB);
+                rFoot = RigMath.Lerp(rFoot, airR, airB);
+                lPitch = lPitch + (22f - lPitch) * airB;
+                rPitch = rPitch + (18f - rPitch) * airB;
+            }
+
+            f.HasLegData = true;
+            f.LegHipsOffset = new V3(
+                float.IsFinite(hipsOff.x) ? Math.Clamp(hipsOff.x, -0.25f, 0.25f) : 0f,
+                float.IsFinite(hipsOff.y) ? Math.Clamp(hipsOff.y, -0.25f, 0.25f) : 0f,
+                float.IsFinite(hipsOff.z) ? Math.Clamp(hipsOff.z, -0.25f, 0.25f) : 0f);
+            f.LFootLocal = new V3(
+                float.IsFinite(lFoot.x) ? Math.Clamp(lFoot.x, -0.60f, 0.60f) : 0.15f,
+                float.IsFinite(lFoot.y) ? Math.Clamp(lFoot.y, 0.22f, 0.88f) : 0.60f,
+                float.IsFinite(lFoot.z) ? Math.Clamp(lFoot.z, -0.60f, 0.65f) : 0f);
+            f.RFootLocal = new V3(
+                float.IsFinite(rFoot.x) ? Math.Clamp(rFoot.x, -0.60f, 0.60f) : -0.15f,
+                float.IsFinite(rFoot.y) ? Math.Clamp(rFoot.y, 0.22f, 0.88f) : 0.60f,
+                float.IsFinite(rFoot.z) ? Math.Clamp(rFoot.z, -0.60f, 0.65f) : 0f);
+            f.LFootPitchDeg = float.IsFinite(lPitch) ? Math.Clamp(lPitch, -55f, 55f) : 0f;
+            f.RFootPitchDeg = float.IsFinite(rPitch) ? Math.Clamp(rPitch, -55f, 55f) : 0f;
+            f.LegHipRollDeg = float.IsFinite(hipRoll) ? Math.Clamp(hipRoll, -25f, 25f) : 0f;
+            f.LegHipYawDeg = float.IsFinite(hipYaw) ? Math.Clamp(hipYaw, -35f, 35f) : 0f;
+
+            // 2) Expressive live-concert arm/head/torso overlays
+            float bowPitchDeg = 0f;
+
+            // Entrance reveal (0.0s..2.0s)
+            float revealB = ConcertBell(t, 0.0f, 2.0f, 0.45f) * 0.72f;
+            if (revealB > 0.001f)
+            {
+                f.LHandPos = RigMath.Lerp(f.LHandPos, new V3(-0.56f, 0.28f, 0.22f), revealB);
+                f.RHandPos = RigMath.Lerp(f.RHandPos, new V3(0.56f, 0.28f, 0.22f), revealB);
+                f.HeadRot = RigMath.Slerp(f.HeadRot, RigMath.FromUnityEulerDeg(-8f, (float)Math.Sin(t * 2.6f) * 26f, 0f), revealB);
+            }
+
+            // Crowd-hype mic & pointing breaks (u in 0.21..0.27 and 0.58..0.64)
+            float hypeB = Math.Max(ConcertBell(u, 0.21f, 0.27f, 0.015f), ConcertBell(u, 0.58f, 0.64f, 0.015f)) * 0.78f;
+            if (hypeB > 0.001f)
+            {
+                f.LHandPos = RigMath.Lerp(f.LHandPos, new V3(-0.14f, 0.08f, 0.34f), hypeB);
+                f.RHandPos = RigMath.Lerp(f.RHandPos, new V3(0.30f, 0.34f + (float)Math.Sin(t * 12f) * 0.18f, 0.46f), hypeB);
+                f.HeadRot = RigMath.Slerp(f.HeadRot, RigMath.FromUnityEulerDeg(-10f, (float)Math.Sin(t * 4.5f) * 14f, 0f), hypeB);
+            }
+
+            // Stadium finale victory pose & bow (last 2.8s)
+            float rem = dur - t;
+            if (dur > 6f && rem <= 2.8f)
+            {
+                if (rem > 1.0f)
+                {
+                    float vicB = ConcertBell(rem, 1.0f, 2.8f, 0.45f) * 0.88f;
+                    f.LHandPos = RigMath.Lerp(f.LHandPos, new V3(-0.44f, 0.62f, 0.26f), vicB);
+                    f.RHandPos = RigMath.Lerp(f.RHandPos, new V3(0.44f, 0.62f, 0.26f), vicB);
+                    f.HeadRot = RigMath.Slerp(f.HeadRot, RigMath.FromUnityEulerDeg(-16f, 0f, 0f), vicB);
+                }
+                else
+                {
+                    float bowB = ConcertBell(rem, 0.0f, 1.0f, 0.30f);
+                    f.LHandPos = RigMath.Lerp(f.LHandPos, new V3(-0.46f, -0.18f, 0.28f), bowB * 0.85f);
+                    f.RHandPos = RigMath.Lerp(f.RHandPos, new V3(0.46f, -0.18f, 0.28f), bowB * 0.85f);
+                    f.HeadRot = RigMath.Slerp(f.HeadRot, RigMath.FromUnityEulerDeg(20f, 0f, 0f), bowB);
+                    bowPitchDeg = 22f * bowB;
+                }
+            }
+
+            // 3) Apply staged XYZ + stage yaw & bow pitch onto frame
+            float dampBaseY = stageY > 0.05f ? 0.25f : 0.70f;
+            float baseX = i == 0 ? 0f : f.BodyOffset.x * 0.45f;
+            float baseZ = i == 0 ? 0f : f.BodyOffset.z * 0.45f;
+            float baseY = i == 0 ? 0f : Math.Clamp(f.BodyOffset.y, -0.30f, 0.35f) * dampBaseY;
+            f.BodyOffset = new V3(
+                Math.Clamp(stageX + baseX, -3.2f, 3.2f),
+                Math.Clamp(stageY + baseY, -0.60f, 2.60f),
+                Math.Clamp(stageZ + baseZ, -3.2f, 3.2f));
+            Q4 stageRot = RigMath.FromUnityEulerDeg(bowPitchDeg, stageYawDeg, 0f);
+            f.BodyRot = RigMath.Normalize(RigMath.Mul(stageRot, f.BodyRot));
+
+            frames[i] = f;
+        }
+    }
 
     private static bool HasEmbeddedResource(string resourceName) =>
         typeof(FortniteEmoteLibrary).Assembly.GetManifestResourceInfo(resourceName) != null;
@@ -991,7 +1371,9 @@ public static class FortniteEmoteLibrary
         using var stream = typeof(FortniteEmoteLibrary).Assembly.GetManifestResourceStream(resName);
         if (stream == null) return null;
         using var br = new BinaryReader(stream, System.Text.Encoding.UTF8);
-        if (br.ReadUInt32() != BakedMagic) return null;
+        uint magic = br.ReadUInt32();
+        bool isV2 = magic == BakedMagicV2;
+        if (magic != BakedMagic && !isV2) return null;
         string name = br.ReadString();
         float duration = br.ReadSingle();
         float sampleRate = br.ReadSingle();
@@ -999,7 +1381,7 @@ public static class FortniteEmoteLibrary
         bool hasFullBodyRot = br.ReadBoolean();
         int count = br.ReadInt32();
         if (count < 0 || count > 200000) return null;
-        bool flattenToUpright = hasFullBodyRot && !IsFullBodyAcrobaticEmote(animKey, name);
+        bool flattenToUpright = !isV2 && hasFullBodyRot && !IsFullBodyAcrobaticEmote(animKey, name);
         var frames = new EmoteFrame[count];
         for (int i = 0; i < count; i++)
         {
@@ -1013,6 +1395,17 @@ public static class FortniteEmoteLibrary
                 RHandPos = new V3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle()),
                 RHandRot = new Q4 { x = br.ReadSingle(), y = br.ReadSingle(), z = br.ReadSingle(), w = br.ReadSingle() }
             };
+            if (isV2)
+            {
+                fr.HasLegData = br.ReadBoolean();
+                fr.LegHipsOffset = new V3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                fr.LFootLocal = new V3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                fr.RFootLocal = new V3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                fr.LFootPitchDeg = br.ReadSingle();
+                fr.RFootPitchDeg = br.ReadSingle();
+                fr.LegHipRollDeg = br.ReadSingle();
+                fr.LegHipYawDeg = br.ReadSingle();
+            }
             if (flattenToUpright)
             {
                 Q4 normBody = RigMath.Normalize(fr.BodyRot);
@@ -1036,6 +1429,8 @@ public static class FortniteEmoteLibrary
             SampleRate = sampleRate,
             Loop = loop,
             HasFullBodyRotation = flattenToUpright ? false : hasFullBodyRot,
+            IsConcertEvent = isV2,
+            UsesRawConcertHands = isV2,
             Frames = frames
         };
     }
@@ -1121,6 +1516,22 @@ public static class FortniteEmoteLibrary
             bool hasEmbAudio = !needsEmbAudio || HasEmbeddedAudioResource(def.SoundName);
             detail = $"bundle=colossal_embedded, anim={hasEmbAnim} ({def.AnimationName}), audio={(needsEmbAudio ? hasEmbAudio.ToString() : "none")} ({def.SoundName ?? "-"})";
             return hasEmbAnim && hasEmbAudio;
+        }
+        if (string.Equals(def.BundleKey, "concert_medley", StringComparison.OrdinalIgnoreCase))
+        {
+            var acts = FindMedleyActs(def.AnimationName);
+            int validActs = 0;
+            if (acts != null)
+            {
+                foreach (var act in acts)
+                {
+                    var actCtx = ResolveBundle(act.BundleKey);
+                    if (actCtx != null && actCtx.AnimClips.ContainsKey(act.AnimName) && actCtx.AudioClips.ContainsKey(act.SoundName))
+                        validActs++;
+                }
+            }
+            detail = $"bundle=concert_medley, key={def.AnimationName}, validActs={validActs}/{acts?.Length ?? 0}";
+            return validActs > 0;
         }
         var ctx = ResolveBundle(def.BundleKey);
         if (ctx == null)
@@ -1246,6 +1657,115 @@ public static class FortniteEmoteLibrary
             }
             return embBaked;
         }
+        if (string.Equals(def.BundleKey, "concert_medley", StringComparison.OrdinalIgnoreCase))
+        {
+            var acts = FindMedleyActs(def.AnimationName);
+            if (acts == null || acts.Length == 0) return null;
+            const float medleyFps = 30f;
+            const int phraseXfadeFrames = 11; // 0.37s smooth crossfade between choreography phrases
+            const int actXfadeFrames = 12;    // 0.40s smooth crossfade between acts
+            const int targetPhraseFrames = 225; // ~7.5s per phrase
+            var allFrames = new List<EmoteFrame>(3072);
+            foreach (var act in acts)
+            {
+                var actCtx = ResolveBundle(act.BundleKey);
+                if (actCtx == null || !actCtx.AnimClips.TryGetValue(act.AnimName, out var actInfo))
+                    continue;
+                AssetTypeValueField actBf;
+                lock (gate)
+                    actBf = actCtx.Mgr.GetBaseField(actCtx.AssetsFile, actInfo);
+                var actClip = BakeClip(actCtx.Avatar, actBf, true, false);
+                if (actClip == null || actClip.Frames == null || actClip.Frames.Length == 0)
+                    continue;
+
+                var actPool = new List<BakedEmoteClip> { actClip };
+                if (act.ExtraAnims != null)
+                {
+                    foreach (var extra in act.ExtraAnims)
+                    {
+                        if (extra == null || string.IsNullOrEmpty(extra.AnimName)) continue;
+                        var exCtx = ResolveBundle(extra.BundleKey);
+                        if (exCtx == null || !exCtx.AnimClips.TryGetValue(extra.AnimName, out var exInfo))
+                            continue;
+                        AssetTypeValueField exBf;
+                        lock (gate)
+                            exBf = exCtx.Mgr.GetBaseField(exCtx.AssetsFile, exInfo);
+                        var exClip = BakeClip(exCtx.Avatar, exBf, true, false);
+                        if (exClip != null && exClip.Frames != null && exClip.Frames.Length > 0)
+                            actPool.Add(exClip);
+                    }
+                }
+
+                float[] actPcm = DecodeBundleAudioPcm24k(act.BundleKey, act.SoundName);
+                if (actPcm == null || actPcm.Length == 0)
+                    continue;
+                int reps = Math.Max(1, act.AudioRepeats);
+                double actDurSec = (actPcm.Length * (double)reps) / 24000.0;
+                int actFrameCount = Math.Max(30, (int)Math.Round(actDurSec * medleyFps));
+                var seg = new EmoteFrame[actFrameCount];
+
+                int phraseCount = actFrameCount >= 360
+                    ? Math.Max(3, (int)Math.Round(actFrameCount / (double)targetPhraseFrames))
+                    : (actFrameCount >= 220 && actPool.Count > 1 ? 2 : 1);
+
+                var phraseOrder = new int[phraseCount];
+                for (int pi = 0; pi < phraseCount; pi++)
+                {
+                    if (pi == 0 || actPool.Count == 1) phraseOrder[pi] = 0;
+                    else if (pi == phraseCount - 1 && phraseCount >= 3) phraseOrder[pi] = 0;
+                    else phraseOrder[pi] = 1 + ((pi - 1) % (actPool.Count - 1));
+                }
+
+                for (int pi = 0; pi < phraseCount; pi++)
+                {
+                    int pStart = (pi * actFrameCount) / phraseCount;
+                    int pEnd = ((pi + 1) * actFrameCount) / phraseCount;
+                    var pClip = actPool[phraseOrder[pi]];
+                    for (int fi = pStart; fi < pEnd; fi++)
+                        seg[fi] = pClip.Sample((fi - pStart) / (double)medleyFps, loop: true);
+
+                    if (pi > 0)
+                    {
+                        int k = Math.Min(phraseXfadeFrames, pEnd - pStart);
+                        EmoteFrame prevEnd = seg[pStart - 1];
+                        for (int j = 0; j < k; j++)
+                        {
+                            float frac = (j + 1f) / (k + 1f);
+                            seg[pStart + j] = LerpEmoteFrame(prevEnd, seg[pStart + j], frac);
+                        }
+                    }
+                }
+
+                if (allFrames.Count > 0)
+                {
+                    int k = Math.Min(actXfadeFrames, seg.Length);
+                    EmoteFrame prevEnd = allFrames[allFrames.Count - 1];
+                    for (int j = 0; j < k; j++)
+                    {
+                        float frac = (j + 1f) / (k + 1f);
+                        seg[j] = LerpEmoteFrame(prevEnd, seg[j], frac);
+                    }
+                }
+                allFrames.AddRange(seg);
+            }
+            if (allFrames.Count == 0) return null;
+            var medleyFrames = allFrames.ToArray();
+            ApplyLiveConcertChoreography(medleyFrames, def.AnimationName, medleyFps);
+            var medleyClip = new BakedEmoteClip
+            {
+                Name = def.AnimationName,
+                Duration = medleyFrames.Length / medleyFps,
+                SampleRate = medleyFps,
+                Loop = false,
+                HasFullBodyRotation = false,
+                IsConcertEvent = true,
+                UsesRawConcertHands = false,
+                Frames = medleyFrames
+            };
+            lock (gate)
+                bakedCache[emoteIndex] = medleyClip;
+            return medleyClip;
+        }
         var ctx = ResolveBundle(def.BundleKey);
         if (ctx == null || !ctx.AnimClips.TryGetValue(def.AnimationName, out var info))
             return null;
@@ -1300,6 +1820,48 @@ public static class FortniteEmoteLibrary
             }
             return embPcm;
         }
+        if (string.Equals(audioBundleKey, "concert_medley", StringComparison.OrdinalIgnoreCase))
+        {
+            var acts = FindMedleyActs(def.SoundName);
+            if (acts == null || acts.Length == 0) return null;
+            var parts = new List<float[]>();
+            int totalSamples = 0;
+            const int fadeSamples = 480; // 20ms @ 24kHz
+            foreach (var act in acts)
+            {
+                var actCtx = ResolveBundle(act.BundleKey);
+                if (actCtx == null || !actCtx.AnimClips.ContainsKey(act.AnimName))
+                    continue;
+                float[] actPcm = DecodeBundleAudioPcm24k(act.BundleKey, act.SoundName);
+                if (actPcm == null || actPcm.Length == 0) continue;
+                int reps = Math.Max(1, act.AudioRepeats);
+                for (int r = 0; r < reps; r++)
+                {
+                    var copy = new float[actPcm.Length];
+                    Array.Copy(actPcm, copy, actPcm.Length);
+                    int fl = Math.Min(fadeSamples, copy.Length / 4);
+                    for (int s = 0; s < fl; s++)
+                    {
+                        float g = (float)s / fl;
+                        copy[s] *= g;
+                        copy[copy.Length - 1 - s] *= g;
+                    }
+                    parts.Add(copy);
+                    totalSamples += copy.Length;
+                }
+            }
+            if (totalSamples == 0) return null;
+            var joined = new float[totalSamples];
+            int writeOff = 0;
+            foreach (var part in parts)
+            {
+                Array.Copy(part, 0, joined, writeOff, part.Length);
+                writeOff += part.Length;
+            }
+            lock (gate)
+                audioCache[cacheKey] = joined;
+            return joined;
+        }
 
         var ctx = ResolveBundle(audioBundleKey);
         if (ctx == null || ctx.ResourceBytes == null) return null;
@@ -1350,7 +1912,7 @@ public static class FortniteEmoteLibrary
             using var vorbis = new VorbisReader(ms, closeOnDispose: true);
             int ch = Math.Max(1, vorbis.Channels);
             int sr = Math.Max(1, vorbis.SampleRate);
-            var raw = new List<float>((int)(vorbis.TotalSamples * ch));
+            var raw = new List<float>(vorbis.TotalSamples > 0 ? (int)Math.Min(int.MaxValue / 2, vorbis.TotalSamples) : 4096);
             var buf = new float[4096 * ch];
             int read;
             while ((read = vorbis.ReadSamples(buf, 0, buf.Length)) > 0)

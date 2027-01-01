@@ -19,7 +19,9 @@ public sealed class AiConfig
     public string VoiceName { get; set; } = "Microsoft David Desktop";
     public int SpeechRate { get; set; } = 0; // -6.. +6
     public float TtsVolume { get; set; } = 1.25f; // 0.. 2.0
-    public string WakeWord { get; set; } = "Hey BananaBot"; // empty = respond to all questions/speech
+    public string WakeWord { get; set; } = ""; // empty = direct lobby conversation; set e.g. "Hey BananaBot" to require wake word
+    public string LocalModelName { get; set; } = ""; // empty = auto-pick fastest small local Ollama model
+    public bool AutoStartLocalOllama { get; set; } = true;
     public string ApiBaseUrl { get; set; } = ""; // optional OpenAI/Groq/Ollama compatible base URL
     public string ApiKey { get; set; } = "";
     public string ApiModel { get; set; } = "gpt-4o-mini";
@@ -49,6 +51,16 @@ public static class AiBotBrain
     private static readonly object logGate = new();
 
     private static readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(6) };
+    private static readonly HttpClient ollamaProbeHttp = new() { Timeout = TimeSpan.FromMilliseconds(1500) };
+    private static readonly HttpClient ollamaHttp = new() { Timeout = TimeSpan.FromSeconds(20) };
+    private static readonly HttpClient ollamaPullHttp = new() { Timeout = TimeSpan.FromMinutes(15) };
+    private const string LocalOllamaBaseUrl = "http://127.0.0.1:11434";
+    private static readonly object ollamaGate = new();
+    private static string[] installedLocalModels = Array.Empty<string>();
+    private static double lastOllamaProbeAt = -100.0;
+    private static bool lastOllamaAvailable;
+    private static bool ollamaWarmInFlight;
+    private static bool ollamaStartAttempted;
     private static readonly Random rng = new();
 
     private static readonly object synthGate = new();
@@ -528,6 +540,25 @@ public static class AiBotBrain
     }
 
     public static event Action<string, string, string> OnTranscriptUpdated;
+    public static event Action<string, string, string, string, int> OnAiLogEvent; // (kind, speaker, text, model, latencyMs)
+
+    public static volatile string ActiveLlmBackend = "Local Ollama";
+    public static volatile string ActiveLlmModel = "";
+    public static volatile int LastLlmLatencyMs;
+    public static volatile bool LlmWarmReady;
+    public static volatile bool IsPullingModel;
+    public static volatile string PullStatusText = "";
+    public static volatile string LiveSpatialContext = "";
+
+    public static string[] GetInstalledLocalModelsSnapshot()
+    {
+        lock (ollamaGate) return (string[])installedLocalModels.Clone();
+    }
+
+    private static void EmitAiLog(string kind, string speaker, string text, string model = null, int latencyMs = 0)
+    {
+        try { OnAiLogEvent?.Invoke(kind ?? "status", speaker ?? "System", text ?? "", model ?? ActiveLlmModel ?? "", latencyMs); } catch { }
+    }
 
     public static bool Enabled
     {
@@ -537,7 +568,14 @@ public static class AiBotBrain
             bool changed = enabled != value;
             enabled = value;
             if (value)
+            {
                 EnsureWorkerStarted();
+                if (changed)
+                {
+                    EmitAiLog("status", "System", "AI Mode active — warming local model...");
+                    _ = EnsureLocalOllamaReadyAsync(warmup: true);
+                }
+            }
             if (changed)
                 Log.Write($"[ai] AI Mode {(value ? "ENABLED" : "DISABLED")} (listenLobby={Config.ListenLobby}, voice=\"{activeVoiceName}\").");
         }
@@ -1360,9 +1398,14 @@ public static class AiBotBrain
                     }
                     else
                     {
-                        float minConf = fromCommandGrammar ? 0.18f : 0.35f;
+                        float minConf = fromCommandGrammar ? 0.16f : 0.22f;
                         if (conf < minConf) continue;
                     }
+                    EmitAiLog("heard", job.SpeakerName, heard, ActiveLlmModel, 0);
+                }
+                else if (!string.IsNullOrWhiteSpace(heard))
+                {
+                    EmitAiLog("heard", job.SpeakerName, heard, ActiveLlmModel, 0);
                 }
 
                 if (string.IsNullOrWhiteSpace(heard)) continue;
@@ -1440,6 +1483,7 @@ public static class AiBotBrain
                         transcriptLines.RemoveRange(0, transcriptLines.Count - 120);
                 }
                 Log.Write($"[ai] {entry}");
+                EmitAiLog("reply", "AI", reply, ActiveLlmModel, LastLlmLatencyMs);
                 try { OnTranscriptUpdated?.Invoke(job.SpeakerName, heard, reply); } catch { }
             }
             catch (Exception ex)
@@ -1803,10 +1847,384 @@ public static class AiBotBrain
         "You swing like you are playing in oven mitts, {0}."
     };
 
+    private static readonly string[] PreferredSmallLocalModels =
+    {
+        "qwen2.5:0.5b",
+        "smollm2:360m",
+        "smollm2:135m",
+        "qwen3:0.6b",
+        "llama3.2:1b",
+        "qwen2.5:1.5b",
+        "gemma3:1b",
+        "gemma2:2b",
+        "phi3:mini",
+        "llama3.2:latest",
+        "llama3.2",
+        "qwen2.5:3b",
+        "mistral"
+    };
+
+    internal static string SelectFastestInstalledModel(IEnumerable<string> installed, string preferredOverride)
+    {
+        if (installed == null) return "";
+        var list = installed.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (list.Count == 0) return "";
+
+        string ov = (preferredOverride ?? "").Trim();
+        if (ov.Length > 0)
+        {
+            string exact = list.FirstOrDefault(m => string.Equals(m, ov, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(exact)) return exact;
+            string pref = list.FirstOrDefault(m => m.StartsWith(ov, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(pref)) return pref;
+        }
+
+        foreach (string cand in PreferredSmallLocalModels)
+        {
+            string match = list.FirstOrDefault(m => string.Equals(m, cand, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(match)) return match;
+        }
+
+        string nonVision = list.FirstOrDefault(m =>
+        {
+            string l = m.ToLowerInvariant();
+            return !l.Contains("moondream") && !l.Contains("llava") && !l.Contains("vision") && !l.Contains("embed");
+        });
+        return nonVision ?? list[0];
+    }
+
+    internal static string BuildLocalOllamaRequestPayload(
+        string model,
+        string systemPrompt,
+        List<(string Role, string Content)> history,
+        string speakerName,
+        string question,
+        int maxTokens,
+        string spatialContext)
+    {
+        string sys = string.IsNullOrWhiteSpace(systemPrompt)
+            ? "You are BananaBot, a funny, friendly Gorilla Tag AI player. Reply in 1 short sentence, natural for speech, no markdown or emojis."
+            : systemPrompt.Trim();
+        if (!string.IsNullOrWhiteSpace(spatialContext))
+            sys += $" Live context: {spatialContext.Trim()}";
+
+        var messages = new List<object>
+        {
+            new { role = "system", content = sys }
+        };
+        if (history != null)
+        {
+            for (int i = Math.Max(0, history.Count - 6); i < history.Count; i++)
+                messages.Add(new { role = history[i].Role, content = history[i].Content });
+        }
+        messages.Add(new { role = "user", content = $"{(string.IsNullOrWhiteSpace(speakerName) ? "Player" : speakerName)}: {question}" });
+
+        var payload = new
+        {
+            model = model ?? "",
+            messages,
+            stream = false,
+            keep_alive = "20m",
+            options = new
+            {
+                num_predict = Math.Clamp(maxTokens, 24, 64),
+                num_ctx = 1024,
+                temperature = 0.75,
+                top_p = 0.9
+            }
+        };
+        return JsonSerializer.Serialize(payload);
+    }
+
+    private static string FindOllamaExecutable()
+    {
+        string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Ollama", "ollama.exe");
+        if (File.Exists(local)) return local;
+        string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (string dir in pathEnv.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                string cand = Path.Combine(dir.Trim(), "ollama.exe");
+                if (File.Exists(cand)) return cand;
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    private static async Task<string[]> QueryInstalledOllamaModelsAsync(CancellationToken ct)
+    {
+        using var resp = await ollamaProbeHttp.GetAsync(LocalOllamaBaseUrl + "/api/tags", ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return null;
+        string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(json);
+        var list = new List<string>();
+        if (doc.RootElement.TryGetProperty("models", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in arr.EnumerateArray())
+            {
+                if (item.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String)
+                {
+                    string nm = nEl.GetString();
+                    if (!string.IsNullOrWhiteSpace(nm)) list.Add(nm.Trim());
+                }
+            }
+        }
+        return list.ToArray();
+    }
+
+    public static async Task<bool> EnsureLocalOllamaReadyAsync(bool warmup = true, CancellationToken ct = default)
+    {
+        bool needProbe;
+        bool cachedAvail;
+        lock (ollamaGate)
+        {
+            needProbe = (Clock.Now - lastOllamaProbeAt) > 6.0 || installedLocalModels.Length == 0;
+            cachedAvail = lastOllamaAvailable;
+        }
+
+        string[] models = null;
+        if (needProbe)
+        {
+            try { models = await QueryInstalledOllamaModelsAsync(ct).ConfigureAwait(false); } catch { models = null; }
+            if (models == null && Config.AutoStartLocalOllama && !ollamaStartAttempted)
+            {
+                ollamaStartAttempted = true;
+                string exe = FindOllamaExecutable();
+                if (!string.IsNullOrEmpty(exe))
+                {
+                    try
+                    {
+                        Log.Write($"[ai] Starting local Ollama server: {exe}");
+                        EmitAiLog("status", "System", "Starting local Ollama server...");
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = exe,
+                            Arguments = "serve",
+                            CreateNoWindow = true,
+                            UseShellExecute = false
+                        });
+                        double deadline = Clock.Now + 4.5;
+                        while (Clock.Now < deadline && !ct.IsCancellationRequested)
+                        {
+                            await Task.Delay(350, ct).ConfigureAwait(false);
+                            try { models = await QueryInstalledOllamaModelsAsync(ct).ConfigureAwait(false); } catch { models = null; }
+                            if (models != null) break;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Write($"[ai] Failed to start Ollama: {ex.Message}");
+                    }
+                }
+            }
+
+            lock (ollamaGate)
+            {
+                lastOllamaProbeAt = Clock.Now;
+                lastOllamaAvailable = models != null;
+                if (models != null)
+                {
+                    installedLocalModels = models;
+                    string picked = SelectFastestInstalledModel(models, Config.LocalModelName);
+                    if (!string.Equals(ActiveLlmModel, picked, StringComparison.OrdinalIgnoreCase))
+                        LlmWarmReady = false;
+                    ActiveLlmModel = picked;
+                    ActiveLlmBackend = string.IsNullOrEmpty(picked) ? "Offline" : "Ollama";
+                }
+            }
+            cachedAvail = models != null;
+        }
+
+        string chosenModel = ActiveLlmModel;
+        if (cachedAvail && !string.IsNullOrEmpty(chosenModel) && warmup && !LlmWarmReady)
+        {
+            bool startWarm = false;
+            lock (ollamaGate)
+            {
+                if (!ollamaWarmInFlight) { ollamaWarmInFlight = true; startWarm = true; }
+            }
+            if (startWarm)
+            {
+                _ = Task.Run(async () =>
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    try
+                    {
+                        string warmJson = JsonSerializer.Serialize(new
+                        {
+                            model = chosenModel,
+                            messages = new[] { new { role = "user", content = "hi" } },
+                            stream = false,
+                            keep_alive = "20m",
+                            options = new { num_predict = 1, num_ctx = 1024 }
+                        });
+                        using var req = new HttpRequestMessage(HttpMethod.Post, LocalOllamaBaseUrl + "/api/chat")
+                        {
+                            Content = new StringContent(warmJson, Encoding.UTF8, "application/json")
+                        };
+                        using var resp = await ollamaHttp.SendAsync(req).ConfigureAwait(false);
+                        if (resp.IsSuccessStatusCode)
+                        {
+                            LlmWarmReady = true;
+                            LastLlmLatencyMs = (int)sw.ElapsedMilliseconds;
+                            EmitAiLog("status", "System", $"Local model ready: {chosenModel} ({LastLlmLatencyMs}ms warmup)", chosenModel, LastLlmLatencyMs);
+                            Log.Write($"[ai] Warmed local Ollama model '{chosenModel}' in {LastLlmLatencyMs}ms.");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Write($"[ai] Ollama warmup warning: {ex.Message}");
+                    }
+                    finally
+                    {
+                        lock (ollamaGate) ollamaWarmInFlight = false;
+                    }
+                });
+            }
+        }
+        return cachedAvail && !string.IsNullOrEmpty(chosenModel);
+    }
+
+    public static void SetPreferredLocalModel(string modelName)
+    {
+        string clean = (modelName ?? "").Trim();
+        lock (cfgGate) config.LocalModelName = clean;
+        SaveConfig();
+        lock (ollamaGate)
+        {
+            lastOllamaProbeAt = -100.0;
+            if (installedLocalModels.Length > 0)
+            {
+                string picked = SelectFastestInstalledModel(installedLocalModels, clean);
+                if (!string.Equals(ActiveLlmModel, picked, StringComparison.OrdinalIgnoreCase))
+                    LlmWarmReady = false;
+                ActiveLlmModel = picked;
+            }
+        }
+        EmitAiLog("status", "System", string.IsNullOrEmpty(clean) ? "Switched local AI model to Auto Fastest" : $"Selected local AI model: {clean}");
+        _ = EnsureLocalOllamaReadyAsync(warmup: true);
+    }
+
+    public static Task PullLocalModelAsync(string modelName = "qwen2.5:0.5b")
+    {
+        if (IsPullingModel) return Task.CompletedTask;
+        string target = string.IsNullOrWhiteSpace(modelName) ? "qwen2.5:0.5b" : modelName.Trim();
+        IsPullingModel = true;
+        PullStatusText = $"Pulling {target}...";
+        EmitAiLog("status", "System", $"Downloading fast local model {target}...");
+
+        return Task.Run(async () =>
+        {
+            try
+            {
+                if (!await EnsureLocalOllamaReadyAsync(warmup: false).ConfigureAwait(false))
+                {
+                    lock (ollamaGate) { lastOllamaProbeAt = -100.0; }
+                }
+                string body = JsonSerializer.Serialize(new { name = target, stream = true });
+                using var req = new HttpRequestMessage(HttpMethod.Post, LocalOllamaBaseUrl + "/api/pull")
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json")
+                };
+                using var resp = await ollamaPullHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                using var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                using var reader = new StreamReader(stream);
+                double lastEmit = 0;
+                while (!reader.EndOfStream)
+                {
+                    string line = await reader.ReadLineAsync().ConfigureAwait(false);
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(line);
+                        string st = doc.RootElement.TryGetProperty("status", out var sEl) ? (sEl.GetString() ?? "") : "";
+                        if (doc.RootElement.TryGetProperty("total", out var tEl) && doc.RootElement.TryGetProperty("completed", out var cEl) && tEl.GetInt64() > 0)
+                        {
+                            int pct = (int)Math.Clamp((cEl.GetInt64() * 100L) / tEl.GetInt64(), 0, 100);
+                            PullStatusText = $"{target}: {st} ({pct}%)";
+                        }
+                        else if (!string.IsNullOrWhiteSpace(st))
+                        {
+                            PullStatusText = $"{target}: {st}";
+                        }
+                        if (Clock.Now - lastEmit > 2.5)
+                        {
+                            lastEmit = Clock.Now;
+                            EmitAiLog("status", "System", PullStatusText);
+                        }
+                    }
+                    catch { }
+                }
+                lock (ollamaGate) { lastOllamaProbeAt = -100.0; installedLocalModels = Array.Empty<string>(); }
+                lock (cfgGate) config.LocalModelName = target;
+                SaveConfig();
+                PullStatusText = $"{target} ready!";
+                EmitAiLog("status", "System", $"Downloaded {target} — warming up...");
+                await EnsureLocalOllamaReadyAsync(warmup: true).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                PullStatusText = $"Pull failed: {ex.Message}";
+                EmitAiLog("status", "System", PullStatusText);
+                Log.Write($"[ai] PullLocalModelAsync failed: {ex.Message}");
+            }
+            finally
+            {
+                IsPullingModel = false;
+            }
+        });
+    }
+
+    private static async Task<string> TryCallLocalOllamaAsync(string question, string speakerName, int persona, AiConfig cfg, CancellationToken ct)
+    {
+        bool ready = await EnsureLocalOllamaReadyAsync(warmup: false, ct).ConfigureAwait(false);
+        string model = ActiveLlmModel;
+        if (!ready || string.IsNullOrEmpty(model)) return null;
+
+        List<(string Role, string Content)> histSnap;
+        lock (histGate) histSnap = new List<(string Role, string Content)>(chatHistory);
+        string payload = BuildLocalOllamaRequestPayload(
+            model,
+            GetPersonaSystemPrompt(persona, cfg.SystemPrompt),
+            histSnap,
+            speakerName,
+            question,
+            GetPersonaMaxTokens(persona),
+            LiveSpatialContext);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var req = new HttpRequestMessage(HttpMethod.Post, LocalOllamaBaseUrl + "/api/chat")
+        {
+            Content = new StringContent(payload, Encoding.UTF8, "application/json")
+        };
+        using var resp = await ollamaHttp.SendAsync(req, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return null;
+
+        string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.TryGetProperty("message", out var msg) &&
+            msg.TryGetProperty("content", out var content))
+        {
+            string reply = CleanForTts(content.GetString() ?? "");
+            if (!string.IsNullOrWhiteSpace(reply))
+            {
+                LastLlmLatencyMs = (int)sw.ElapsedMilliseconds;
+                LlmWarmReady = true;
+                ActiveLlmBackend = "Ollama";
+                return reply;
+            }
+        }
+        return null;
+    }
+
     public static async Task<string> GenerateAnswerAsync(string question, string speakerName, CancellationToken ct, bool fromVoice = false)
     {
         if (string.IsNullOrWhiteSpace(question)) return "";
         var cfg = Config;
+        int persona = RuntimePersonaOverride;
         string apiBase = (cfg.ApiBaseUrl ?? "").Trim().TrimEnd('/');
         if (!string.IsNullOrEmpty(apiBase))
         {
@@ -1818,7 +2236,6 @@ public static class AiBotBrain
                         ? apiBase + "/chat/completions"
                         : apiBase + "/v1/chat/completions";
 
-                int persona = RuntimePersonaOverride;
                 var messages = new List<object>
                 {
                     new { role = "system", content = GetPersonaSystemPrompt(persona, cfg.SystemPrompt) }
@@ -1845,6 +2262,7 @@ public static class AiBotBrain
                 if (!string.IsNullOrWhiteSpace(cfg.ApiKey))
                     req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfg.ApiKey.Trim());
 
+                var sw = System.Diagnostics.Stopwatch.StartNew();
                 using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
                 {
@@ -1858,22 +2276,42 @@ public static class AiBotBrain
                         string reply = CleanForTts(content.GetString() ?? "");
                         if (!string.IsNullOrWhiteSpace(reply))
                         {
+                            LastLlmLatencyMs = (int)sw.ElapsedMilliseconds;
+                            ActiveLlmBackend = "API";
                             RecordTurn(question, reply);
+                            RecordPlayerInteraction(speakerName, question, reply);
                             return reply;
                         }
                     }
                 }
                 else
                 {
-                    Log.Write($"[ai] LLM API HTTP {(int)resp.StatusCode}; falling back to offline responder.");
+                    Log.Write($"[ai] LLM API HTTP {(int)resp.StatusCode}; trying local Ollama.");
                 }
             }
             catch (Exception ex)
             {
-                Log.Write($"[ai] LLM API error ({ex.Message}); falling back to offline responder.");
+                Log.Write($"[ai] LLM API error ({ex.Message}); trying local Ollama.");
             }
         }
 
+        // Fast small local Ollama model (instant after warmup)
+        try
+        {
+            string localReply = await TryCallLocalOllamaAsync(question, speakerName, persona, cfg, ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(localReply))
+            {
+                RecordTurn(question, localReply);
+                RecordPlayerInteraction(speakerName, question, localReply);
+                return localReply;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"[ai] Local Ollama fallback ({ex.Message})");
+        }
+
+        ActiveLlmBackend = "Offline";
         string direct = TryBuildDirectOfflineReply(question, speakerName);
         if (!string.IsNullOrWhiteSpace(direct))
         {

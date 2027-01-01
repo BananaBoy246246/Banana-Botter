@@ -280,8 +280,16 @@ namespace YellowBotMenu
             catch { }
         }
 
+        private static bool wasInRoomForSoloEmote;
         public static void Tick(BotBridgeClient bridge, BananaConsole console, MenuConfig config, bool suppressInput, bool menuPcOverlayOpen)
         {
+            bool inRoomNow = Photon.Pun.PhotonNetwork.InRoom;
+            if (IsLocalSoloEmoteActive && ((wasInRoomForSoloEmote && !inRoomNow) || (config != null && !config.PcEmoteWheelEnabled)))
+            {
+                StopLocalSoloEmote();
+            }
+            wasInRoomForSoloEmote = inRoomNow;
+
             if (!checkedStartupRecorder && GorillaTagger.Instance != null && GorillaTagger.Instance.myRecorder != null)
             {
                 checkedStartupRecorder = true;
@@ -569,7 +577,12 @@ namespace YellowBotMenu
             {
                 if (!menuPcOverlayOpen)
                 {
-                    if (!BananaLegsWalkSim.WalkSimLegsEnabled && savedLockMode == CursorLockMode.Locked)
+                    if (!BananaLegsWalkSim.WalkSimLegsEnabled && !BananaLegsWalkSim.IsPuppetWalkSimActive && savedLockMode == CursorLockMode.Locked)
+                    {
+                        Cursor.lockState = CursorLockMode.None;
+                        Cursor.visible = true;
+                    }
+                    else if (BananaLegsWalkSim.IsPuppetWalkSimActive)
                     {
                         Cursor.lockState = CursorLockMode.None;
                         Cursor.visible = true;
@@ -1203,14 +1216,14 @@ namespace YellowBotMenu
         private static ResolvedTarget ResolveTarget(BotBridgeClient bridge, MenuConfig config)
         {
             int pref = config != null ? config.EmoteWheelTargetMode : 0;
-            bool botsJoined = bridge != null && bridge.EngineJoinedCount > 0;
+            bool botsJoined = InProcessPhotonBot.IsJoined || (bridge != null && bridge.EngineJoinedCount > 0);
             if (pref == 1) return ResolvedTarget.BotsOnly;
             if (pref == 2) return ResolvedTarget.MeAndMyLegs;
             if (pref == 3) return ResolvedTarget.LocalSolo;
 
             if (!botsJoined) return ResolvedTarget.LocalSolo;
-            if (bridge.Mode == 124 && bridge.NemesisPuppetRide) return ResolvedTarget.BotsOnly;
-            if (bridge.Mode == 120) return ResolvedTarget.MeAndMyLegs;
+            if (bridge != null && bridge.Mode == 124 && (bridge.NemesisPuppetRide || BananaLegsWalkSim.IsPuppetWalkSimActive)) return ResolvedTarget.BotsOnly;
+            if (bridge != null && bridge.Mode == 120) return ResolvedTarget.MeAndMyLegs;
             if (BananaLegsWalkSim.WalkSimLegsEnabled) return ResolvedTarget.MeAndOrbitBots;
             return ResolvedTarget.BotsOnly;
         }
@@ -1223,13 +1236,25 @@ namespace YellowBotMenu
             string label = entry.Name;
             int catalogIndex = entry.CatalogIndex;
 
-            if (hasBuiltIn && (target == ResolvedTarget.LocalSolo || target == ResolvedTarget.MeAndMyLegs || target == ResolvedTarget.MeAndOrbitBots))
+            if (bridge != null && (bridge.ShouldAnchorEmoteAtSpawn(catalogIndex) || bridge.Mode == 124))
+            {
+                StopLocalSoloEmote();
+                BananaLegsWalkSim.ClearLocalEmoteFrame();
+                bridge.LocalPlayerEmote = false;
+                PlayUiSound("play", 0.50f, 1.0f);
+                bridge.PlayEmoteByIndex(catalogIndex);
+                console?.ShowToast($"Emote (Bots): {label}", 1.8f);
+                return;
+            }
+
+            if (hasBuiltIn && !BananaLegsWalkSim.IsPuppetWalkSimActive && (target == ResolvedTarget.LocalSolo || target == ResolvedTarget.MeAndMyLegs || target == ResolvedTarget.MeAndOrbitBots))
             {
                 bool anyBotJoined = InProcessPhotonBot.IsJoined || (bridge != null && bridge.EngineJoinedCount > 0);
-                StartLocalSoloFortniteEmote(fnDef, playLocalAudio: !anyBotJoined);
+                bool sendToBots = target != ResolvedTarget.LocalSolo && anyBotJoined;
+                StartLocalSoloFortniteEmote(fnDef, playLocalAudio: !sendToBots);
                 if (bridge != null)
                 {
-                    if (anyBotJoined)
+                    if (sendToBots)
                     {
                         bridge.LocalPlayerEmote = false;
                         bridge.PlayEmoteByIndex(catalogIndex);
@@ -1237,7 +1262,7 @@ namespace YellowBotMenu
                     else
                     {
                         bridge.LocalPlayerEmote = false;
-                        if (bridge.ActiveEmote >= 0) bridge.StopEmote();
+                        if (target != ResolvedTarget.LocalSolo && bridge.ActiveEmote >= 0) bridge.StopEmote();
                     }
                 }
                 string sTag = target == ResolvedTarget.MeAndMyLegs ? "Me + Legs"
@@ -1674,7 +1699,7 @@ namespace YellowBotMenu
             try
             {
                 if (VRRig.LocalRig == null) return;
-                Transform face = VRRig.LocalRig.transform.Find("rig/head/gorillaface");
+                Transform face = VRRig.LocalRig.transform.Find("rig/body/head/gorillaface") ?? VRRig.LocalRig.transform.Find("rig/head/gorillaface");
                 if (face != null) face.gameObject.layer = LayerMask.NameToLayer("Default");
                 Transform headCos = VRRig.LocalRig.mainCamera != null ? VRRig.LocalRig.mainCamera.transform.Find("HeadCosmetics") : null;
                 if (headCos == null || VRRig.LocalRig.cosmetics == null || VRRig.LocalRig.headMesh == null) return;
@@ -1697,7 +1722,7 @@ namespace YellowBotMenu
             {
                 if (VRRig.LocalRig != null)
                 {
-                    Transform face = VRRig.LocalRig.transform.Find("rig/head/gorillaface");
+                    Transform face = VRRig.LocalRig.transform.Find("rig/body/head/gorillaface") ?? VRRig.LocalRig.transform.Find("rig/head/gorillaface");
                     if (face != null) face.gameObject.layer = LayerMask.NameToLayer("MirrorOnly");
                     Transform headCos = VRRig.LocalRig.mainCamera != null ? VRRig.LocalRig.mainCamera.transform.Find("HeadCosmetics") : null;
                     if (headCos != null)

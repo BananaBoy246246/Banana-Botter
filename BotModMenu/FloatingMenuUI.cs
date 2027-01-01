@@ -3463,6 +3463,7 @@ namespace YellowBotMenu
                 new FeatureItem { Id = "home_undo", Title = "Undo Last Action", Category = "Status", Initial = "Z", IsToggle = false, ActionLabel = () => "Undo", StatusText = () => undoStack.Count > 0 ? $"{undoStack.Count}/10 steps · Last: {undoStack.Peek().Label}" : "No recent mode change", OnPrimary = () => PerformUndo(), CanFavorite = false },
                 new FeatureItem { Id = "home_panic", Title = "Panic Reset All", Category = "Status", Initial = "!", IsToggle = false, ActionLabel = () => "Reset", StatusText = () => "Recall + stop audio/TTS + reset scale", OnPrimary = () => bridge.PanicResetAll(), CanFavorite = false },
                 new FeatureItem { Id = "home_radar", Title = "Mini-Map Bot Radar", Category = "Status", Initial = "R", IsToggle = true, IsOn = () => bridge.RadarEnabled, StatusText = () => bridge.RadarEnabled ? $"Wrist (VR) / Corner (PC) • {BotBridgeClient.RadarRangeLabels[Mathf.Clamp(bridge.RadarRangeIdx, 0, BotBridgeClient.RadarRangeLabels.Length - 1)]}" : "Off", OnPrimary = () => { bridge.RadarEnabled = !bridge.RadarEnabled; SaveAllConfig(); }, DropdownFactory = () => new DropdownSpec { Title = "RADAR RANGE", GetOptions = () => BotBridgeClient.RadarRangeLabels, GetSelectedIndex = () => Mathf.Clamp(bridge.RadarRangeIdx, 0, BotBridgeClient.RadarRangeLabels.Length - 1), OnSelectIndex = idx => { bridge.RadarRangeIdx = Mathf.Clamp(idx, 0, BotBridgeClient.RadarRangeLabels.Length - 1); bridge.RadarEnabled = true; SaveAllConfig(); } }, CanFavorite = false },
+                new FeatureItem { Id = "home_ai_log_gui", Title = "AI Logging GUI (F7)", Category = "Status", Initial = "L", IsToggle = true, IsOn = () => config != null && config.AiLoggingGuiEnabled, StatusText = () => (config != null && config.AiLoggingGuiEnabled) ? "Live chat, POV, minimap & path overlay ON" : "Off — press F7 or toggle to open", OnPrimary = () => { if (config != null) { config.AiLoggingGuiEnabled = !config.AiLoggingGuiEnabled; SaveAllConfig(); } }, CanFavorite = true },
                 new FeatureItem { Id = "home_radar_range", Title = "Radar Range", Category = "Status", Initial = "M", IsToggle = false, ActionLabel = () => $"{bridge.GetRadarRangeMeters():0}m", StatusText = () => BotBridgeClient.RadarRangeLabels[Mathf.Clamp(bridge.RadarRangeIdx, 0, BotBridgeClient.RadarRangeLabels.Length - 1)], DropdownFactory = () => new DropdownSpec { Title = "RADAR RANGE", GetOptions = () => BotBridgeClient.RadarRangeLabels, GetSelectedIndex = () => Mathf.Clamp(bridge.RadarRangeIdx, 0, BotBridgeClient.RadarRangeLabels.Length - 1), OnSelectIndex = idx => { bridge.RadarRangeIdx = Mathf.Clamp(idx, 0, BotBridgeClient.RadarRangeLabels.Length - 1); SaveAllConfig(); } }, CanFavorite = false },
                 new FeatureItem { Id = "home_pip_cam", Title = "Menu PiP Camera", Category = "Status", Initial = "P", IsToggle = false, ActionLabel = () => "Pick", StatusText = () => PipCameraPanel.ModeLabels[Mathf.Clamp(config.PipCameraMode, 0, PipCameraPanel.ModeLabels.Length - 1)], DropdownFactory = () => new DropdownSpec { Title = "Menu PiP camera", GetOptions = () => PipCameraPanel.ModeLabels, GetSelectedIndex = () => Mathf.Clamp(config.PipCameraMode, 0, PipCameraPanel.ModeLabels.Length - 1), OnSelectIndex = idx => { config.PipCameraMode = Mathf.Clamp(idx, 0, PipCameraPanel.ModeLabels.Length - 1); config.Save(baseDir); } }, CanFavorite = false },
                 new FeatureItem { Id = "home_minihud", Title = "Mini-HUD Bar (Closed)", Category = "Status", Initial = "H", IsToggle = true, IsOn = () => config.MiniHudEnabled, StatusText = () => config.MiniHudEnabled ? "Shown when menu is closed" : "Hidden", OnPrimary = () => { config.MiniHudEnabled = !config.MiniHudEnabled; config.Save(baseDir); }, CanFavorite = false },
@@ -3592,13 +3593,13 @@ namespace YellowBotMenu
                 new FeatureItem { Id = "bot_joyfly", Title = "Joystick Fly", Category = "Joystick", Initial = "J", IsToggle = true, IsOn = () => bridge.Mode == 11 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "VR thumbstick 3D flight", OnPrimary = () => { bridge.FormationControlMode = 1; SetMode(11); } },
                 new FeatureItem { Id = "bot_joywalk", Title = "Joystick WalkSim", Category = "Joystick", Initial = "J", IsToggle = true, IsOn = () => bridge.Mode == 12 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Drive knuckle-walk", OnPrimary = () => { bridge.FormationControlMode = 1; SetMode(12); } },
                 new FeatureItem { Id = "bot_flee", Title = "WalkSim Away", Category = "Core", Initial = "W", IsToggle = true, IsOn = () => bridge.Mode == 13 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Walk away from target", OnPrimary = () => SetMode(13) },
-                new FeatureItem { Id = "ai_null_enable", Title = "AI Agent (NullAgent by Toast)", Category = "AI (NullAgent by Toast)", Initial = "A", IsToggle = true, IsOn = () => BananaNullAgentBridge.IsAttached, StatusText = () => BananaNullAgentBridge.StatusSummary, OnPrimary = () => BananaNullAgentBridge.SetEnabled(!BananaNullAgentBridge.IsAttached) },
-                new FeatureItem { Id = "ai_null_ask", Title = "Ask AI (Type / Quick)", Category = "AI (NullAgent by Toast)", Initial = "Q", IsToggle = false, ActionLabel = () => "Ask", StatusText = () => "Local Llama 3.2 3B + tools (github.com/toasta-xx/AI-LIB)", OnPrimary = () => OpenKeyboard(new KeyboardSpec { Title = "Ask NullAgent by Toast", SubmitLabel = "Ask", Placeholder = "Ask AI to toggle mods, play music, or control bots", MaxLength = 200, KeepOpenOnSubmit = false, ShowStopTts = false, OnSubmit = txt => BananaNullAgentBridge.Ask(txt) }), DropdownFactory = () => new DropdownSpec { Title = "QUICK AI PROMPTS", GetOptions = () => BananaNullAgentBridge.QuickPrompts, GetSelectedIndex = () => 0, OnSelectIndex = idx => BananaNullAgentBridge.Ask(BananaNullAgentBridge.QuickPrompts[Mathf.Clamp(idx, 0, BananaNullAgentBridge.QuickPrompts.Length - 1)]) } },
-                new FeatureItem { Id = "ai_null_voice", Title = "AI Voice Mic (Whisper)", Category = "AI (NullAgent by Toast)", Initial = "V", IsToggle = true, IsOn = () => BananaNullAgentBridge.VoiceInputEnabled, StatusText = () => BananaNullAgentBridge.VoiceInputEnabled ? $"ON | Wake: {BananaNullAgentBridge.CustomWakeWord} / jarvis / null / chatgpt" : "OFF (Text prompt only)", OnPrimary = () => { BananaNullAgentBridge.SetVoiceInput(!BananaNullAgentBridge.VoiceInputEnabled); SaveAllConfig(); } },
-                new FeatureItem { Id = "ai_null_wake", Title = "AI Wake Word", Category = "AI (NullAgent by Toast)", Initial = "W", IsToggle = false, ActionLabel = () => BananaNullAgentBridge.CustomWakeWord, StatusText = () => "Custom wake word (built-in: jarvis, null, chatgpt)", OnPrimary = () => OpenKeyboard(new KeyboardSpec { Title = "Set AI Wake Word", SubmitLabel = "Save", Placeholder = "e.g. Banana", MaxLength = 24, KeepOpenOnSubmit = false, ShowStopTts = false, OnSubmit = txt => { BananaNullAgentBridge.SetCustomWakeWord(txt); SaveAllConfig(); } }), DropdownFactory = () => new DropdownSpec { Title = "WAKE WORD PRESET", GetOptions = () => BananaNullAgentBridge.WakeWordPresets, GetSelectedIndex = () => 0, OnSelectIndex = idx => { BananaNullAgentBridge.SetCustomWakeWord(BananaNullAgentBridge.WakeWordPresets[Mathf.Clamp(idx, 0, BananaNullAgentBridge.WakeWordPresets.Length - 1)]); SaveAllConfig(); } } },
-                new FeatureItem { Id = "ai_null_autostart", Title = "AI Auto-Start on Launch", Category = "AI (NullAgent by Toast)", Initial = "S", IsToggle = true, IsOn = () => config != null && config.NullAgentAutoStart, StatusText = () => (config != null && config.NullAgentAutoStart) ? "Starts automatically with game" : "Manual start only", OnPrimary = () => { if (config != null) { config.NullAgentAutoStart = !config.NullAgentAutoStart; SaveAllConfig(); } } },
-                new FeatureItem { Id = "ai_null_hostctrl", Title = "AI PC App Launch (HostControl)", Category = "AI (NullAgent by Toast)", Initial = "H", IsToggle = true, IsOn = () => BananaNullAgentBridge.HostControlEnabled, StatusText = () => BananaNullAgentBridge.HostControlEnabled ? "Allowlisted desktop apps enabled" : "Disabled (safe default)", OnPrimary = () => { BananaNullAgentBridge.SetHostControl(!BananaNullAgentBridge.HostControlEnabled); SaveAllConfig(); } },
-                new FeatureItem { Id = "ai_null_reply", Title = "Last AI Reply & Credit", Category = "AI (NullAgent by Toast)", Initial = "R", IsToggle = false, ActionLabel = () => "Show", StatusText = () => $"{BananaNullAgentBridge.LastReply} | {BananaNullAgentBridge.CreditLine}", OnPrimary = () => console?.ShowToast($"[AI] {BananaNullAgentBridge.LastReply} ({BananaNullAgentBridge.CreditLine})") },
+                new FeatureItem { Id = "ai_mode_roam", Title = "AI Roam & Talk (Local LLM)", Category = "AI", Initial = "A", IsToggle = true, IsOn = () => bridge.Mode == 30 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => bridge.AiModelWarm ? $"{bridge.AiActiveModel} ({bridge.AiLastLatencyMs}ms) · A* pathing" : "Fast local Ollama + real-time A* pathing", OnPrimary = () => { if (bridge.Mode == 30) { SetMode(0); return; } AiLoggingGui.RequestEnableAiWithWarning("AI Roam & Talk", config, bridge, console, () => { bridge.AiListenEnabled = true; SetMode(30); bridge.WarmupAiModel(); SaveAllConfig(); }); }, CanFavorite = true },
+                new FeatureItem { Id = "ai_mode_bipedal_ai", Title = "AI Bipedal Monke (Local LLM)", Category = "AI", Initial = "B", IsToggle = true, IsOn = () => bridge.Mode == 79 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "2-bot legged AI walk + live local LLM voice", OnPrimary = () => { if (bridge.Mode == 79) { SetMode(0); return; } AiLoggingGui.RequestEnableAiWithWarning("AI Bipedal Monke", config, bridge, console, () => { bridge.AiListenEnabled = true; SetMode(79); bridge.WarmupAiModel(); SaveAllConfig(); }); }, CanFavorite = true },
+                new FeatureItem { Id = "ai_mode_stand", Title = "AI Stand Still & Talk", Category = "AI", Initial = "S", IsToggle = true, IsOn = () => bridge.Mode == 45 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Stationary local LLM speaker with gestures", OnPrimary = () => { if (bridge.Mode == 45) { SetMode(0); return; } AiLoggingGui.RequestEnableAiWithWarning("AI Stand Still & Talk", config, bridge, console, () => { bridge.AiListenEnabled = true; SetMode(45); bridge.WarmupAiModel(); SaveAllConfig(); }); }, CanFavorite = true },
+                new FeatureItem { Id = "ai_listen_toggle", Title = "AI Voice Listening", Category = "AI", Initial = "V", IsToggle = true, IsOn = () => bridge.AiListenEnabled, StatusText = () => bridge.AiListenEnabled ? (bridge.AiIsSpeaking ? "Speaking reply..." : bridge.AiIsThinking ? "Thinking (local LLM)..." : "Listening to lobby voice") : "OFF", OnPrimary = () => { if (bridge.AiListenEnabled) { bridge.AiListenEnabled = false; bridge.PushStateImmediate(); SaveAllConfig(); return; } AiLoggingGui.RequestEnableAiWithWarning("AI Voice Listening", config, bridge, console, () => { bridge.AiListenEnabled = true; bridge.WarmupAiModel(); bridge.PushStateImmediate(); SaveAllConfig(); }); }, CanFavorite = true },
+                new FeatureItem { Id = "ai_ask_prompt", Title = "Ask AI (Type / Quick)", Category = "AI", Initial = "Q", IsToggle = false, ActionLabel = () => "Ask", StatusText = () => string.IsNullOrEmpty(bridge.AiActiveModel) ? "Fast local Ollama instant answer" : $"Model: {bridge.AiActiveModel} ({bridge.AiLastLatencyMs}ms)", OnPrimary = () => OpenKeyboard(new KeyboardSpec { Title = "Ask BananaBot AI", SubmitLabel = "Ask", Placeholder = "Ask anything or say hi...", MaxLength = 200, KeepOpenOnSubmit = false, ShowStopTts = true, OnSubmit = txt => AiLoggingGui.RequestEnableAiWithWarning("Ask AI", config, bridge, console, () => bridge.AskAiFromMenu(txt)) }), DropdownFactory = () => new DropdownSpec { Title = "QUICK AI PROMPTS", GetOptions = () => BotBridgeClient.AiQuickPrompts, GetSelectedIndex = () => 0, OnSelectIndex = idx => AiLoggingGui.RequestEnableAiWithWarning("Ask AI", config, bridge, console, () => bridge.AskAiFromMenu(BotBridgeClient.AiQuickPrompts[Mathf.Clamp(idx, 0, BotBridgeClient.AiQuickPrompts.Length - 1)])) }, CanFavorite = true },
+                new FeatureItem { Id = "ai_local_model", Title = "Local AI Model", Category = "AI", Initial = "M", IsToggle = false, ActionLabel = () => string.IsNullOrEmpty(bridge.AiActiveModel) ? "Auto" : bridge.AiActiveModel, StatusText = () => bridge.AiIsPulling ? bridge.AiPullStatus : (bridge.AiModelWarm ? $"Warm · {bridge.AiLastLatencyMs}ms last reply" : "Pick small fast model for instant replies"), DropdownFactory = () => new DropdownSpec { Title = "LOCAL OLLAMA MODEL", GetOptions = () => new[] { "Auto Fastest", "qwen2.5:0.5b", "llama3.2:1b", "llama3.2:latest" }, GetSelectedIndex = () => { string m = config?.AiLocalModelName ?? ""; return m == "qwen2.5:0.5b" ? 1 : m == "llama3.2:1b" ? 2 : m == "llama3.2:latest" ? 3 : 0; }, OnSelectIndex = idx => { string chosen = idx == 1 ? "qwen2.5:0.5b" : idx == 2 ? "llama3.2:1b" : idx == 3 ? "llama3.2:latest" : ""; if (config != null) config.AiLocalModelName = chosen; bridge.SetAiLocalModel(chosen); SaveAllConfig(); } }, CanFavorite = true },
+                new FeatureItem { Id = "ai_log_gui", Title = "AI Logging GUI (F7)", Category = "AI", Initial = "L", IsToggle = true, IsOn = () => config != null && config.AiLoggingGuiEnabled, StatusText = () => (config != null && config.AiLoggingGuiEnabled) ? "ON — Live chat, bot POV, minimap & path" : "OFF — Press F7 to toggle anytime", OnPrimary = () => { if (config != null) { config.AiLoggingGuiEnabled = !config.AiLoggingGuiEnabled; SaveAllConfig(); } }, CanFavorite = true },
                 new FeatureItem { Id = "bot_parkour", Title = "Wall-Climb Parkour", Category = "Core", Initial = "W", IsToggle = true, IsOn = () => bridge.Mode == 101 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Follows 3D climb & ledge trail", OnPrimary = () => SetMode(101) },
                 new FeatureItem { Id = "bot_punch_mod", Title = "Punch Mod (Ragdoll)", Category = "Core", Initial = "P", IsToggle = true, IsOn = () => bridge.Mode == 102 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => $"Swing hands to fling ({bridge.PunchStrength:0.##}x)", OnPrimary = () => SetMode(102) },
                 new FeatureItem { Id = "bot_punch_str", Title = "Punch Strength", Category = "Core", Initial = "S", IsToggle = false, ActionLabel = () => $"{bridge.PunchStrength:0.##}x", StatusText = () => { int best = 0; float bestD = float.MaxValue; for (int i = 0; i < MenuConfig.PunchStrengthPresets.Length; i++) { float d = Mathf.Abs(bridge.PunchStrength - MenuConfig.PunchStrengthPresets[i]); if (d < bestD) { bestD = d; best = i; } } return MenuConfig.PunchStrengthLabels[best]; }, DropdownFactory = () => new DropdownSpec { Title = "PUNCH STRENGTH", GetOptions = () => MenuConfig.PunchStrengthLabels, GetSelectedIndex = () => { int best = 0; float bestD = float.MaxValue; for (int i = 0; i < MenuConfig.PunchStrengthPresets.Length; i++) { float d = Mathf.Abs(bridge.PunchStrength - MenuConfig.PunchStrengthPresets[i]); if (d < bestD) { bestD = d; best = i; } } return best; }, OnSelectIndex = idx => { bridge.PunchStrength = MenuConfig.PunchStrengthPresets[Mathf.Clamp(idx, 0, MenuConfig.PunchStrengthPresets.Length - 1)]; SaveAllConfig(); bridge.PushStateImmediate(); } } },
@@ -3609,9 +3610,9 @@ namespace YellowBotMenu
                 new FeatureItem { Id = "tts_stop", Title = "Stop TTS", Category = "Core", Initial = "X", IsToggle = false, ActionLabel = () => "Stop", StatusText = () => "Cancel queued/active TTS", OnPrimary = () => bridge.StopTtsFromMenu(), CanFavorite = false },
                 new FeatureItem { Id = "party_conga", Title = "Conga Line", Category = "Party", Initial = "C", IsToggle = true, IsOn = () => bridge.Mode == 31 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "WalkSim trail + ripple", OnPrimary = () => SetMode(31) },
                 new FeatureItem { Id = "party_rlgl", Title = "Red Light Green Light", Category = "Party", Initial = "R", IsToggle = true, IsOn = () => bridge.Mode == 32 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "TTS host + catches movers", OnPrimary = () => SetMode(32) },
-                new FeatureItem { Id = "party_simon", Title = "AI Simon Says", Category = "Party", Initial = "S", IsToggle = true, IsOn = () => bridge.Mode == 47 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Host calls actions + trick rounds", OnPrimary = () => SetMode(47) },
-                new FeatureItem { Id = "party_trivia", Title = "AI Trivia & Quiz Host", Category = "Party", Initial = "T", IsToggle = true, IsOn = () => bridge.Mode == 53 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "TTS quiz + voice scoring", OnPrimary = () => SetMode(53) },
-                new FeatureItem { Id = "party_narrator", Title = "AI Lobby Narrator", Category = "Party", Initial = "N", IsToggle = true, IsOn = () => bridge.Mode == 54 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Live sports commentary", OnPrimary = () => SetMode(54) },
+                new FeatureItem { Id = "party_simon", Title = "AI Simon Says", Category = "Party", Initial = "S", IsToggle = true, IsOn = () => bridge.Mode == 47 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Host calls actions + trick rounds", OnPrimary = () => { if (bridge.Mode == 47) { SetMode(0); return; } AiLoggingGui.RequestEnableAiWithWarning("AI Simon Says", config, bridge, console, () => { SetMode(47); bridge.WarmupAiModel(); }); } },
+                new FeatureItem { Id = "party_trivia", Title = "AI Trivia & Quiz Host", Category = "Party", Initial = "T", IsToggle = true, IsOn = () => bridge.Mode == 53 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "TTS quiz + voice scoring", OnPrimary = () => { if (bridge.Mode == 53) { SetMode(0); return; } AiLoggingGui.RequestEnableAiWithWarning("AI Trivia Host", config, bridge, console, () => { SetMode(53); bridge.WarmupAiModel(); }); } },
+                new FeatureItem { Id = "party_narrator", Title = "AI Lobby Narrator", Category = "Party", Initial = "N", IsToggle = true, IsOn = () => bridge.Mode == 54 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Live sports commentary", OnPrimary = () => { if (bridge.Mode == 54) { SetMode(0); return; } AiLoggingGui.RequestEnableAiWithWarning("AI Lobby Narrator", config, bridge, console, () => { SetMode(54); bridge.WarmupAiModel(); }); } },
                 new FeatureItem { Id = "party_hero", Title = "Sync Hero / Cheer Squad", Category = "Party", Initial = "H", IsToggle = true, IsOn = () => bridge.Mode == 55 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "6 routines + wave ripple", OnPrimary = () => SetMode(55) },
                 new FeatureItem { Id = "party_domino", Title = "Domino / Mexican Wave", Category = "Party", Initial = "W", IsToggle = true, IsOn = () => bridge.Mode == 66 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Staggered stadium ripple", OnPrimary = () => SetMode(66) },
                 new FeatureItem { Id = "party_flips", Title = "Backflip / Cartwheel Troupe", Category = "Party", Initial = "F", IsToggle = true, IsOn = () => bridge.Mode == 67 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Airborne flips & cartwheels", OnPrimary = () => SetMode(67) },
@@ -3628,7 +3629,7 @@ namespace YellowBotMenu
                 new FeatureItem { Id = "party_cheer", Title = "Cheerleader Squad", Category = "Party", Initial = "C", IsToggle = true, IsOn = () => bridge.Mode == 35 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Jump/sprint TTS hype", OnPrimary = () => SetMode(35) },
                 new FeatureItem { Id = "party_parkour", Title = "Parkour 3D Trail", Category = "Party", Initial = "P", IsToggle = true, IsOn = () => bridge.Mode == 36 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Replays your 3D path", OnPrimary = () => SetMode(36) },
                 new FeatureItem { Id = "party_freeze", Title = "Musical Freeze-Dance", Category = "Party", Initial = "M", IsToggle = true, IsOn = () => bridge.Mode == 37 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Freezes on music pause", OnPrimary = () => SetMode(37) },
-                new FeatureItem { Id = "party_tour", Title = "AI Tour Guide", Category = "Party", Initial = "T", IsToggle = true, IsOn = () => bridge.Mode == 38 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => $"Stop: {BotBridgeClient.TourStopLabels[Mathf.Clamp(bridge.TourStopIndex, 0, BotBridgeClient.TourStopLabels.Length - 1)]}", OnPrimary = () => SetMode(38), DropdownFactory = () => new DropdownSpec { Title = "TOUR LANDMARK", GetOptions = () => BotBridgeClient.TourStopLabels, GetSelectedIndex = () => Mathf.Clamp(bridge.TourStopIndex, 0, BotBridgeClient.TourStopLabels.Length - 1), OnSelectIndex = idx => { bridge.TourStopIndex = Mathf.Clamp(idx, 0, BotBridgeClient.TourStopLabels.Length - 1); bridge.PushStateImmediate(); } } },
+                new FeatureItem { Id = "party_tour", Title = "AI Tour Guide", Category = "Party", Initial = "T", IsToggle = true, IsOn = () => bridge.Mode == 38 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => $"Stop: {BotBridgeClient.TourStopLabels[Mathf.Clamp(bridge.TourStopIndex, 0, BotBridgeClient.TourStopLabels.Length - 1)]}", OnPrimary = () => { if (bridge.Mode == 38) { SetMode(0); return; } AiLoggingGui.RequestEnableAiWithWarning("AI Tour Guide", config, bridge, console, () => { SetMode(38); bridge.WarmupAiModel(); }); }, DropdownFactory = () => new DropdownSpec { Title = "TOUR LANDMARK", GetOptions = () => BotBridgeClient.TourStopLabels, GetSelectedIndex = () => Mathf.Clamp(bridge.TourStopIndex, 0, BotBridgeClient.TourStopLabels.Length - 1), OnSelectIndex = idx => { bridge.TourStopIndex = Mathf.Clamp(idx, 0, BotBridgeClient.TourStopLabels.Length - 1); bridge.PushStateImmediate(); } } },
                 new FeatureItem { Id = "party_sky", Title = "3D Sky Shapes", Category = "Party", Initial = "S", IsToggle = true, IsOn = () => bridge.Mode == 39 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => BotBridgeClient.SkyShapeLabels[Mathf.Clamp(bridge.SkyShapeMode, 0, BotBridgeClient.SkyShapeLabels.Length - 1)], OnPrimary = () => SetMode(39), DropdownFactory = () => new DropdownSpec { Title = "3D SKY SHAPE", GetOptions = () => BotBridgeClient.SkyShapeLabels, GetSelectedIndex = () => Mathf.Clamp(bridge.SkyShapeMode, 0, BotBridgeClient.SkyShapeLabels.Length - 1), OnSelectIndex = idx => { bridge.SkyShapeMode = Mathf.Clamp(idx, 0, BotBridgeClient.SkyShapeLabels.Length - 1); bridge.PushStateImmediate(); } } },
                 new FeatureItem { Id = "party_gesture", Title = "Gesture Companion", Category = "Party", Initial = "G", IsToggle = true, IsOn = () => bridge.Mode == 40 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Waves, nods & points back", OnPrimary = () => SetMode(40) },
                 new FeatureItem { Id = "party_wallcling", Title = "Wall-Cling Climb", Category = "Party", Initial = "W", IsToggle = true, IsOn = () => bridge.Mode == 41 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Spider-Man crawls walls/trees", OnPrimary = () => SetMode(41) },
@@ -3979,7 +3980,7 @@ namespace YellowBotMenu
                 OnPrimary = () => bridge.AdjustGiantHandHeight(bridge.GiantHandHeight >= 5.2f ? -4.2f : 0.6f),
                 CanFavorite = true
             });
-            list.Add(new FeatureItem { Id = "bot_ai_bipedal", Title = "AI Bipedal Monke (Voice + Walk)", Category = "Core", Initial = "A", IsToggle = true, IsOn = () => bridge.Mode == 79 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => bridge.AiListenEnabled ? $"{BotBridgeClient.AiListenModeLabels[Mathf.Clamp(bridge.AiListenMode, 0, 2)]} | 2-Bot AI Legs" : "2-Bot linked AI walk", OnPrimary = () => SetMode(79), InlineDrawerFactory = () => CreateOrbitRigInlineDrawer() });
+            list.Add(new FeatureItem { Id = "bot_ai_bipedal", Title = "AI Bipedal Monke (Voice + Walk)", Category = "Core", Initial = "A", IsToggle = true, IsOn = () => bridge.Mode == 79 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => bridge.AiListenEnabled ? $"{BotBridgeClient.AiListenModeLabels[Mathf.Clamp(bridge.AiListenMode, 0, 2)]} | 2-Bot AI Legs" : "2-Bot linked AI walk", OnPrimary = () => { if (bridge.Mode == 79) { SetMode(0); return; } AiLoggingGui.RequestEnableAiWithWarning("AI Bipedal Monke", config, bridge, console, () => { bridge.AiListenEnabled = true; SetMode(79); bridge.WarmupAiModel(); SaveAllConfig(); }); }, InlineDrawerFactory = () => CreateOrbitRigInlineDrawer() });
             list.Add(new FeatureItem
             {
                 Id = "bot_bipedal_gait",
@@ -4094,9 +4095,13 @@ namespace YellowBotMenu
                         }
                         else
                         {
+                            bridge.NemesisPuppetRide = false;
+                            if (BananaLegsWalkSim.PuppetWalkSimEnabled)
+                                BananaLegsWalkSim.SetPuppetWalkSim(false);
                             bridge.TargetMode = 0;
                             bridge.FormationControlMode = 0;
-                            BananaLegsWalkSim.SetBotLegsWalkSim(true);
+                            if (!QuestFullBodyTracker.Enabled)
+                                BananaLegsWalkSim.SetBotLegsWalkSim(true);
                             SetMode(120);
                         }
                     },
@@ -4129,11 +4134,18 @@ namespace YellowBotMenu
                         if (bridge.Mode == 124 && !bridge.CopyMovement && !bridge.FreezeBots)
                         {
                             bridge.NemesisPuppetRide = false;
+                            BananaLegsWalkSim.SetPuppetWalkSim(false);
                             SaveAllConfig();
                             SetMode(0);
                         }
                         else
                         {
+                            if (QuestFullBodyTracker.Enabled)
+                            {
+                                QuestFullBodyTracker.Enabled = false;
+                                config.QuestFullBodyLegs = false;
+                                QuestFullBodyTracker.OnDisabledCleanup();
+                            }
                             bridge.TargetMode = 0;
                             bridge.FormationControlMode = 0;
                             if (BananaLegsWalkSim.BotLegsWalkSimEnabled)
@@ -4157,6 +4169,104 @@ namespace YellowBotMenu
                         BananaLegsWalkSim.ActiveConsole = console;
                         BananaLegsWalkSim.TogglePuppetRideHotkey(console);
                         SaveAllConfig();
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "bot_puppet_walksim_vr_safe",
+                    Title = "Puppet WalkSim + Spider (WASD, VR-Safe)",
+                    Category = "Legs",
+                    Initial = "W",
+                    IsToggle = true,
+                    IsOn = () => BananaLegsWalkSim.IsPuppetWalkSimActive,
+                    StatusText = () => BananaLegsWalkSim.IsPuppetWalkSimActive
+                        ? "WASD Move | Arrows/RMB Turn | I Spider | VR Movement Untouched"
+                        : "Control 2-Bot Puppet w/ WASD + Spider without affecting VR",
+                    OnPrimary = () =>
+                    {
+                        BananaLegsWalkSim.ActiveConsole = console;
+                        BananaLegsWalkSim.SetPuppetWalkSim(!BananaLegsWalkSim.IsPuppetWalkSimActive, console);
+                        SaveAllConfig();
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "bot_creature_snake",
+                    Title = "Snake Mode (L)",
+                    Category = "Legs",
+                    Initial = "S",
+                    IsToggle = true,
+                    IsOn = () => BananaLegsWalkSim.IsSnakeModeActive,
+                    StatusText = () => BananaLegsWalkSim.IsSnakeModeActive
+                        ? $"Prone slither active · Toggle: {BananaKeybinds.GetDisplayLabel(BindAction.WalkSimSnake)}"
+                        : $"Prone S-curve slithering snake · Key: {BananaKeybinds.GetDisplayLabel(BindAction.WalkSimSnake)}",
+                    OnPrimary = () => BananaLegsWalkSim.ToggleSnakeMode(console),
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "bot_creature_dog",
+                    Title = "Dog 4-Leg Mode (J)",
+                    Category = "Legs",
+                    Initial = "D",
+                    IsToggle = true,
+                    IsOn = () => BananaLegsWalkSim.IsDogModeActive,
+                    StatusText = () => BananaLegsWalkSim.IsDogModeActive
+                        ? $"4-leg trot/gallop active · Toggle: {BananaKeybinds.GetDisplayLabel(BindAction.WalkSimDog)}"
+                        : $"Quadruped dog trot & Shift gallop · Key: {BananaKeybinds.GetDisplayLabel(BindAction.WalkSimDog)}",
+                    OnPrimary = () => BananaLegsWalkSim.ToggleDogMode(console),
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "bot_creature_bird",
+                    Title = "Bird Mode (O)",
+                    Category = "Legs",
+                    Initial = "B",
+                    IsToggle = true,
+                    IsOn = () => BananaLegsWalkSim.IsBirdModeActive,
+                    StatusText = () => BananaLegsWalkSim.IsBirdModeActive
+                        ? $"Hold Space to flap & glide · Toggle: {BananaKeybinds.GetDisplayLabel(BindAction.WalkSimBird)}"
+                        : $"Flapping wings & gentle glide flight · Key: {BananaKeybinds.GetDisplayLabel(BindAction.WalkSimBird)}",
+                    OnPrimary = () => BananaLegsWalkSim.ToggleBirdMode(console),
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "bot_legged_emotes_at_spawn",
+                    Title = "Legged Emotes at Spawn Spot",
+                    Category = "Legs",
+                    Initial = "E",
+                    IsToggle = true,
+                    IsOn = () => bridge != null && bridge.LeggedEmotesAnchorAtSpawn,
+                    StatusText = () => (bridge != null && bridge.LeggedEmotesAnchorAtSpawn)
+                        ? "ON: Emotes switch bots to Legged & stay at trigger spot (like Travis Event)"
+                        : "OFF: Only concert events anchor at your trigger spot",
+                    OnPrimary = () =>
+                    {
+                        if (bridge == null) return;
+                        bool next = !bridge.LeggedEmotesAnchorAtSpawn;
+                        bridge.LeggedEmotesAnchorAtSpawn = next;
+                        config.LeggedEmotesAnchorAtSpawn = next;
+                        if (next && bridge.ActiveEmote >= 0)
+                        {
+                            bridge.CaptureConcertAnchor();
+                            if (bridge.EngineJoinedCount >= 2 && bridge.Mode != 124)
+                            {
+                                bridge.TargetMode = 0;
+                                bridge.FormationControlMode = 0;
+                                SetMode(124);
+                            }
+                        }
+                        else if (!next && !bridge.IsConcertEmoteIndex(bridge.ActiveEmote))
+                        {
+                            bridge.ClearConcertAnchor();
+                        }
+                        SaveAllConfig();
+                        bridge.PushStateImmediate();
+                        console?.ShowToast(next ? "Legged Emotes at Spawn: ON" : "Legged Emotes at Spawn: OFF", 1.8f);
                     },
                     CanFavorite = true
                 },
@@ -4304,6 +4414,209 @@ namespace YellowBotMenu
                     ActionLabel = () => "Trigger",
                     StatusText = () => $"Hotkey: {BananaKeybinds.GetDisplayLabel(BindAction.WalkSimSpiderPounce)} (crouch wind-up & lunge)",
                     OnPrimary = () => BananaLegsWalkSim.TriggerSpiderPounce(console),
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "rig_quest_fbt_legs",
+                    Title = "Quest 3S Full-Body Legs",
+                    Category = "Legs",
+                    Initial = "F",
+                    IsToggle = true,
+                    IsOn = () => QuestFullBodyTracker.Enabled,
+                    StatusText = () => QuestFullBodyTracker.Enabled
+                        ? QuestFullBodyTracker.StatusSummary
+                        : "Quest 3/3S IOBT + Generative Legs / SteamVR FBT / OSC -> Leg Rig",
+                    OnPrimary = () =>
+                    {
+                        bool next = !QuestFullBodyTracker.Enabled;
+                        QuestFullBodyTracker.Enabled = next;
+                        config.QuestFullBodyLegs = next;
+                        if (next)
+                        {
+                            // Put user directly inside their gorilla like VRChat (1st-person, Mode 120 server-sided, zero CS overrides)
+                            bridge.NemesisPuppetRide = false;
+                            QuestFullBodyTracker.VrChatMoveEnabled = true;
+                            config.QuestFullBodyVrChatMove = true;
+                            BananaLegsWalkSim.SetLegsNotArms(false);
+                            BananaLegsWalkSim.SetBotLegsWalkSim(false);
+                            BananaLegsWalkSim.SetNetworkedWalkSimLegs(false);
+                            if (VRRig.LocalRig != null && !BananaEmoteWheel.IsLocalSoloEmoteActive && !BananaLegsWalkSim.IsLocalEmotePlaying)
+                                VRRig.LocalRig.enabled = true;
+                            if (bridge.Mode != 120)
+                            {
+                                bridge.TargetMode = 0;
+                                bridge.FormationControlMode = 0;
+                                SetMode(120);
+                            }
+                            console?.ShowToast("Quest 3S FBT ON — In-Body VRChat Mode (Mode 120, server-sided)", 2.4f);
+                        }
+                        else
+                        {
+                            QuestFullBodyTracker.OnDisabledCleanup();
+                            if (bridge.Mode == 120)
+                                SetMode(0);
+                            console?.ShowToast("Quest 3S FBT OFF — Gorilla Tag native tracking restored", 2.0f);
+                        }
+                        SaveAllConfig();
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "rig_quest_fbt_vrchat_move",
+                    Title = "FBT VRChat Joystick Move",
+                    Category = "Legs",
+                    Initial = "V",
+                    IsToggle = true,
+                    IsOn = () => QuestFullBodyTracker.VrChatMoveEnabled,
+                    StatusText = () => "Left stick: walk/strafe (click sprint), Right stick: smooth turn",
+                    OnPrimary = () =>
+                    {
+                        bool next = !QuestFullBodyTracker.VrChatMoveEnabled;
+                        QuestFullBodyTracker.VrChatMoveEnabled = next;
+                        config.QuestFullBodyVrChatMove = next;
+                        if (!next)
+                            QuestFullBodyTracker.ReleaseVrChatTurnOverride();
+                        SaveAllConfig();
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "rig_quest_fbt_source",
+                    Title = "FBT Tracking Source",
+                    Category = "Legs",
+                    Initial = "S",
+                    IsToggle = false,
+                    ActionLabel = () => "Pick",
+                    StatusText = () => QuestFullBodyTracker.SourceLabels[Mathf.Clamp(QuestFullBodyTracker.SourceMode, 0, QuestFullBodyTracker.SourceLabels.Length - 1)],
+                    DropdownFactory = () => new DropdownSpec
+                    {
+                        Title = "FBT TRACKING SOURCE",
+                        GetOptions = () => QuestFullBodyTracker.SourceLabels,
+                        GetSelectedIndex = () => Mathf.Clamp(QuestFullBodyTracker.SourceMode, 0, QuestFullBodyTracker.SourceLabels.Length - 1),
+                        OnSelectIndex = idx =>
+                        {
+                            QuestFullBodyTracker.SourceMode = Mathf.Clamp(idx, 0, QuestFullBodyTracker.SourceLabels.Length - 1);
+                            config.QuestFullBodySource = QuestFullBodyTracker.SourceMode;
+                            SaveAllConfig();
+                        }
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "rig_quest_fbt_hip_offset",
+                    Title = "FBT Hip Height Offset",
+                    Category = "Legs",
+                    Initial = "H",
+                    IsToggle = false,
+                    ActionLabel = () => "Tune",
+                    StatusText = () => $"Offset: {QuestFullBodyTracker.HipHeightOffset:+0.00;-0.00;0.00}m",
+                    OnPrimary = () => ToggleInlineDrawerById("rig_quest_fbt_hip_offset"),
+                    InlineDrawerFactory = () => new InlineDrawerSpec
+                    {
+                        Sliders = new[]
+                        {
+                            new InlineSliderDef
+                            {
+                                Label = "Hip Offset",
+                                Min = -0.25f,
+                                Max = 0.25f,
+                                Step = 0.01f,
+                                Get = () => QuestFullBodyTracker.HipHeightOffset,
+                                Set = v =>
+                                {
+                                    QuestFullBodyTracker.HipHeightOffset = Mathf.Clamp(v, -0.25f, 0.25f);
+                                    config.QuestFullBodyHipOffset = QuestFullBodyTracker.HipHeightOffset;
+                                    SaveAllConfig();
+                                },
+                                Format = v => $"{v:+0.00;-0.00;0.00}m"
+                            }
+                        }
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "rig_quest_fbt_floor_clamp",
+                    Title = "FBT Floor Anti-Clip",
+                    Category = "Legs",
+                    Initial = "C",
+                    IsToggle = true,
+                    IsOn = () => QuestFullBodyTracker.FloorAntiClip,
+                    StatusText = () => "Keep tracked feet from clipping below the Gorilla Tag floor",
+                    OnPrimary = () =>
+                    {
+                        QuestFullBodyTracker.FloorAntiClip = !QuestFullBodyTracker.FloorAntiClip;
+                        config.QuestFullBodyFloorClamp = QuestFullBodyTracker.FloorAntiClip;
+                        SaveAllConfig();
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "rig_quest_fbt_recal",
+                    Title = "FBT T-Pose Calibrate (Scan Body)",
+                    Category = "Legs",
+                    Initial = "T",
+                    IsToggle = false,
+                    ActionLabel = () => QuestFullBodyTracker.IsTPoseCalibrating ? "Cancel" : "T-Pose",
+                    StatusText = () => QuestFullBodyTracker.TPoseStatusText,
+                    OnPrimary = () =>
+                    {
+                        if (QuestFullBodyTracker.IsTPoseCalibrating)
+                        {
+                            QuestFullBodyTracker.CancelTPoseCalibration(console);
+                            return;
+                        }
+                        if (!QuestFullBodyTracker.Enabled)
+                        {
+                            QuestFullBodyTracker.Enabled = true;
+                            config.QuestFullBodyLegs = true;
+                            QuestFullBodyTracker.VrChatMoveEnabled = true;
+                            config.QuestFullBodyVrChatMove = true;
+                            bridge.NemesisPuppetRide = false;
+                            BananaLegsWalkSim.SetLegsNotArms(false);
+                            BananaLegsWalkSim.SetBotLegsWalkSim(false);
+                            BananaLegsWalkSim.SetNetworkedWalkSimLegs(false);
+                            if (VRRig.LocalRig != null && !BananaEmoteWheel.IsLocalSoloEmoteActive && !BananaLegsWalkSim.IsLocalEmotePlaying)
+                                VRRig.LocalRig.enabled = true;
+                            if (bridge.Mode != 120)
+                            {
+                                bridge.TargetMode = 0;
+                                bridge.FormationControlMode = 0;
+                                SetMode(120);
+                            }
+                            SaveAllConfig();
+                        }
+                        QuestFullBodyTracker.StartTPoseCalibration(console, () => SaveAllConfig());
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "rig_quest_fbt_quick_align",
+                    Title = "FBT Quick Pose Align",
+                    Category = "Legs",
+                    Initial = "R",
+                    IsToggle = false,
+                    ActionLabel = () => "Align",
+                    StatusText = () => "Stand facing forward to quick-align hip & foot rotations",
+                    OnPrimary = () => QuestFullBodyTracker.Recalibrate(console, () => SaveAllConfig()),
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "rig_quest_fbt_clear_cal",
+                    Title = "Clear Saved FBT Cal",
+                    Category = "Legs",
+                    Initial = "X",
+                    IsToggle = false,
+                    ActionLabel = () => "Clear",
+                    StatusText = () => QuestFullBodyTracker.SavedCalibrationSummary,
+                    OnPrimary = () => QuestFullBodyTracker.ClearSavedCalibration(console, () => SaveAllConfig()),
                     CanFavorite = true
                 },
                 new FeatureItem
@@ -4773,6 +5086,80 @@ namespace YellowBotMenu
             return list;
         }
 
+        private void TriggerLeggedConcertEvent(string titleNeedle, string label)
+        {
+            if (bridge == null) return;
+            string[] names = bridge.GetAllEmoteNamesSnapshot(out int[] ids, out _);
+            int foundId = -1;
+            if (names != null && ids != null)
+            {
+                for (int i = 0; i < names.Length && i < ids.Length; i++)
+                {
+                    if (!string.IsNullOrEmpty(names[i]) &&
+                        names[i].IndexOf(titleNeedle, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        foundId = ids[i];
+                        break;
+                    }
+                }
+            }
+            if (foundId < 0)
+            {
+                bridge.RefreshEmotes();
+                console?.ShowToast($"Syncing {label} from BotEngine — tap again in 1s", 2.0f);
+                return;
+            }
+            if (bridge.ActiveEmote == foundId)
+            {
+                bridge.StopEmote();
+                console?.ShowToast($"{label} stopped", 1.4f);
+                return;
+            }
+            if (BananaLegsWalkSim.PuppetWalkSimEnabled)
+                BananaLegsWalkSim.SetPuppetWalkSim(false);
+            if (BananaLegsWalkSim.BotLegsWalkSimEnabled)
+                BananaLegsWalkSim.SetBotLegsWalkSim(false);
+            if (QuestFullBodyTracker.Enabled)
+            {
+                QuestFullBodyTracker.Enabled = false;
+                config.QuestFullBodyLegs = false;
+                QuestFullBodyTracker.OnDisabledCleanup();
+            }
+            bridge.NemesisPuppetRide = false;
+            bridge.LocalPlayerEmote = false;
+            BananaLegsWalkSim.ClearLocalEmoteFrame();
+            BananaEmoteWheel.StopLocalSoloEmote();
+            bridge.EmoteAudio = true;
+            if (bridge.EngineJoinedCount >= 2 && bridge.Mode != 124)
+            {
+                bridge.TargetMode = 0;
+                bridge.FormationControlMode = 0;
+                SetMode(124);
+            }
+            else if (bridge.EngineJoinedCount == 1 && bridge.Mode != 0)
+            {
+                bridge.TargetMode = 0;
+                bridge.FormationControlMode = 0;
+                SetMode(0);
+            }
+            bridge.PlayEmoteByIndex(foundId);
+            console?.ShowToast($"{label} teleported & LIVE at your spot!", 2.4f);
+        }
+
+        private bool IsLeggedConcertEventActive(string titleNeedle)
+        {
+            if (bridge == null || bridge.ActiveEmote < 0) return false;
+            string[] names = bridge.GetAllEmoteNamesSnapshot(out int[] ids, out _);
+            if (names == null || ids == null) return false;
+            for (int i = 0; i < names.Length && i < ids.Length; i++)
+            {
+                if (ids[i] == bridge.ActiveEmote && !string.IsNullOrEmpty(names[i]) &&
+                    names[i].IndexOf(titleNeedle, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            return false;
+        }
+
         private List<FeatureItem> BuildEmotesItems()
         {
             var list = new List<FeatureItem>
@@ -4849,6 +5236,15 @@ namespace YellowBotMenu
                 new FeatureItem { Id = "em_stop", Title = "Stop Current Emote", Category = "ALL", Initial = "X", IsToggle = false, ActionLabel = () => "Stop", StatusText = () => bridge.ActiveEmote >= 0 ? $"Playing #{bridge.ActiveEmote}" : "Idle", OnPrimary = () => bridge.StopEmote(), CanFavorite = false },
                 new FeatureItem { Id = "em_freeze_pose", Title = "Freeze Emote Pose (Wax Statue)", Category = "ALL", Initial = "F", IsToggle = true, IsOn = () => bridge.BotEmoteFreeze, StatusText = () => bridge.BotEmoteFreeze ? "Frozen in current pose" : "Animate normally", OnPrimary = () => { bridge.BotEmoteFreeze = !bridge.BotEmoteFreeze; bridge.PushStateImmediate(); }, CanFavorite = true },
                 new FeatureItem { Id = "em_refresh", Title = "Refresh Emotes", Category = "ALL", Initial = "R", IsToggle = false, ActionLabel = () => "Sync", StatusText = () => bridge.GetTotalEmoteCount() > BotBridgeClient.DefaultEmotes.Length ? $"{bridge.GetTotalEmoteCount()} emotes synced" : (bridge.ConnectedClientCount > 0 ? "Syncing 400+ from BotEngine..." : "Link BotEngine for Colossal/Atlas"), OnPrimary = () => bridge.RefreshEmotes(), CanFavorite = false },
+                new FeatureItem { Id = "bot_event_travis_legged_em", Title = "Travis Scott Bot Event (Legged)", Category = "ALL", Initial = "T", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("TRAVIS SCOTT EVENT"), StatusText = () => "Full Astronomical anim + audio on Legged Bots (Mode 124/120)", OnPrimary = () => TriggerLeggedConcertEvent("TRAVIS SCOTT EVENT", "Travis Scott Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_juice_legged_em", Title = "Juice WRLD Bot Event (Legged)", Category = "ALL", Initial = "J", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("JUICE WRLD EVENT"), StatusText = () => "Full JW anim + Empty Out Your Pockets audio on Legged Bots", OnPrimary = () => TriggerLeggedConcertEvent("JUICE WRLD EVENT", "Juice WRLD Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_carti_legged_em", Title = "Playboi Carti Bot Event (Legged)", Category = "ALL", Initial = "C", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("PLAYBOI CARTI EVENT"), StatusText = () => "Rockstar Made live concert (193s) on Legged Bots", OnPrimary = () => TriggerLeggedConcertEvent("PLAYBOI CARTI EVENT", "Playboi Carti Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_remix_legged_em", Title = "Fortnite Remix Event (Snoop/Eminem/Ice)", Category = "ALL", Initial = "R", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("FORTNITE REMIX EVENT"), StatusText = () => "Chapter 2 Remix medley on Legged Bots", OnPrimary = () => TriggerLeggedConcertEvent("FORTNITE REMIX EVENT", "Fortnite Remix Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_miku_legged_em", Title = "Hatsune Miku Bot Event (Legged)", Category = "ALL", Initial = "M", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("HATSUNE MIKU EVENT"), StatusText = () => "Fortnite Festival Miku live medley on Legged Bots", OnPrimary = () => TriggerLeggedConcertEvent("HATSUNE MIKU EVENT", "Hatsune Miku Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_marshmello_legged_em", Title = "Marshmello Bot Event (Legged)", Category = "ALL", Initial = "M", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("MARSHMELLO EVENT"), StatusText = () => "Pleasant Park EDM concert (148s) on Legged Bots", OnPrimary = () => TriggerLeggedConcertEvent("MARSHMELLO EVENT", "Marshmello Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_ariana_legged_em", Title = "Ariana Grande Bot Event (Legged)", Category = "ALL", Initial = "A", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("ARIANA GRANDE EVENT"), StatusText = () => "Rift Tour concert medley on Legged Bots", OnPrimary = () => TriggerLeggedConcertEvent("ARIANA GRANDE EVENT", "Ariana Grande Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_weeknd_legged_em", Title = "The Weeknd Bot Event (Legged)", Category = "ALL", Initial = "W", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("THE WEEKND EVENT"), StatusText = () => "Festival Opening Night medley on Legged Bots", OnPrimary = () => TriggerLeggedConcertEvent("THE WEEKND EVENT", "The Weeknd Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_drake_legged_em", Title = "Drake Out of Time Event (Legged)", Category = "ALL", Initial = "D", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("DRAKE OUT OF TIME EVENT"), StatusText = () => "Full 3-act Out of Time live concert: God's Plan, Toosie Slide & Encore", OnPrimary = () => TriggerLeggedConcertEvent("DRAKE OUT OF TIME EVENT", "Drake Out of Time Event"), CanFavorite = true },
                 new FeatureItem { Id = "em_medley_play", Title = "Emote Medley: Play / Stop", Category = "Medley", Initial = "M", IsToggle = true, IsOn = () => bridge.EmoteMedleyPlaying, StatusText = () => bridge.GetMedleyStatusText(), OnPrimary = () => { if (bridge.EmoteMedleyPlaying) bridge.StopEmoteMedley(); else if (bridge.EmoteMedleyQueue.Count > 0) bridge.StartEmoteMedley(); else bridge.LoadStarterMedley(0); }, CanFavorite = false },
                 new FeatureItem { Id = "em_medley_next", Title = "Emote Medley: Next Track", Category = "Medley", Initial = "N", IsToggle = false, ActionLabel = () => "Next", StatusText = () => bridge.GetMedleyStatusText(), OnPrimary = () => bridge.NextEmoteMedley(), CanFavorite = false },
                 new FeatureItem { Id = "em_medley_add", Title = "Emote Medley: Add Emote", Category = "Medley", Initial = "+", IsToggle = false, ActionLabel = () => "Add", StatusText = () => $"{bridge.EmoteMedleyQueue.Count}/16 queued", DropdownFactory = () => new DropdownSpec { Title = "Add emote to medley", GetOptions = () => bridge.GetAllEmoteNamesSnapshot(out _, out _), GetSelectedIndex = () => 0, OnSelectIndex = idx => { bridge.GetAllEmoteNamesSnapshot(out int[] ids, out _); if (idx >= 0 && idx < ids.Length) { bridge.AddEmoteToMedley(ids[idx]); console?.ShowToast($"Added to medley ({bridge.EmoteMedleyQueue.Count})", 1.2f); } } }, CanFavorite = false },
@@ -4880,7 +5276,7 @@ namespace YellowBotMenu
                             BananaEmoteWheel.StopLocalSoloEmote();
                             bridge.StopEmote();
                         }
-                        else if (emoteIdx >= 0 && emoteIdx < 57 && bridge.LocalPlayerEmote && BananaEmoteWheel.TryStartBuiltInByCatalogIndex(emoteIdx, bridge, console))
+                        else if (emoteIdx >= 0 && emoteIdx < 57 && bridge.LocalPlayerEmote && !bridge.ShouldSuppressLocalPlayerEmote(emoteIdx) && BananaEmoteWheel.TryStartBuiltInByCatalogIndex(emoteIdx, bridge, console))
                         {
                             return;
                         }
@@ -6087,6 +6483,15 @@ namespace YellowBotMenu
                 new FeatureItem { Id = "adm_jw_grav", Title = "JW Event: Low Gravity", Category = "Events", Initial = "G", IsToggle = true, IsOn = () => console.JwLowGravity, StatusText = () => "Private/modded rooms only", OnPrimary = () => console.JwLowGravity = !console.JwLowGravity, CanFavorite = false },
                 new FeatureItem { Id = "adm_travis_toggle", Title = "Travis Scott Live Event", Category = "Events", Initial = "T", IsToggle = true, IsOn = () => console.IsTravisEventRunning, StatusText = () => BananaConsole.TravisVariantLabels[Mathf.Clamp(console.SelectedTravisVariantIndex, 0, BananaConsole.TravisVariantLabels.Length - 1)], OnPrimary = () => { if (console.IsTravisEventRunning) console.StopAllLiveEvents(); else console.StartTravisScottEvent(); }, DropdownFactory = () => new DropdownSpec { Title = "TRAVIS SCOTT VARIANT", GetOptions = () => BananaConsole.TravisVariantLabels, GetSelectedIndex = () => Mathf.Clamp(console.SelectedTravisVariantIndex, 0, BananaConsole.TravisVariantLabels.Length - 1), OnSelectIndex = idx => { console.SelectedTravisVariantIndex = idx; if (console.IsTravisEventRunning) console.StartTravisScottEvent(idx); } }, CanFavorite = false },
                 new FeatureItem { Id = "adm_travis_pick", Title = "Travis Scott Variant", Category = "Events", Initial = "V", IsToggle = false, ActionLabel = () => "Pick", StatusText = () => BananaConsole.TravisVariantLabels[Mathf.Clamp(console.SelectedTravisVariantIndex, 0, BananaConsole.TravisVariantLabels.Length - 1)], DropdownFactory = () => new DropdownSpec { Title = "TRAVIS SCOTT VARIANT", GetOptions = () => BananaConsole.TravisVariantLabels, GetSelectedIndex = () => Mathf.Clamp(console.SelectedTravisVariantIndex, 0, BananaConsole.TravisVariantLabels.Length - 1), OnSelectIndex = idx => { console.SelectedTravisVariantIndex = idx; console.StartTravisScottEvent(idx); } }, CanFavorite = false },
+                new FeatureItem { Id = "bot_event_travis_legged", Title = "Travis Scott Bot Event (Legged)", Category = "Events", Initial = "T", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("TRAVIS SCOTT EVENT"), StatusText = () => "Plays full Travis animation + audio on Legged Bots (server-sided)", OnPrimary = () => TriggerLeggedConcertEvent("TRAVIS SCOTT EVENT", "Travis Scott Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_juice_legged", Title = "Juice WRLD Bot Event (Legged)", Category = "Events", Initial = "J", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("JUICE WRLD EVENT"), StatusText = () => "Plays full Juice WRLD animation + audio on Legged Bots (server-sided)", OnPrimary = () => TriggerLeggedConcertEvent("JUICE WRLD EVENT", "Juice WRLD Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_carti_legged", Title = "Playboi Carti Bot Event (Legged)", Category = "Events", Initial = "C", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("PLAYBOI CARTI EVENT"), StatusText = () => "Rockstar Made concert (193s) anchored at your spot (server-sided)", OnPrimary = () => TriggerLeggedConcertEvent("PLAYBOI CARTI EVENT", "Playboi Carti Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_remix_legged", Title = "Fortnite Remix Event (Snoop/Eminem/Ice)", Category = "Events", Initial = "R", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("FORTNITE REMIX EVENT"), StatusText = () => "Snoop Dogg + Eminem + Ice Spice live medley (server-sided)", OnPrimary = () => TriggerLeggedConcertEvent("FORTNITE REMIX EVENT", "Fortnite Remix Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_miku_legged", Title = "Hatsune Miku Bot Event (Legged)", Category = "Events", Initial = "M", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("HATSUNE MIKU EVENT"), StatusText = () => "MikuLive + MikuMikuBeam + Miku + Vegetable Juice (server-sided)", OnPrimary = () => TriggerLeggedConcertEvent("HATSUNE MIKU EVENT", "Hatsune Miku Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_marshmello_legged", Title = "Marshmello Bot Event (Legged)", Category = "Events", Initial = "M", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("MARSHMELLO EVENT"), StatusText = () => "Marsh Walk + Lean On full EDM festival set (server-sided)", OnPrimary = () => TriggerLeggedConcertEvent("MARSHMELLO EVENT", "Marshmello Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_ariana_legged", Title = "Ariana Grande Bot Event (Legged)", Category = "Events", Initial = "A", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("ARIANA GRANDE EVENT"), StatusText = () => "Seven Rings + Cupid's Arrow Rift Tour medley (server-sided)", OnPrimary = () => TriggerLeggedConcertEvent("ARIANA GRANDE EVENT", "Ariana Grande Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_weeknd_legged", Title = "The Weeknd Bot Event (Legged)", Category = "Events", Initial = "W", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("THE WEEKND EVENT"), StatusText = () => "Blinding Lights + Popular Vibe Opening Night medley (server-sided)", OnPrimary = () => TriggerLeggedConcertEvent("THE WEEKND EVENT", "The Weeknd Event"), CanFavorite = true },
+                new FeatureItem { Id = "bot_event_drake_legged", Title = "Drake Out of Time Event (Legged)", Category = "Events", Initial = "D", IsToggle = true, IsOn = () => IsLeggedConcertEventActive("DRAKE OUT OF TIME EVENT"), StatusText = () => "Full 3-act Out of Time live concert: God's Plan, Toosie Slide & Encore (server-sided)", OnPrimary = () => TriggerLeggedConcertEvent("DRAKE OUT OF TIME EVENT", "Drake Out of Time Event"), CanFavorite = true },
                 new FeatureItem { Id = "adm_concert_toggle", Title = "Concert Stage Live Event", Category = "Events", Initial = "C", IsToggle = true, IsOn = () => console.IsConcertEventRunning, StatusText = () => $"Track: {BananaConsole.ConcertSongLabels[Mathf.Clamp(console.SelectedConcertSongIndex, 0, BananaConsole.ConcertSongLabels.Length - 1)]}", OnPrimary = () => { if (console.IsConcertEventRunning) console.StopAllLiveEvents(); else console.StartConcertEvent(); }, DropdownFactory = () => new DropdownSpec { Title = "CONCERT STAGE TRACK (24 SONGS)", GetOptions = () => BananaConsole.ConcertSongLabels, GetSelectedIndex = () => Mathf.Clamp(console.SelectedConcertSongIndex, 0, BananaConsole.ConcertSongLabels.Length - 1), OnSelectIndex = idx => console.SelectConcertSong(idx) }, CanFavorite = false },
                 new FeatureItem { Id = "adm_concert_song", Title = "Concert Song Picker", Category = "Events", Initial = "M", IsToggle = false, ActionLabel = () => "Pick", StatusText = () => BananaConsole.ConcertSongLabels[Mathf.Clamp(console.SelectedConcertSongIndex, 0, BananaConsole.ConcertSongLabels.Length - 1)], DropdownFactory = () => new DropdownSpec { Title = "Concert stage track", GetOptions = () => BananaConsole.ConcertSongLabels, GetSelectedIndex = () => Mathf.Clamp(console.SelectedConcertSongIndex, 0, BananaConsole.ConcertSongLabels.Length - 1), OnSelectIndex = idx => console.SelectConcertSong(idx) }, CanFavorite = false },
                 new FeatureItem { Id = "adm_repo_event", Title = "Spawn Repo Event", Category = "Events", Initial = "E", IsToggle = false, ActionLabel = () => "Run", StatusText = () => BananaConsole.RepoEventLabels[Mathf.Clamp(console.SelectedRepoEventIndex, 0, BananaConsole.RepoEventLabels.Length - 1)], OnPrimary = () => console.StartRepoLiveEvent(), DropdownFactory = () => new DropdownSpec { Title = "Live events", GetOptions = () => BananaConsole.RepoEventLabels, GetSelectedIndex = () => Mathf.Clamp(console.SelectedRepoEventIndex, 0, BananaConsole.RepoEventLabels.Length - 1), OnSelectIndex = idx => console.StartRepoLiveEvent(idx) }, CanFavorite = false },
@@ -6234,6 +6639,7 @@ namespace YellowBotMenu
                 try { console?.WriteToConfig(config); } catch (Exception ex) { Debug.LogError($"[YellowBotMenu] console.WriteToConfig failed: {ex}"); }
                 try { BananaLegsWalkSim.WriteToConfig(config); } catch (Exception ex) { Debug.LogError($"[YellowBotMenu] BananaLegsWalkSim.WriteToConfig failed: {ex}"); }
                 try { BananaKeybinds.WriteToConfig(config); } catch (Exception ex) { Debug.LogError($"[YellowBotMenu] BananaKeybinds.WriteToConfig failed: {ex}"); }
+                try { config.HideLocalHeadInFirstPerson = BananaPlayerModel.HideLocalHeadInFirstPerson; } catch { }
                 return config.Save(baseDir);
             }
             catch (Exception ex)
@@ -6269,8 +6675,8 @@ namespace YellowBotMenu
             }
             if (modeIdx == 93 && gun != null && gun.ActiveMode != GunMode.Off)
                 gun.ActiveMode = GunMode.Off;
-            bridge.ClearConflictingMovementForModeSwitch();
             bridge.Mode = modeIdx;
+            bridge.ClearConflictingMovementForModeSwitch();
             bridge.PushStateImmediate();
         }
 
@@ -6283,6 +6689,7 @@ namespace YellowBotMenu
             }
             var snap = undoStack.Pop();
             bridge.Mode = snap.Mode;
+            bridge.ClearConflictingMovementForModeSwitch();
             bridge.FormationControlMode = snap.ControlMode;
             bridge.ActiveEmote = snap.ActiveEmote;
             bridge.ColorMode = snap.ColorMode;

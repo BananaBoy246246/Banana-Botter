@@ -34,13 +34,21 @@ namespace YellowBotMenu
         internal static void LogInfo(string msg) { try { activeInstance?.Logger.LogInfo(msg); } catch { } }
         internal static void LogError(string msg) { try { activeInstance?.Logger.LogError(msg); } catch { } }
 
+        private static bool shutdownSaved;
+        private static float nextSubErrLogAt = -10f;
+        private static void LogSubError(string name, Exception ex)
+        {
+            if (Time.realtimeSinceStartup >= nextSubErrLogAt)
+            {
+                nextSubErrLogAt = Time.realtimeSinceStartup + 3f;
+                try { activeInstance?.Logger.LogError($"{name} failed: {ex}"); } catch { }
+            }
+        }
+
         public static void MarkConfigDirty()
         {
-            if (!configDirty)
-            {
-                configDirty = true;
-                configDirtySince = Time.realtimeSinceStartup;
-            }
+            configDirty = true;
+            configDirtySince = Time.realtimeSinceStartup;
         }
 
         public static bool SaveAllConfigNow() => activeInstance != null && activeInstance.SaveAllConfig();
@@ -67,7 +75,7 @@ namespace YellowBotMenu
             try { BananaConsole.BindBridge(bridge); } catch (Exception ex) { Logger.LogError($"BananaConsole.BindBridge failed: {ex}"); }
             try { gun = new YellowGunLib(config, bridge, console); } catch (Exception ex) { Logger.LogError($"YellowGunLib init failed: {ex}"); }
             try { menuUi = new FloatingMenuUI(baseDir, config, bridge, gun, console); } catch (Exception ex) { Logger.LogError($"FloatingMenuUI init failed: {ex}"); }
-            try { BananaNullAgentBridge.Bind(this, menuUi, bridge, console, config); } catch (Exception ex) { Logger.LogError($"BananaNullAgentBridge.Bind failed: {ex}"); }
+            try { AiLoggingGui.Bind(config, bridge, console); } catch (Exception ex) { Logger.LogError($"AiLoggingGui.Bind failed: {ex}"); }
             try
             {
                 if (bridge != null && menuUi != null)
@@ -77,8 +85,11 @@ namespace YellowBotMenu
             }
             catch (Exception ex) { Logger.LogError($"RegisterMenuRemoteHooks failed: {ex}"); }
             try { bridge?.StartHost(); } catch (Exception ex) { Logger.LogError($"bridge.StartHost failed: {ex}"); }
-            try { bridge?.OpenEngineGuiNow(); }
-            catch (Exception ex) { Logger.LogError($"AutoLaunchBotEngine failed: {ex}"); }
+            if (config == null || config.AutoLaunchBotEngine)
+            {
+                try { bridge?.OpenEngineGuiNow(); }
+                catch (Exception ex) { Logger.LogError($"AutoLaunchBotEngine failed: {ex}"); }
+            }
             try { lastSavedConfigSnapshot = CaptureConfigSnapshot(); } catch { }
             Logger.LogInfo($"{PluginName} v{PluginVersion} initialized (press INSERT for PC overlay, A+B+X+Y, F8, or RightShift for VR floating menu).");
         }
@@ -152,16 +163,18 @@ namespace YellowBotMenu
             }
             bool textInputActive = BananaKeybinds.IsCapturing || (menuUi != null && (menuUi.IsKeyboardOpen || menuUi.IsSearchFocused)) || BananaEmoteWheel.IsSearchFocused || (bridge != null && bridge.IsQuickRoomJoinTyping);
             bool pcMenuOpen = menuUi != null && menuUi.IsOpen && menuUi.IsPcMode;
-            try { BananaEmoteWheel.Tick(bridge, console, config, textInputActive, pcMenuOpen); } catch { }
+            try { BananaEmoteWheel.Tick(bridge, console, config, textInputActive, pcMenuOpen); } catch (Exception ex) { LogSubError("BananaEmoteWheel.Tick", ex); }
             bool wheelOpen = BananaEmoteWheel.IsOpen;
             bool isLegMode = bridge != null && (bridge.Mode == 120 || bridge.EngineMode == 120 || BananaLegsWalkSim.BotLegsModeRequested);
             bool hasBotLegs = BananaLegsWalkSim.BotLegsModeRequested || InProcessPhotonBot.IsJoined || (isLegMode && bridge != null && bridge.EngineJoinedCount > 0);
             int legBotActor = (isLegMode && bridge != null && !bridge.CopyMovement && !bridge.FreezeBots) ? bridge.GetLegBotActorNumber() : 0;
+            bool vrMenuOrWheelOpen = (menuUi != null && menuUi.IsOpen && (!menuUi.IsPcMode || menuUi.IsDropdownOpen || menuUi.IsSearchFocused)) || wheelOpen;
             BananaLegsWalkSim.ActiveBridge = bridge;
             BananaLegsWalkSim.ActiveConsole = console;
-            try { BananaLegsWalkSim.Tick(textInputActive || wheelOpen, hasBotLegs, legBotActor, pcMenuOpen || wheelOpen || textInputActive); } catch { }
-            try { InProcessPhotonBot.Tick(); } catch { }
-            try { gun?.Tick((menuUi != null && menuUi.IsOpen && menuUi.IsPointerOverMenu) || wheelOpen); } catch { }
+            try { BananaLegsWalkSim.Tick(textInputActive || wheelOpen, hasBotLegs, legBotActor, pcMenuOpen || wheelOpen || textInputActive, vrMenuOrWheelOpen); } catch (Exception ex) { LogSubError("BananaLegsWalkSim.Tick", ex); }
+            try { InProcessPhotonBot.Tick(); } catch (Exception ex) { LogSubError("InProcessPhotonBot.Tick", ex); }
+            try { AiLoggingGui.Tick(bridge, config, console); } catch (Exception ex) { LogSubError("AiLoggingGui.Tick", ex); }
+            try { gun?.Tick((menuUi != null && menuUi.IsOpen && menuUi.IsPointerOverMenu) || wheelOpen); } catch (Exception ex) { LogSubError("gun.Tick", ex); }
             bool gunActive = gun != null && gun.ActiveMode != GunMode.Off;
             if (bridge != null)
             {
@@ -170,15 +183,19 @@ namespace YellowBotMenu
                     (menuUi != null && menuUi.IsDraggingRight) || (gunActive && config != null && !config.SwapGunHand));
                 bridge.SuppressJoystickDrive = menuUi != null && menuUi.IsOpen && (!menuUi.IsPcMode || menuUi.IsDropdownOpen || menuUi.IsSearchFocused);
                 bridge.SuppressPcMouseDrive = (menuUi != null && menuUi.IsOpen && menuUi.IsPointerOverMenu) || gunActive || wheelOpen || BananaLegsWalkSim.WalkSimLegsEnabled;
-                try { bridge.Tick(); } catch { }
+                try { bridge.Tick(); } catch (Exception ex) { LogSubError("bridge.Tick", ex); }
             }
 
             float now = Time.realtimeSinceStartup;
-            if ((configDirty && now - configDirtySince >= 0.35f) || now >= nextConfigAutoCheckAt)
+            if (configDirty && now - configDirtySince >= 0.35f)
             {
                 configDirty = false;
-                nextConfigAutoCheckAt = now + 1.5f;
+                nextConfigAutoCheckAt = now + 2.5f;
                 AutoSaveConfigIfChanged();
+            }
+            else if (now >= nextConfigAutoCheckAt)
+            {
+                nextConfigAutoCheckAt = now + 5.0f;
             }
         }
 
@@ -190,7 +207,6 @@ namespace YellowBotMenu
             try { console?.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"console.WriteToConfig failed: {ex}"); }
             try { BananaLegsWalkSim.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"BananaLegsWalkSim.WriteToConfig failed: {ex}"); }
             try { BananaKeybinds.WriteToConfig(config); } catch (Exception ex) { Logger.LogError($"BananaKeybinds.WriteToConfig failed: {ex}"); }
-            try { config.NullAgentVoiceInput = BananaNullAgentBridge.VoiceInputEnabled; } catch (Exception ex) { Logger.LogError($"NullAgent write failed: {ex}"); }
             try { config.HideLocalHeadInFirstPerson = BananaPlayerModel.HideLocalHeadInFirstPerson; } catch (Exception ex) { Logger.LogError($"PlayerModel write failed: {ex}"); }
         }
 
@@ -228,14 +244,15 @@ namespace YellowBotMenu
 
         private void FixedUpdate()
         {
-            try { bridge?.FixedTick(); } catch { }
+            try { bridge?.FixedTick(); } catch (Exception ex) { LogSubError("bridge.FixedTick", ex); }
+            try { BananaLegsWalkSim.FixedTick(); } catch (Exception ex) { LogSubError("BananaLegsWalkSim.FixedTick", ex); }
         }
 
         private void LateUpdate()
         {
-            try { BananaEmoteWheel.LateTick(); } catch { }
-            try { BananaLegsWalkSim.LateTick(); } catch { }
-            try { InProcessPhotonBot.FlushLateUpdate(); } catch { }
+            try { BananaEmoteWheel.LateTick(); } catch (Exception ex) { LogSubError("BananaEmoteWheel.LateTick", ex); }
+            try { BananaLegsWalkSim.LateTick(); } catch (Exception ex) { LogSubError("BananaLegsWalkSim.LateTick", ex); }
+            try { InProcessPhotonBot.FlushLateUpdate(); } catch (Exception ex) { LogSubError("InProcessPhotonBot.FlushLateUpdate", ex); }
         }
 
         private bool SaveAllConfig()
@@ -279,21 +296,38 @@ namespace YellowBotMenu
 
         private void OnApplicationQuitting()
         {
-            SaveAllConfig();
+            if (!shutdownSaved || configDirty)
+            {
+                SaveAllConfig();
+                shutdownSaved = true;
+                configDirty = false;
+            }
         }
 
         private void OnApplicationQuit()
         {
-            SaveAllConfig();
-            try { BananaNullAgentBridge.Shutdown(); } catch { }
+            if (!shutdownSaved || configDirty)
+            {
+                SaveAllConfig();
+                shutdownSaved = true;
+                configDirty = false;
+            }
+            try { BananaEdgeStreamer.Shutdown(); } catch { }
+            try { AiLoggingGui.Dispose(); } catch { }
         }
 
         private void OnDestroy()
         {
             try { Application.quitting -= OnApplicationQuitting; } catch { }
             if (activeInstance == this) activeInstance = null;
-            SaveAllConfig();
-            try { BananaNullAgentBridge.Shutdown(); } catch { }
+            if (!shutdownSaved || configDirty)
+            {
+                SaveAllConfig();
+                shutdownSaved = true;
+                configDirty = false;
+            }
+            try { BananaEdgeStreamer.Shutdown(); } catch { }
+            try { AiLoggingGui.Dispose(); } catch { }
             try { InProcessPhotonBot.StopImmediate(); } catch { }
             try { BananaEmoteWheel.Dispose(); } catch { }
             try { BananaLegsWalkSim.Dispose(); } catch { }

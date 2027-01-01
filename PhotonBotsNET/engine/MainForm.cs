@@ -136,6 +136,7 @@ public sealed class MainForm : Form
         public float LegKneeBend;
         public bool HasLegKneeBend;
         public bool NemesisPuppetRide;
+        public bool PuppetWalkSim;
         public bool HasIkData;
         public Q4 IkBodyInitRot;
         public V3 IkLeftElbow;
@@ -159,6 +160,29 @@ public sealed class MainForm : Form
         public int SpiderSkitterSeq;
         public bool SpiderSkitterIsLeft;
         public bool SpiderSkitterIsFront;
+        public bool HasFbtLegs;
+        public V3 FbtHipPos;
+        public Q4 FbtHipRot = RigMath.Identity;
+        public V3 FbtLFootPos;
+        public V3 FbtLFootFwd = new(0f, 0f, 1f);
+        public V3 FbtLFootUp = new(0f, 1f, 0f);
+        public V3 FbtRFootPos;
+        public V3 FbtRFootFwd = new(0f, 0f, 1f);
+        public V3 FbtRFootUp = new(0f, 1f, 0f);
+        public bool FbtHasKnees;
+        public V3 FbtLKneePos;
+        public V3 FbtRKneePos;
+        public bool FbtHasShKneeDirs;
+        public V3 FbtShLeftElbowDir;
+        public V3 FbtShRightElbowDir;
+        public bool HasUpperPose;
+        public Q4 UpperHeadRot;
+        public V3 UpperLHandPos;
+        public Q4 UpperLHandRot;
+        public V3 UpperRHandPos;
+        public Q4 UpperRHandRot;
+        public bool HasUpperHandPos;
+        public int UpperHandPos;
     }
     private volatile FastLegPoseOverlay latestLegPose;
     private long legPoseSeqCounter;
@@ -542,6 +566,23 @@ public sealed class MainForm : Form
         BuildUi();
 
         Log.SetSink(AppendLog);
+        AiBotBrain.OnAiLogEvent += (kind, speaker, text, model, ms) =>
+        {
+            if (menuTcp == null) return;
+            try
+            {
+                SendMenuJson(JsonSerializer.Serialize(new
+                {
+                    t = "ai_event",
+                    kind,
+                    speaker,
+                    text,
+                    model,
+                    ms
+                }));
+            }
+            catch { }
+        };
 
         try { LoadConfigFromDisk(quiet: true); } catch (Exception ex) { Log.Write($"[startup] LoadConfigFromDisk: {ex.Message}"); }
         try { LoadDesktopPrefs(); } catch (Exception ex) { Log.Write($"[startup] LoadDesktopPrefs: {ex.Message}"); }
@@ -5610,6 +5651,8 @@ public sealed class MainForm : Form
             double lastLoopErrLog = -10.0;
             bool lastSentLocalEmoteActive = false;
             double nextLocalEmotePushAt = 0.0;
+            double nextAiStatusPushAt = 0.0;
+            string lastAppliedAiLocalModel = null;
             int localEmoteFallbackSeq = -1;
             double localEmoteFallbackStart = 0.0;
             var lastBotErrLog = new Dictionary<int, double>();
@@ -5644,12 +5687,45 @@ public sealed class MainForm : Form
                             AiBotBrain.TargetSpeakerName = tickState.targetName ?? "";
                             AiBotBrain.LocalPlayerActor = tickState.localActorNr;
                             AiBotBrain.RuntimeAllowedSpeakersCsv = tickState.aiAllowedSpeakers ?? "";
+                            AiBotBrain.LiveSpatialContext = tickState.aiSpatialContext ?? "";
+                            if (tickState.aiLocalModel != null && !string.Equals(tickState.aiLocalModel, lastAppliedAiLocalModel, StringComparison.OrdinalIgnoreCase))
+                            {
+                                lastAppliedAiLocalModel = tickState.aiLocalModel;
+                                if (tickState.aiLocalModel.Length > 0 || !string.IsNullOrEmpty(AiBotBrain.Config.LocalModelName))
+                                    AiBotBrain.SetPreferredLocalModel(tickState.aiLocalModel);
+                            }
+                        }
+                        if (menuTcp != null && Clock.Now >= nextAiStatusPushAt)
+                        {
+                            nextAiStatusPushAt = Clock.Now + 0.5;
+                            try
+                            {
+                                SendMenuJson(JsonSerializer.Serialize(new
+                                {
+                                    t = "ai_status",
+                                    on = wantAiOn,
+                                    thinking = AiBotBrain.IsThinking,
+                                    speaking = AiBotBrain.IsSpeaking,
+                                    model = AiBotBrain.ActiveLlmModel ?? "",
+                                    backend = AiBotBrain.ActiveLlmBackend ?? "",
+                                    ms = AiBotBrain.LastLlmLatencyMs,
+                                    warm = AiBotBrain.LlmWarmReady,
+                                    pulling = AiBotBrain.IsPullingModel,
+                                    pullText = AiBotBrain.PullStatusText ?? "",
+                                    lvl = MicPipeline.CurrentLevel,
+                                    lastSpeaker = AiBotBrain.LastSpeakerName ?? "",
+                                    lastHeard = AiBotBrain.LastHeardText ?? "",
+                                    lastReply = AiBotBrain.LastReplyText ?? "",
+                                    models = AiBotBrain.GetInstalledLocalModelsSnapshot()
+                                }));
+                            }
+                            catch { }
                         }
                         if (wantAiOn)
                             AiBotBrain.FlushTimedOutSpeakers();
 
                         // Stream synced upper-body Fortnite/Atlas/Colossal emote frames for Full-Body Player Emote (Me + Mode 120 My Legs)
-                        if (menuTcp != null && tickState != null && tickState.localPlayerEmote && tickState.emote >= 0)
+                        if (menuTcp != null && BotFormationCoordinator.ShouldStreamLocalPlayerEmote(tickState))
                         {
                             if (tickState.emoteSeq != localEmoteFallbackSeq)
                             {
@@ -5993,7 +6069,26 @@ public sealed class MainForm : Form
                             tagCoordinator.Update(bots, tickState, clockNow, dt);
                             bool bipedalPairSend = tickState != null && Bot.IsLockstepBipedalMode(tickState.mode) && !tickState.copyMovement && !tickState.freezeBots && clockNow >= nextMode124PairSendAt;
                             if (bipedalPairSend)
-                                nextMode124PairSendAt = clockNow + 0.032;
+                            {
+                                double pairInterval = 0.032;
+                                if (tickState.mode == 124 && joinedCount > 0)
+                                {
+                                    int roomP = Math.Max(2, joinedCount + 1);
+                                    for (int bi = 0; bi < activeCount; bi++)
+                                    {
+                                        if (bots[bi].Joined && bots[bi].CurrentRoom != null)
+                                        {
+                                            roomP = Math.Max(roomP, bots[bi].CurrentRoom.PlayerCount);
+                                            break;
+                                        }
+                                    }
+                                    int safeM124Hz = Math.Clamp(340 / (Math.Max(1, roomP - 1) * Math.Max(1, joinedCount)), 18, 45);
+                                    pairInterval = (roomP <= 4 && joinedCount <= 2)
+                                        ? 0.018
+                                        : (1.0 / safeM124Hz);
+                                }
+                                nextMode124PairSendAt = clockNow + pairInterval;
+                            }
                             for (int i = 0; i < activeCount; i++)
                             {
                                 BotFormationPose? fPose = null;
@@ -7217,6 +7312,8 @@ public sealed class MainForm : Form
             menuStream = null;
         }
         menuState = null;
+        latestLegPose = null;
+        hasCachedLegIk = false;
         lock (linkedMenuPresenceLock)
         {
             linkedMenuPresence = null;
@@ -7299,7 +7396,17 @@ public sealed class MainForm : Form
             st.legIkRightElbowDir = cachedLegIkRightElbow;
         }
         var lp = latestLegPose;
-        if (lp == null || (clockNow - lp.ReceivedAt) > 0.25) return;
+        if (lp == null || (clockNow - lp.ReceivedAt) > 0.25)
+        {
+            st.hasLiveVel = false;
+            st.hasLiveGroundY = false;
+            st.hasLiveBodyRot = false;
+            st.hasNativeHoldWeld = false;
+            st.hasSpiderSurface = false;
+            st.hasFbtLegs = false;
+            st.hasLiveHandPos = false;
+            return;
+        }
         st.poseValid = true;
         st.bodyPos = lp.Pos;
         st.pos = lp.Pos;
@@ -7326,6 +7433,7 @@ public sealed class MainForm : Form
         st.walkSimSlideDir = lp.WalkSimSlideDir;
         st.walkSimSlideLeftLead = lp.WalkSimSlideLeftLead;
         st.nemesisPuppetRide = lp.NemesisPuppetRide;
+        st.puppetWalkSim = lp.PuppetWalkSim;
         if (lp.HasLegTorsoGap) st.legTorsoGap = Math.Clamp(lp.LegTorsoGap, 0.24f, 0.52f);
         if (lp.HasLegKneeBend) st.legKneeBend = Math.Clamp(lp.LegKneeBend, 0.00f, 0.16f);
         SyncPuppetSplitAudio(st);
@@ -7366,6 +7474,46 @@ public sealed class MainForm : Form
         st.spiderSkitterSeq = lp.SpiderSkitterSeq;
         st.spiderSkitterIsLeft = lp.SpiderSkitterIsLeft;
         st.spiderSkitterIsFront = lp.SpiderSkitterIsFront;
+        st.hasFbtLegs = lp.HasFbtLegs;
+        if (lp.HasUpperPose)
+        {
+            st.poseValid = true;
+            st.headRot = lp.UpperHeadRot;
+            st.lHandPos = lp.UpperLHandPos;
+            st.lHandRot = lp.UpperLHandRot;
+            st.rHandPos = lp.UpperRHandPos;
+            st.rHandRot = lp.UpperRHandRot;
+            if (lp.HasUpperHandPos)
+            {
+                st.hasLiveHandPos = true;
+                st.liveHandPos = lp.UpperHandPos;
+            }
+            else
+            {
+                st.hasLiveHandPos = false;
+            }
+        }
+        else
+        {
+            st.hasLiveHandPos = false;
+        }
+        if (lp.HasFbtLegs)
+        {
+            st.fbtHipPos = lp.FbtHipPos;
+            st.fbtHipRot = lp.FbtHipRot;
+            st.fbtLFootPos = lp.FbtLFootPos;
+            st.fbtLFootFwd = lp.FbtLFootFwd;
+            st.fbtLFootUp = lp.FbtLFootUp;
+            st.fbtRFootPos = lp.FbtRFootPos;
+            st.fbtRFootFwd = lp.FbtRFootFwd;
+            st.fbtRFootUp = lp.FbtRFootUp;
+            st.fbtHasKnees = lp.FbtHasKnees;
+            st.fbtLKneePos = lp.FbtLKneePos;
+            st.fbtRKneePos = lp.FbtRKneePos;
+            st.fbtHasShKneeDirs = lp.FbtHasShKneeDirs;
+            st.fbtShLeftElbowDir = lp.FbtShLeftElbowDir;
+            st.fbtShRightElbowDir = lp.FbtShRightElbowDir;
+        }
     }
 
     private void SyncPuppetSplitAudio(BotState st)
@@ -7418,10 +7566,15 @@ public sealed class MainForm : Form
                     double newestSend = 0.0;
                     for (int i = 0; i < joinedBots.Count; i++)
                         if (joinedBots[i].LastBodySentAt > newestSend) newestSend = joinedBots[i].LastBodySentAt;
-                    if (now - newestSend < 0.032) return;
-                    float flushDt = (float)Math.Clamp(lastLegFlushAt > 0.0 ? (now - lastLegFlushAt) : 0.032, 0.004, 0.05);
+                    int roomP = joinedBots[0].CurrentRoom != null ? Math.Max(2, (int)joinedBots[0].CurrentRoom.PlayerCount) : Math.Max(2, joinedBots.Count + 1);
+                    int safeM124Hz = Math.Clamp(340 / (Math.Max(1, roomP - 1) * Math.Max(1, joinedBots.Count)), 18, 45);
+                    double pairInterval = (roomP <= 4 && joinedBots.Count <= 2)
+                        ? 0.018
+                        : (1.0 / safeM124Hz);
+                    if (now - newestSend < pairInterval) return;
+                    float flushDt = (float)Math.Clamp(lastLegFlushAt > 0.0 ? (now - lastLegFlushAt) : pairInterval, 0.004, 0.05);
                     lastLegFlushAt = now;
-                    nextMode124PairSendAt = now + 0.032;
+                    nextMode124PairSendAt = now + pairInterval;
                     formationCoordinator.Update(bots, st, st.bodyPos, st.forward, now, flushDt);
                     int jCount = joinedBots.Count;
                     for (int i = 0; i < jCount; i++)
@@ -7642,6 +7795,7 @@ public sealed class MainForm : Form
                     LegKneeBend = GetF(root, "kb"),
                     HasLegKneeBend = root.TryGetProperty("kb", out _),
                     NemesisPuppetRide = GetB(root, "pr"),
+                    PuppetWalkSim = GetB(root, "pws"),
                     HasIkData = hik,
                     IkBodyInitRot = hik ? RigMath.Normalize(new Q4 { x = bix, y = biy, z = biz, w = biw }) : RigMath.Identity,
                     IkLeftElbow = new V3(GetF(root, "elx"), GetF(root, "ely"), GetF(root, "elz")),
@@ -7670,6 +7824,41 @@ public sealed class MainForm : Form
                 lp.SpiderSkitterSeq = GetI(root, "sk");
                 lp.SpiderSkitterIsLeft = GetB(root, "skl");
                 lp.SpiderSkitterIsFront = GetB(root, "skf");
+                if (GetB(root, "fbt"))
+                {
+                    lp.HasFbtLegs = true;
+                    lp.FbtHipPos = new V3(GetF(root, "fhpx"), GetF(root, "fhpy"), GetF(root, "fhpz"));
+                    lp.FbtHipRot = RigMath.Normalize(new Q4 { x = GetF(root, "fhrx"), y = GetF(root, "fhry"), z = GetF(root, "fhrz"), w = GetF(root, "fhrw") });
+                    lp.FbtLFootPos = new V3(GetF(root, "flpx"), GetF(root, "flpy"), GetF(root, "flpz"));
+                    lp.FbtLFootFwd = new V3(GetF(root, "flfx"), GetF(root, "flfy"), GetF(root, "flfz"));
+                    lp.FbtLFootUp = new V3(GetF(root, "flux"), GetF(root, "fluy"), GetF(root, "fluz"));
+                    lp.FbtRFootPos = new V3(GetF(root, "frpx"), GetF(root, "frpy"), GetF(root, "frpz"));
+                    lp.FbtRFootFwd = new V3(GetF(root, "frfx"), GetF(root, "frfy"), GetF(root, "frfz"));
+                    lp.FbtRFootUp = new V3(GetF(root, "frux"), GetF(root, "fruy"), GetF(root, "fruz"));
+                    if (GetB(root, "fhk"))
+                    {
+                        lp.FbtHasKnees = true;
+                        lp.FbtLKneePos = new V3(GetF(root, "flkx"), GetF(root, "flky"), GetF(root, "flkz"));
+                        lp.FbtRKneePos = new V3(GetF(root, "frkx"), GetF(root, "frky"), GetF(root, "frkz"));
+                    }
+                    if (GetB(root, "fhs"))
+                    {
+                        lp.FbtHasShKneeDirs = true;
+                        lp.FbtShLeftElbowDir = new V3(GetF(root, "fslx"), GetF(root, "fsly"), GetF(root, "fslz"));
+                        lp.FbtShRightElbowDir = new V3(GetF(root, "fsrx"), GetF(root, "fsry"), GetF(root, "fsrz"));
+                    }
+                }
+                if (GetI(root, "up") != 0)
+                {
+                    lp.HasUpperPose = true;
+                    lp.UpperHeadRot = RigMath.Normalize(new Q4 { x = GetF(root, "uhx"), y = GetF(root, "uhy"), z = GetF(root, "uhz"), w = GetF(root, "uhw") });
+                    lp.UpperLHandPos = new V3(GetF(root, "ulpx"), GetF(root, "ulpy"), GetF(root, "ulpz"));
+                    lp.UpperLHandRot = RigMath.Normalize(new Q4 { x = GetF(root, "ulrx"), y = GetF(root, "ulry"), z = GetF(root, "ulrz"), w = GetF(root, "ulrw") });
+                    lp.UpperRHandPos = new V3(GetF(root, "urpx"), GetF(root, "urpy"), GetF(root, "urpz"));
+                    lp.UpperRHandRot = RigMath.Normalize(new Q4 { x = GetF(root, "urrx"), y = GetF(root, "urry"), z = GetF(root, "urrz"), w = GetF(root, "urrw") });
+                    lp.HasUpperHandPos = root.TryGetProperty("uhp", out _);
+                    lp.UpperHandPos = lp.HasUpperHandPos ? GetI(root, "uhp") : 0;
+                }
                 latestLegPose = lp;
                 if (!lastLoggedLegPoseActive)
                 {
@@ -7681,7 +7870,7 @@ public sealed class MainForm : Form
                     lastLegSyncReceivedAt = lp.ReceivedAt;
                     FlushLegBotImmediate(lp.ReceivedAt, isSyncTick: true);
                 }
-                else if ((lp.ReceivedAt - lastLegSyncReceivedAt) > 0.30)
+                else if (lp.HasUpperPose || lp.HasFbtLegs || (menuState != null && menuState.mode == 124) || (lp.ReceivedAt - lastLegSyncReceivedAt) > 0.30)
                 {
                     FlushLegBotImmediate(lp.ReceivedAt, isSyncTick: false);
                 }
@@ -7691,6 +7880,8 @@ public sealed class MainForm : Form
                 var st = dEl.Deserialize<BotState>(MenuStateJsonOptions);
                 if (st != null && st.emoteSeq != lastMenuEmoteSeq && st.emote >= 0)
                     EmoteSyncClock.BeginSync(st.emoteSeq, st.emote);
+                if (st != null)
+                    ApplyFastLegPoseOverlay(st, Clock.Now);
                 menuState = st;
                 if (st != null)
                 {
@@ -7940,6 +8131,29 @@ public sealed class MainForm : Form
                     AiBotBrain.AskQuestionAsync(q, "MenuUser", 0);
                 }
             }
+            else if (t == "ai_set_model")
+            {
+                string mdl = root.TryGetProperty("model", out var mEl) && mEl.ValueKind == JsonValueKind.String ? mEl.GetString() : "";
+                AiBotBrain.SetPreferredLocalModel(mdl);
+                AppendLog($"[menu] AI local model set to: {(string.IsNullOrWhiteSpace(mdl) ? "Auto Fastest" : mdl)}");
+            }
+            else if (t == "ai_pull_model")
+            {
+                string mdl = root.TryGetProperty("model", out var mEl) && mEl.ValueKind == JsonValueKind.String ? mEl.GetString() : "qwen2.5:0.5b";
+                AppendLog($"[menu] AI pulling fast local model: {mdl}");
+                _ = AiBotBrain.PullLocalModelAsync(mdl);
+            }
+            else if (t == "ai_warmup")
+            {
+                _ = AiBotBrain.EnsureLocalOllamaReadyAsync(warmup: true);
+            }
+            else if (t == "ai_set_wake")
+            {
+                string wk = root.TryGetProperty("wake", out var wkEl) && wkEl.ValueKind == JsonValueKind.String ? wkEl.GetString() : "";
+                AiBotBrain.Config.WakeWord = (wk ?? "").Trim();
+                AiBotBrain.SaveConfig();
+                AppendLog($"[menu] AI wake word set to: {(string.IsNullOrEmpty(AiBotBrain.Config.WakeWord) ? "(Direct / none)" : AiBotBrain.Config.WakeWord)}");
+            }
             else if (t == "tts_speak")
             {
                 string text = root.TryGetProperty("text", out var txEl) && txEl.ValueKind == JsonValueKind.String ? txEl.GetString() : "";
@@ -7994,6 +8208,8 @@ public sealed class MainForm : Form
             {
                 AppendLog("[menu] disconnect bots requested from in-game menu.");
                 menuState = null;
+        latestLegPose = null;
+        hasCachedLegIk = false;
                 lastMenuRoom = null;
                 lastMenuDesired = -1;
                 if (IsHandleCreated && !IsDisposed)

@@ -33,7 +33,7 @@ public struct BotFormationPose
 /// Coordinates multi-bot articulated creatures, vehicles, and flying constructs (modes 14..29),
 /// densely re-indexing active eligible bots and supporting both VR joystick control and target following/circling.
 /// </summary>
-public sealed class BotFormationCoordinator
+public sealed partial class BotFormationCoordinator
 {
     public const int HandClosedRight = 999;
     public const int HandClosedLeft = 999_000;
@@ -521,7 +521,8 @@ public sealed class BotFormationCoordinator
         (mode >= 78 && mode <= 93) ||
         mode == 120 ||
         mode == 123 ||
-        mode == 124;
+        mode == 124 ||
+        (mode >= 125 && mode <= 137);
 
     public void Reset()
     {
@@ -564,6 +565,7 @@ public sealed class BotFormationCoordinator
         lastUpdateClock = double.NaN;
         rootPitch = 0f;
         rootRoll = 0f;
+        ResetCombatRagdollState();
     }
 
     public bool TryGetPose(int slot, out BotFormationPose pose) => slotPoses.TryGetValue(slot, out pose);
@@ -618,6 +620,7 @@ public sealed class BotFormationCoordinator
             userLegsSmoothedYaw = 0f;
             userLegsVel = default;
             userLegsStepPhase = 0f;
+            ResetCombatRagdollState();
             userLegsAmp = 0f;
             userLegsAirBlend = 0f;
             userLegsDancePhase = 0f;
@@ -883,6 +886,47 @@ public sealed class BotFormationCoordinator
                 break;
             case 124:
                 UpdateLeggedPuppetPair(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                if (s.puppetMech) ApplyPuppetSixBotMechAddition(s, active, surfaceY, EffectiveRigScale(s), now, stepDt);
+                if (s.leggedPunchable) ApplyOptionalPuppetPunchRagdoll(s, active, surfaceY, EffectiveRigScale(s), now, stepDt);
+                break;
+            case 125:
+                UpdateLeggedPunchableRagdoll(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 126:
+                UpdateLeggedPunchBeatdown(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 127:
+                UpdateBotCannon(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 128:
+                UpdateBotGatlingGun(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 129:
+                UpdateBotFling(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 130:
+                UpdateTallSpider(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 131:
+                UpdateFullbox(s, active, anchorPos, anchorFwd, surfaceY, now);
+                break;
+            case 132:
+                UpdateMonkeyGun(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 133:
+                UpdateEagle(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 134:
+                UpdateOrbitWave(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
+                break;
+            case 135:
+                UpdateLineUp(s, active, anchorPos, anchorFwd, surfaceY, now);
+                break;
+            case 136:
+                UpdateCircle(s, active, anchorPos, anchorFwd, surfaceY, now);
+                break;
+            case 137:
+                UpdateSixBotLeggedMech(s, active, anchorPos, anchorFwd, surfaceY, now, stepDt);
                 break;
         }
 
@@ -8025,6 +8069,7 @@ public sealed class BotFormationCoordinator
             userLegsSmoothedYaw = targetYaw;
             userLegsVel = default;
             userLegsStepPhase = 0f;
+            ResetCombatRagdollState();
             userLegsAmp = 0f;
             userLegsAirBlend = 0f;
             userLegsDancePhase = 0f;

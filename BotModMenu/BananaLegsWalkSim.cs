@@ -9,6 +9,7 @@ using Photon.Realtime;
 using Unity.Jobs;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.Rendering;
 using UnityEngine.XR;
 using Valve.VR;
 
@@ -347,7 +348,10 @@ namespace YellowBotMenu
 
         private static void UpdatePuppetFirstPersonHeadHide()
         {
-            if (!IsPuppetRideActive || !XRSettings.isDeviceActive)
+            bool shouldHideHead =
+                (IsPuppetRideActive && XRSettings.isDeviceActive) ||
+                (!XRSettings.isDeviceActive && walkSimFirstPerson && IsPuppetCameraContext);
+            if (!shouldHideHead)
             {
                 if (hiddenPuppetHeadMesh != null || hiddenPuppetHeadLayers.Count > 0)
                     RestorePuppetFirstPersonHeadHide();
@@ -363,9 +367,11 @@ namespace YellowBotMenu
                         RestorePuppetFirstPersonHeadHide();
                     return;
                 }
-                int fpHideLayer = (VRRig.LocalRig != null && VRRig.LocalRig.headMesh != null)
-                    ? VRRig.LocalRig.headMesh.layer
-                    : -1;
+                int fpHideLayer = -1;
+                if (!XRSettings.isDeviceActive)
+                    fpHideLayer = LayerMask.NameToLayer("MirrorOnly");
+                if (fpHideLayer < 0 && VRRig.LocalRig != null && VRRig.LocalRig.headMesh != null)
+                    fpHideLayer = VRRig.LocalRig.headMesh.layer;
                 if (fpHideLayer < 0) return;
 
                 if (hiddenPuppetHeadMesh != mesh)
@@ -515,6 +521,8 @@ namespace YellowBotMenu
                 ActiveBridge.FormationControlMode = 0;
                 ActiveBridge.Mode = 124;
                 ActiveBridge.NemesisPuppetRide = true;
+                if (walkSimFirstPerson)
+                    SetFirstPersonView(false);
                 ActiveBridge.PushStateImmediate();
                 toastTarget?.ShowToast("2-Bot Puppet Active (Mic->Top, Emotes->Legs, Real Me Muted) — RShift+> for Main", 2.4f);
             }
@@ -1682,17 +1690,27 @@ namespace YellowBotMenu
         private static float fpSavedFov = 60f;
         private static float fpSavedNearClip = 0.03f;
         private static int fpSavedCullingMask;
+        private static bool fpCamSavedDepthValid;
+        private static float fpSavedDepth;
         private static readonly List<KeyValuePair<Behaviour, bool>> fpDisabledBehaviours = new List<KeyValuePair<Behaviour, bool>>();
         private static int lastFirstPersonToggleFrame = -1;
         public static bool IsFirstPerson => walkSimFirstPerson;
 
-        // Puppet Ride 3rd-person camera tracking state (separate from V 1st-person toggle)
+        // Puppet Ride / WalkSim / Mech 3rd-person camera tracking state (separate from V 1st-person toggle)
         private static Camera puppetTpCamera;
         private static bool puppetCamSaved;
+        private static bool puppetCamSavedDepthValid;
+        private static float puppetCamSavedDepth;
         private static readonly List<KeyValuePair<Behaviour, bool>> puppetDisabledBehaviours = new List<KeyValuePair<Behaviour, bool>>();
         private static VRRig cachedPuppetTopRig;
         private static int cachedPuppetTopActor;
         private static float nextPuppetRigScanAt = -10f;
+
+        private static bool IsPuppetCameraContext =>
+            ActiveBridge != null && ActiveBridge.Mode == 124 && !ActiveBridge.CopyMovement && !ActiveBridge.FreezeBots &&
+            (IsPuppetRideActive || IsPuppetWalkSimActive || ActiveBridge.PuppetMechMode);
+
+        public static bool IsPuppetCameraActive => !XRSettings.isDeviceActive && IsPuppetCameraContext && !walkSimFirstPerson;
 
         // Post-emote head rotation reset state (non-VR PC does not overwrite head rigTarget in VRMap.MapMine)
         private static bool hasDefaultLocalHeadRot;
@@ -2054,6 +2072,7 @@ namespace YellowBotMenu
             {
                 preCullHooked = true;
                 try { Camera.onPreCull += OnCameraPreCull; } catch { }
+                try { RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering; } catch { }
             }
             if (patched) return;
             patched = true;
@@ -2070,12 +2089,32 @@ namespace YellowBotMenu
             catch (Exception ex) { UnityEngine.Debug.LogError($"[BananaLegsWalkSim] Patch LegsWriteSyncPatch failed: {ex}"); }
         }
 
+        private static void OnBeginCameraRendering(ScriptableRenderContext ctx, Camera cam)
+        {
+            OnCameraPreCull(cam);
+        }
+
         private static void OnCameraPreCull(Camera cam)
         {
+            if (XRSettings.isDeviceActive) return;
             if (walkSimFirstPerson)
                 UpdateFirstPersonCameraTransform();
-            else if (IsPuppetRideActive)
+            else if (IsPuppetCameraContext)
                 UpdatePuppetThirdPersonCamera();
+            else if (puppetCamSaved)
+                RestorePuppetThirdPersonCamera();
+        }
+
+        private static void LateUpdateCamera()
+        {
+            UpdatePuppetFirstPersonHeadHide();
+            if (XRSettings.isDeviceActive) return;
+            if (walkSimFirstPerson)
+                UpdateFirstPersonCameraTransform();
+            else if (IsPuppetCameraContext)
+                UpdatePuppetThirdPersonCamera();
+            else if (puppetCamSaved)
+                RestorePuppetThirdPersonCamera();
         }
 
         public static void SetLegsNotArms(bool enable)
@@ -2280,6 +2319,7 @@ namespace YellowBotMenu
             {
                 preCullHooked = false;
                 try { Camera.onPreCull -= OnCameraPreCull; } catch { }
+                try { RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering; } catch { }
             }
             ResetWalkSimPose();
             ClearLocalEmoteFrame();
@@ -2467,6 +2507,8 @@ namespace YellowBotMenu
             catch { }
         }
 
+        public static void SetFirstPersonViewPublic(bool enable) => SetFirstPersonView(enable);
+
         private static void SetFirstPersonView(bool enable)
         {
             walkSimFirstPerson = enable;
@@ -2506,24 +2548,17 @@ namespace YellowBotMenu
                         fpSavedFov = tpCam.fieldOfView;
                         fpSavedNearClip = tpCam.nearClipPlane;
                         fpSavedCullingMask = tpCam.cullingMask;
+                        fpSavedDepth = tpCam.depth;
+                        fpCamSavedDepthValid = true;
                         fpCameraSaved = true;
 
-                        Behaviour[] behaviours = gt.thirdPersonCamera.GetComponentsInChildren<Behaviour>(true);
-                        for (int i = 0; i < behaviours.Length; i++)
-                        {
-                            Behaviour b = behaviours[i];
-                            if (b == null) continue;
-                            string tName = b.GetType().Name;
-                            if (tName.IndexOf("Cinemachine", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                tName.IndexOf("GorillaCameraFollow", StringComparison.OrdinalIgnoreCase) >= 0)
-                            {
-                                fpDisabledBehaviours.Add(new KeyValuePair<Behaviour, bool>(b, b.enabled));
-                                b.enabled = false;
-                            }
-                        }
+                        DisableFollowBehavioursOn(gt.thirdPersonCamera, fpDisabledBehaviours);
                     }
 
                     tpCam.enabled = true;
+                    Camera mainCam = gt.mainCamera != null ? gt.mainCamera.GetComponent<Camera>() : Camera.main;
+                    float mainDepth = mainCam != null ? mainCam.depth : 0f;
+                    tpCam.depth = Mathf.Max(fpSavedDepth, mainDepth + 2f);
                     tpCam.fieldOfView = 90f;
                     tpCam.nearClipPlane = 0.08f;
                     int mirrorLayer = LayerMask.NameToLayer("MirrorOnly");
@@ -2538,7 +2573,9 @@ namespace YellowBotMenu
                         fpCamera.fieldOfView = fpSavedFov;
                         fpCamera.nearClipPlane = fpSavedNearClip;
                         fpCamera.cullingMask = fpSavedCullingMask;
+                        if (fpCamSavedDepthValid) fpCamera.depth = fpSavedDepth;
                     }
+                    fpCamSavedDepthValid = false;
                     for (int i = 0; i < fpDisabledBehaviours.Count; i++)
                     {
                         var kv = fpDisabledBehaviours[i];
@@ -2547,9 +2584,48 @@ namespace YellowBotMenu
                     fpDisabledBehaviours.Clear();
                     fpCameraSaved = false;
                     fpCamera = null;
+                    if (!XRSettings.isDeviceActive && IsPuppetCameraContext)
+                        UpdatePuppetThirdPersonCamera();
                 }
             }
             catch { }
+        }
+
+        private static void DisableFollowBehavioursOn(GameObject targetGo, List<KeyValuePair<Behaviour, bool>> store)
+        {
+            if (targetGo == null) return;
+            var seen = new HashSet<Behaviour>();
+            for (int i = 0; i < store.Count; i++)
+                if (store[i].Key != null) seen.Add(store[i].Key);
+
+            Behaviour[] childBehaviours = targetGo.GetComponentsInChildren<Behaviour>(true);
+            for (int i = 0; i < childBehaviours.Length; i++)
+            {
+                Behaviour b = childBehaviours[i];
+                if (b == null || b is Camera || seen.Contains(b)) continue;
+                string tName = b.GetType().Name;
+                if (tName.IndexOf("Cinemachine", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    tName.IndexOf("GorillaCameraFollow", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    seen.Add(b);
+                    store.Add(new KeyValuePair<Behaviour, bool>(b, b.enabled));
+                    b.enabled = false;
+                }
+            }
+            Behaviour[] parentBehaviours = targetGo.GetComponentsInParent<Behaviour>(true);
+            for (int i = 0; i < parentBehaviours.Length; i++)
+            {
+                Behaviour b = parentBehaviours[i];
+                if (b == null || b is Camera || seen.Contains(b)) continue;
+                string tName = b.GetType().Name;
+                if (tName.IndexOf("Cinemachine", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    tName.IndexOf("GorillaCameraFollow", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    seen.Add(b);
+                    store.Add(new KeyValuePair<Behaviour, bool>(b, b.enabled));
+                    b.enabled = false;
+                }
+            }
         }
 
         private static void RestorePuppetThirdPersonCamera()
@@ -2557,6 +2633,8 @@ namespace YellowBotMenu
             if (!puppetCamSaved) return;
             try
             {
+                if (puppetTpCamera != null && puppetCamSavedDepthValid)
+                    puppetTpCamera.depth = puppetCamSavedDepth;
                 for (int i = 0; i < puppetDisabledBehaviours.Count; i++)
                 {
                     var kv = puppetDisabledBehaviours[i];
@@ -2565,13 +2643,14 @@ namespace YellowBotMenu
             }
             catch { }
             puppetDisabledBehaviours.Clear();
+            puppetCamSavedDepthValid = false;
             puppetCamSaved = false;
             puppetTpCamera = null;
         }
 
         private static VRRig ResolvePuppetTopBotRig()
         {
-            int actor = ActiveBridge != null ? ActiveBridge.GetBotActorNumberForSlot(0) : 0;
+            int actor = ActiveBridge != null ? ActiveBridge.GetFirstActiveBotActorNumber() : 0;
             if (actor <= 0)
             {
                 cachedPuppetTopRig = null;
@@ -2621,9 +2700,35 @@ namespace YellowBotMenu
             return null;
         }
 
+        private static bool TryGetTopBotEyePose(float scale, Vector3 lookFwd, out Vector3 eyePos)
+        {
+            eyePos = Vector3.zero;
+            Vector3 fwd = lookFwd.sqrMagnitude > 0.0001f ? lookFwd.normalized : Vector3.forward;
+            VRRig puppetRig = ResolvePuppetTopBotRig();
+            if (puppetRig != null)
+            {
+                Transform headTf = (puppetRig.head != null && puppetRig.head.rigTarget != null)
+                    ? puppetRig.head.rigTarget
+                    : (puppetRig.headMesh != null ? puppetRig.headMesh.transform : null);
+                if (headTf != null)
+                    eyePos = headTf.position + Vector3.up * (0.04f * scale) + fwd * (0.08f * scale);
+                else
+                    eyePos = puppetRig.transform.position + Vector3.up * (0.28f * scale) + fwd * (0.12f * scale);
+                return true;
+            }
+            if (IsPuppetCameraContext)
+            {
+                Vector3 anchor = IsPuppetWalkSimActive ? puppetWsPos : GetPuppetPilotPosition();
+                float eyeUp = (ActiveBridge != null && ActiveBridge.PuppetMechMode ? 0.56f : 0.24f) * scale;
+                eyePos = anchor + Vector3.up * eyeUp + fwd * (0.10f * scale);
+                return true;
+            }
+            return false;
+        }
+
         private static void UpdatePuppetThirdPersonCamera()
         {
-            if (!IsPuppetRideActive || walkSimFirstPerson)
+            if (XRSettings.isDeviceActive || !IsPuppetCameraContext || walkSimFirstPerson)
             {
                 RestorePuppetThirdPersonCamera();
                 return;
@@ -2638,56 +2743,57 @@ namespace YellowBotMenu
                     ? puppetTpCamera
                     : gt.thirdPersonCamera.GetComponentInChildren<Camera>(true);
                 if (tpCam == null) return;
+                tpCam.enabled = true;
 
                 if (!puppetCamSaved || puppetTpCamera != tpCam)
                 {
                     RestorePuppetThirdPersonCamera();
                     puppetTpCamera = tpCam;
+                    puppetCamSavedDepth = tpCam.depth;
+                    puppetCamSavedDepthValid = true;
                     puppetCamSaved = true;
-                    Behaviour[] behaviours = gt.thirdPersonCamera.GetComponentsInChildren<Behaviour>(true);
-                    for (int i = 0; i < behaviours.Length; i++)
-                    {
-                        Behaviour b = behaviours[i];
-                        if (b == null) continue;
-                        string tName = b.GetType().Name;
-                        if (tName.IndexOf("Cinemachine", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            tName.IndexOf("GorillaCameraFollow", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            puppetDisabledBehaviours.Add(new KeyValuePair<Behaviour, bool>(b, b.enabled));
-                            b.enabled = false;
-                        }
-                    }
+                    DisableFollowBehavioursOn(gt.thirdPersonCamera, puppetDisabledBehaviours);
                 }
                 for (int i = 0; i < puppetDisabledBehaviours.Count; i++)
                 {
                     var b = puppetDisabledBehaviours[i].Key;
                     if (b != null && b.enabled) b.enabled = false;
                 }
+                Camera mainCam = gt.mainCamera != null ? gt.mainCamera.GetComponent<Camera>() : Camera.main;
+                float mainDepth = mainCam != null ? mainCam.depth : 0f;
+                tpCam.depth = Mathf.Max(puppetCamSavedDepth, mainDepth + 2f);
 
                 var player = GTPlayer.Instance;
                 float scale = player != null ? Mathf.Max(0.25f, player.scale) : 1f;
                 VRRig puppetRig = ResolvePuppetTopBotRig();
-                Vector3 anchor = puppetRig != null ? puppetRig.transform.position : GetPuppetPilotPosition();
-                Vector3 target = anchor + Vector3.up * (0.28f * scale);
+                Vector3 anchor = puppetRig != null
+                    ? puppetRig.transform.position
+                    : (IsPuppetWalkSimActive ? puppetWsPos : GetPuppetPilotPosition());
+                bool mechCam = ActiveBridge != null && ActiveBridge.PuppetMechMode;
+                Vector3 target = mechCam
+                    ? (anchor - Vector3.up * (0.22f * scale))
+                    : (anchor + Vector3.up * (0.18f * scale));
                 if (hasWalkSimGroundY)
-                    target.y = Mathf.Max(target.y, lastWalkSimGroundY + 0.62f * scale);
+                    target.y = Mathf.Max(target.y, lastWalkSimGroundY + (mechCam ? 0.85f : 0.62f) * scale);
 
                 Transform lookParent = GetLookParent();
-                Vector3 lookFwd = lookParent != null
-                    ? lookParent.forward
-                    : GetWalkSimForward(VRRig.LocalRig);
+                Vector3 lookFwd = IsPuppetWalkSimActive
+                    ? (Quaternion.Euler(puppetWsPitch, puppetWsYaw, 0f) * Vector3.forward)
+                    : (lookParent != null ? lookParent.forward : GetWalkSimForward(VRRig.LocalRig));
                 if (lookFwd.sqrMagnitude < 0.001f) lookFwd = Vector3.forward;
                 lookFwd.Normalize();
 
-                float dist = 2.15f * scale;
-                Vector3 desiredCam = target - lookFwd * dist + Vector3.up * (0.42f * scale);
+                float dist = (mechCam ? 3.15f : 2.25f) * scale;
+                float upOff = (mechCam ? 0.30f : 0.38f) * scale;
+                float minWallDist = (mechCam ? 1.15f : 0.95f) * scale;
+                Vector3 desiredCam = target - lookFwd * dist + Vector3.up * upOff;
                 Vector3 toCam = desiredCam - target;
                 float toCamDist = toCam.magnitude;
                 if (player != null && toCamDist > 0.1f)
                 {
                     if (Physics.SphereCast(target, 0.12f * scale, toCam / toCamDist, out RaycastHit hit, toCamDist, player.locomotionEnabledLayers, QueryTriggerInteraction.Ignore))
                     {
-                        desiredCam = target + (toCam / toCamDist) * Mathf.Max(0.95f * scale, hit.distance - 0.10f * scale);
+                        desiredCam = target + (toCam / toCamDist) * Mathf.Max(minWallDist, hit.distance - 0.10f * scale);
                     }
                 }
                 if (hasWalkSimGroundY)
@@ -2706,6 +2812,7 @@ namespace YellowBotMenu
             if (!walkSimFirstPerson || !fpCameraSaved || fpCamera == null) return;
             try
             {
+                fpCamera.enabled = true;
                 for (int i = 0; i < fpDisabledBehaviours.Count; i++)
                 {
                     var b = fpDisabledBehaviours[i].Key;
@@ -2716,21 +2823,19 @@ namespace YellowBotMenu
                 var player = GTPlayer.Instance;
                 float scale = player != null ? Mathf.Max(0.25f, player.scale) : 1f;
                 Transform lookParent = GetLookParent();
-                Quaternion headRot = lookParent != null
-                    ? lookParent.rotation
-                    : ((gt != null && gt.headCollider != null) ? gt.headCollider.transform.rotation : fpCamera.transform.rotation);
+                Quaternion headRot = IsPuppetWalkSimActive
+                    ? Quaternion.Euler(puppetWsPitch, puppetWsYaw, 0f)
+                    : (lookParent != null
+                        ? lookParent.rotation
+                        : ((gt != null && gt.headCollider != null) ? gt.headCollider.transform.rotation : fpCamera.transform.rotation));
+                Vector3 lookFwd = headRot * Vector3.forward;
 
                 Vector3 headPos = fpCamera.transform.position;
                 bool hasPos = false;
-                if (IsPuppetRideActive)
+                if (IsPuppetCameraContext && TryGetTopBotEyePose(scale, lookFwd, out Vector3 botEyePos))
                 {
-                    VRRig puppetRig = ResolvePuppetTopBotRig();
-                    if (puppetRig != null)
-                    {
-                        Vector3 lookFwd = lookParent != null ? lookParent.forward : (headRot * Vector3.forward);
-                        headPos = puppetRig.transform.position + Vector3.up * (0.24f * scale) + lookFwd.normalized * (0.14f * scale);
-                        hasPos = true;
-                    }
+                    headPos = botEyePos;
+                    hasPos = true;
                 }
                 if (!hasPos && gt != null && gt.headCollider != null)
                 {
@@ -2758,7 +2863,7 @@ namespace YellowBotMenu
 
         private static void HandleFirstPersonToggleInput(bool suppressInput)
         {
-            if (!walkSimEnabled) return;
+            if (!walkSimEnabled && !IsPuppetCameraContext) return;
             if (!suppressInput)
             {
                 try
@@ -2768,6 +2873,7 @@ namespace YellowBotMenu
                     {
                         lastFirstPersonToggleFrame = Time.frameCount;
                         SetFirstPersonView(!walkSimFirstPerson);
+                        ActiveConsole?.ShowToast(walkSimFirstPerson ? "Camera: 1st Person (V for 3rd)" : "Camera: 3rd Person (V for 1st)", 1.5f);
                     }
                 }
                 catch { }
@@ -3052,7 +3158,8 @@ namespace YellowBotMenu
                 HasLivePuppetPose = false;
                 RestorePuppetFirstPersonHeadHide();
                 SetLocalRecorderMutedForPuppet(false);
-                RestorePuppetThirdPersonCamera();
+                if (!IsPuppetCameraContext)
+                    RestorePuppetThirdPersonCamera();
             }
             else if (puppetRideWasActive)
             {
@@ -3060,7 +3167,8 @@ namespace YellowBotMenu
                 HasLivePuppetPose = false;
                 RestorePuppetFirstPersonHeadHide();
                 SetLocalRecorderMutedForPuppet(false);
-                RestorePuppetThirdPersonCamera();
+                if (!IsPuppetCameraContext)
+                    RestorePuppetThirdPersonCamera();
                 ReturnPlayerToParkedPose();
             }
             else if (HasLivePuppetPose || hiddenPuppetHeadMesh != null)
@@ -3314,14 +3422,17 @@ namespace YellowBotMenu
             {
                 if (walkSimEnabled)
                     FreezeWalkSimBodyForSoloEmote(false);
+                LateUpdateCamera();
                 return;
             }
             if (IsStreamedLocalEmoteActive)
             {
                 TickLocalPlayerEmote();
+                LateUpdateCamera();
                 return;
             }
             SuppressExternalPhysicsKick();
+            LateUpdateCamera();
         }
 
         private static void TickWalkSim(bool suppressKeyboard, bool unlockMouse, float now, bool puppetVirtualMode = false)

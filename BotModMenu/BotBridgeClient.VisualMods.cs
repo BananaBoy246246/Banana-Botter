@@ -1019,7 +1019,7 @@ namespace YellowBotMenu
 
         private void UpdateVisualCameraLate()
         {
-            bool active = !XRSettings.isDeviceActive && VisualThirdPersonCamEnabled && !BananaLegsWalkSim.IsFirstPerson;
+            bool active = !XRSettings.isDeviceActive && VisualThirdPersonCamEnabled && !BananaLegsWalkSim.IsFirstPerson && !BananaLegsWalkSim.IsPuppetCameraActive;
             if (!active)
             {
                 thirdPersonActiveLast = false;

@@ -931,7 +931,8 @@ public sealed class SteamSession : IDisposable
         CancellationToken ct = default,
         bool allowInteractive = true,
         int maxAttempts = 3,
-        bool skipSavedTokens = false)
+        bool skipSavedTokens = false,
+        bool preferGuardCode = false)
     {
         if (account == null || string.IsNullOrWhiteSpace(account.Username))
             return (null, false, "invalid account", false);
@@ -981,7 +982,8 @@ public sealed class SteamSession : IDisposable
                     statusLog,
                     ct,
                     allowInteractive,
-                    fallbackRefreshToken: fallbackTok);
+                    fallbackRefreshToken: fallbackTok,
+                    preferGuardCode: preferGuardCode);
 
                 if (ok)
                 {
@@ -1027,7 +1029,8 @@ public sealed class SteamSession : IDisposable
         Action<string> statusLog = null,
         CancellationToken ct = default,
         bool allowInteractive = true,
-        string fallbackRefreshToken = null)
+        string fallbackRefreshToken = null,
+        bool preferGuardCode = false)
     {
         if (string.IsNullOrEmpty(password) && string.IsNullOrEmpty(refreshToken) && string.IsNullOrEmpty(fallbackRefreshToken))
             return (false, "no password or refresh token in the account file");
@@ -1091,7 +1094,7 @@ public sealed class SteamSession : IDisposable
                 // with that token. The legacy CMsgClientLogon password path is rejected with a bogus
                 // InvalidPassword for some accounts.
                 statusLog?.Invoke("Authenticating Steam credentials...");
-                var auth = await CredentialsAuth(password, sharedSecret, guardData, statusLog, ct, allowInteractive);
+                var auth = await CredentialsAuth(password, sharedSecret, guardData, statusLog, ct, allowInteractive, preferGuardCode);
                 if (!auth.ok) return (false, auth.error);
                 token = auth.token;
                 if (!string.IsNullOrEmpty(auth.guard)) guardData = auth.guard;
@@ -1183,7 +1186,8 @@ public sealed class SteamSession : IDisposable
         string guardData,
         Action<string> statusLog,
         CancellationToken ct,
-        bool allowInteractive)
+        bool allowInteractive,
+        bool preferGuardCode = false)
     {
         try
         {
@@ -1193,7 +1197,7 @@ public sealed class SteamSession : IDisposable
                 Password = password,
                 IsPersistentSession = true,
                 GuardData = string.IsNullOrEmpty(guardData) ? null : guardData,
-                Authenticator = new AutoAuthenticator(sharedSecret, Username, statusLog, allowInteractive)
+                Authenticator = new AutoAuthenticator(sharedSecret, Username, statusLog, allowInteractive, preferGuardCode)
             };
 
             var session = await Client.Authentication.BeginAuthSessionViaCredentialsAsync(details);
@@ -1212,23 +1216,41 @@ public sealed class SteamSession : IDisposable
         }
     }
 
-    private sealed class AutoAuthenticator : SteamKit2.Authentication.IAuthenticator
+    internal sealed class AutoAuthenticator : SteamKit2.Authentication.IAuthenticator
     {
         private readonly string secret;
         private readonly string user;
         private readonly Action<string> statusLog;
         private readonly bool allowInteractive;
+        private readonly bool preferGuardCode;
+        private readonly Func<string, SteamGuardMobileChoice> mobilePromptOverride;
+        private string prefilledDeviceCode;
 
-        public AutoAuthenticator(string secret, string user, Action<string> statusLog, bool allowInteractive)
+        public AutoAuthenticator(
+            string secret,
+            string user,
+            Action<string> statusLog,
+            bool allowInteractive,
+            bool preferGuardCode = false,
+            Func<string, SteamGuardMobileChoice> mobilePromptOverride = null)
         {
             this.secret = secret;
             this.user = user;
             this.statusLog = statusLog;
             this.allowInteractive = allowInteractive;
+            this.preferGuardCode = preferGuardCode;
+            this.mobilePromptOverride = mobilePromptOverride;
         }
 
         public Task<string> GetDeviceCodeAsync(bool previousCodeWasIncorrect)
         {
+            if (!previousCodeWasIncorrect && !string.IsNullOrEmpty(prefilledDeviceCode))
+            {
+                string submitted = prefilledDeviceCode;
+                prefilledDeviceCode = null;
+                statusLog?.Invoke($"Submitting Steam Guard code for {user}...");
+                return Task.FromResult(submitted);
+            }
             if (!string.IsNullOrEmpty(secret))
             {
                 statusLog?.Invoke("Generating 2FA code from shared secret...");
@@ -1236,10 +1258,18 @@ public sealed class SteamSession : IDisposable
             }
             if (!allowInteractive)
                 return Task.FromResult("");
+
             statusLog?.Invoke($"Steam Guard authenticator code requested for {user}...");
-            string code = SteamGuardPrompt.Ask("Steam Guard authenticator code needed",
-                $"Steam is asking for the mobile authenticator code for \"{user}\".");
-            return Task.FromResult(code ?? "");
+            string body = previousCodeWasIncorrect
+                ? $"That Steam Guard code was incorrect or expired.\n\nEnter the current 5-character code shown in the Steam Mobile App for \"{user}\":"
+                : $"Enter the 5-character Steam Guard code shown in the Steam Mobile App for \"{user}\":";
+            string code = SteamGuardPrompt.Ask(
+                "Enter Steam Guard Code",
+                body,
+                isRetryError: previousCodeWasIncorrect);
+            if (string.IsNullOrEmpty(code))
+                throw new OperationCanceledException("Steam Guard cancelled by user.");
+            return Task.FromResult(code);
         }
 
         public Task<string> GetEmailCodeAsync(string emailDomain, bool previousCodeWasIncorrect)
@@ -1248,17 +1278,45 @@ public sealed class SteamSession : IDisposable
                 return Task.FromResult("");
             string where = string.IsNullOrEmpty(emailDomain) ? "" : $"\n\nEmailed to an address @{emailDomain}.";
             statusLog?.Invoke($"Steam Guard email code requested for {user}...");
-            string code = SteamGuardPrompt.Ask("Steam Guard code needed",
-                $"Steam is asking for a Steam Guard code to sign in to \"{user}\".{where}\n\nEnter the code Steam emailed you:");
-            return Task.FromResult(code ?? "");
+            string prefix = previousCodeWasIncorrect ? "That code was incorrect or expired.\n\n" : "";
+            string code = SteamGuardPrompt.Ask(
+                "Steam Guard Email Code",
+                $"{prefix}Steam is asking for a Steam Guard code to sign in to \"{user}\".{where}\n\nEnter the code Steam emailed you:",
+                isRetryError: previousCodeWasIncorrect);
+            if (string.IsNullOrEmpty(code))
+                throw new OperationCanceledException("Steam Guard cancelled by user.");
+            return Task.FromResult(code);
         }
 
         public Task<bool> AcceptDeviceConfirmationAsync()
         {
+            // If we have a Base32 shared secret, skip phone push and generate TOTP automatically.
+            if (!string.IsNullOrEmpty(secret))
+                return Task.FromResult(false);
+
             if (!allowInteractive)
                 return Task.FromResult(false);
-            statusLog?.Invoke("Waiting for Steam Mobile App approval on your phone...");
-            return Task.FromResult(true);
+
+            if (preferGuardCode)
+            {
+                statusLog?.Invoke("Using 5-character Steam Guard code instead of phone approval...");
+                return Task.FromResult(false);
+            }
+
+            var prompt = mobilePromptOverride ?? SteamGuardPrompt.AskMobileApprovalOrCode;
+            var choice = prompt(user);
+            if (choice.Cancelled)
+                throw new OperationCanceledException("Steam Guard cancelled by user.");
+
+            if (choice.UsePushApproval)
+            {
+                statusLog?.Invoke("Waiting for Steam Mobile App approval on your phone...");
+                return Task.FromResult(true);
+            }
+
+            prefilledDeviceCode = SteamGuardPrompt.NormalizeSteamGuardCode(choice.Code);
+            statusLog?.Invoke("Submitting Steam Guard code...");
+            return Task.FromResult(false);
         }
     }
 
@@ -1314,9 +1372,183 @@ public sealed class SteamSession : IDisposable
     }
 }
 
+public readonly record struct SteamGuardMobileChoice(bool Cancelled, bool UsePushApproval, string Code);
+
 public static class SteamGuardPrompt
 {
-    public static string Ask(string title, string body)
+    private static readonly System.Drawing.Color BgDark = System.Drawing.Color.FromArgb(0x18, 0x1A, 0x20);
+    private static readonly System.Drawing.Color BgInput = System.Drawing.Color.FromArgb(0x23, 0x27, 0x30);
+    private static readonly System.Drawing.Color FgText = System.Drawing.Color.FromArgb(0xF3, 0xF4, 0xF6);
+    private static readonly System.Drawing.Color FgMuted = System.Drawing.Color.FromArgb(0xB4, 0xBA, 0xC6);
+    private static readonly System.Drawing.Color FgError = System.Drawing.Color.FromArgb(0xF8, 0x71, 0x71);
+    private static readonly System.Drawing.Color AccentBlue = System.Drawing.Color.FromArgb(0x25, 0x63, 0xEB);
+    private static readonly System.Drawing.Color BtnDark = System.Drawing.Color.FromArgb(0x2E, 0x34, 0x40);
+
+    public static string NormalizeSteamGuardCode(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        return raw.Trim().Replace(" ", "").Replace("-", "").ToUpperInvariant();
+    }
+
+    public static SteamGuardMobileChoice AskMobileApprovalOrCode(string username)
+    {
+        SteamGuardMobileChoice result = new(Cancelled: true, UsePushApproval: false, Code: "");
+        var t = new Thread(() =>
+        {
+            try
+            {
+                SystemSounds.Exclamation.Play();
+                using var form = new Form
+                {
+                    Text = "Steam Guard Mobile Authenticator",
+                    FormBorderStyle = FormBorderStyle.FixedDialog,
+                    StartPosition = FormStartPosition.CenterScreen,
+                    ClientSize = new System.Drawing.Size(468, 252),
+                    BackColor = BgDark,
+                    ForeColor = FgText,
+                    Font = new System.Drawing.Font("Segoe UI", 9.5f),
+                    MinimizeBox = false,
+                    MaximizeBox = false,
+                    TopMost = true,
+                    ShowInTaskbar = true
+                };
+
+                var label = new Label
+                {
+                    Text = $"Steam Guard is enabled on \"{username}\".\n\nApprove the sign-in notification on your phone, or click \"Enter a code instead\" to type the 5-character code shown on your phone screen.",
+                    Location = new System.Drawing.Point(18, 16),
+                    Size = new System.Drawing.Size(432, 74),
+                    ForeColor = FgMuted,
+                    BackColor = BgDark,
+                    AutoSize = false
+                };
+
+                var lblCodeHint = new Label
+                {
+                    Text = "5-character Steam Guard code from your phone:",
+                    Location = new System.Drawing.Point(18, 96),
+                    Size = new System.Drawing.Size(432, 20),
+                    ForeColor = FgText,
+                    BackColor = BgDark,
+                    Visible = false
+                };
+
+                var box = new TextBox
+                {
+                    Location = new System.Drawing.Point(18, 120),
+                    Size = new System.Drawing.Size(432, 34),
+                    Font = new System.Drawing.Font("Consolas", 14f, System.Drawing.FontStyle.Bold),
+                    CharacterCasing = CharacterCasing.Upper,
+                    TextAlign = HorizontalAlignment.Center,
+                    MaxLength = 10,
+                    BackColor = BgInput,
+                    ForeColor = FgText,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    Visible = false
+                };
+
+                var btnApprove = new Button
+                {
+                    Text = "Approve on Phone",
+                    Location = new System.Drawing.Point(18, 174),
+                    Size = new System.Drawing.Size(148, 34),
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = AccentBlue,
+                    ForeColor = FgText
+                };
+                btnApprove.FlatAppearance.BorderSize = 0;
+
+                var btnCodeMode = new Button
+                {
+                    Text = "Enter a code instead",
+                    Location = new System.Drawing.Point(174, 174),
+                    Size = new System.Drawing.Size(166, 34),
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = BtnDark,
+                    ForeColor = FgText
+                };
+                btnCodeMode.FlatAppearance.BorderSize = 0;
+
+                var btnSubmitCode = new Button
+                {
+                    Text = "Sign In with Code",
+                    Location = new System.Drawing.Point(18, 174),
+                    Size = new System.Drawing.Size(166, 34),
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = AccentBlue,
+                    ForeColor = FgText,
+                    Enabled = false,
+                    Visible = false
+                };
+                btnSubmitCode.FlatAppearance.BorderSize = 0;
+
+                var btnCancel = new Button
+                {
+                    Text = "Cancel",
+                    DialogResult = DialogResult.Cancel,
+                    Location = new System.Drawing.Point(348, 174),
+                    Size = new System.Drawing.Size(102, 34),
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = BtnDark,
+                    ForeColor = FgMuted
+                };
+                btnCancel.FlatAppearance.BorderSize = 0;
+
+                btnApprove.Click += (_, __) =>
+                {
+                    result = new SteamGuardMobileChoice(Cancelled: false, UsePushApproval: true, Code: "");
+                    form.DialogResult = DialogResult.OK;
+                    form.Close();
+                };
+
+                btnCodeMode.Click += (_, __) =>
+                {
+                    lblCodeHint.Visible = true;
+                    box.Visible = true;
+                    btnApprove.Visible = false;
+                    btnCodeMode.Visible = false;
+                    btnSubmitCode.Visible = true;
+                    form.AcceptButton = btnSubmitCode;
+                    box.Focus();
+                };
+
+                box.TextChanged += (_, __) =>
+                {
+                    btnSubmitCode.Enabled = NormalizeSteamGuardCode(box.Text).Length > 0;
+                };
+
+                btnSubmitCode.Click += (_, __) =>
+                {
+                    string norm = NormalizeSteamGuardCode(box.Text);
+                    if (norm.Length == 0) return;
+                    result = new SteamGuardMobileChoice(Cancelled: false, UsePushApproval: false, Code: norm);
+                    form.DialogResult = DialogResult.OK;
+                    form.Close();
+                };
+
+                form.Controls.Add(label);
+                form.Controls.Add(lblCodeHint);
+                form.Controls.Add(box);
+                form.Controls.Add(btnApprove);
+                form.Controls.Add(btnCodeMode);
+                form.Controls.Add(btnSubmitCode);
+                form.Controls.Add(btnCancel);
+                form.AcceptButton = btnApprove;
+                form.CancelButton = btnCancel;
+                form.Shown += (_, __) => SystemSounds.Exclamation.Play();
+
+                form.ShowDialog();
+            }
+            catch { }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.IsBackground = true;
+        t.Start();
+        t.Join();
+        return result;
+    }
+
+    public static string Ask(string title, string body, bool isRetryError = false)
     {
         string result = null;
         var t = new Thread(() =>
@@ -1329,7 +1561,10 @@ public static class SteamGuardPrompt
                     Text = title,
                     FormBorderStyle = FormBorderStyle.FixedDialog,
                     StartPosition = FormStartPosition.CenterScreen,
-                    ClientSize = new System.Drawing.Size(440, 190),
+                    ClientSize = new System.Drawing.Size(450, 206),
+                    BackColor = BgDark,
+                    ForeColor = FgText,
+                    Font = new System.Drawing.Font("Segoe UI", 9.5f),
                     MinimizeBox = false,
                     MaximizeBox = false,
                     TopMost = true,
@@ -1339,18 +1574,46 @@ public static class SteamGuardPrompt
                 var label = new Label
                 {
                     Text = body,
-                    Location = new System.Drawing.Point(12, 12),
-                    Size = new System.Drawing.Size(416, 96),
+                    Location = new System.Drawing.Point(16, 14),
+                    Size = new System.Drawing.Size(418, 86),
+                    ForeColor = isRetryError ? FgError : FgMuted,
+                    BackColor = BgDark,
                     AutoSize = false
                 };
                 var box = new TextBox
                 {
-                    Location = new System.Drawing.Point(12, 114),
-                    Size = new System.Drawing.Size(416, 24),
-                    Font = new System.Drawing.Font("Consolas", 11f)
+                    Location = new System.Drawing.Point(16, 108),
+                    Size = new System.Drawing.Size(418, 34),
+                    Font = new System.Drawing.Font("Consolas", 14f, System.Drawing.FontStyle.Bold),
+                    CharacterCasing = CharacterCasing.Upper,
+                    TextAlign = HorizontalAlignment.Center,
+                    MaxLength = 12,
+                    BackColor = BgInput,
+                    ForeColor = FgText,
+                    BorderStyle = BorderStyle.FixedSingle
                 };
-                var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new System.Drawing.Point(272, 148), Size = new System.Drawing.Size(75, 28) };
-                var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new System.Drawing.Point(353, 148), Size = new System.Drawing.Size(75, 28) };
+                var ok = new Button
+                {
+                    Text = "Sign In",
+                    DialogResult = DialogResult.OK,
+                    Location = new System.Drawing.Point(254, 156),
+                    Size = new System.Drawing.Size(90, 32),
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = AccentBlue,
+                    ForeColor = FgText
+                };
+                ok.FlatAppearance.BorderSize = 0;
+                var cancel = new Button
+                {
+                    Text = "Cancel",
+                    DialogResult = DialogResult.Cancel,
+                    Location = new System.Drawing.Point(352, 156),
+                    Size = new System.Drawing.Size(82, 32),
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = BtnDark,
+                    ForeColor = FgMuted
+                };
+                cancel.FlatAppearance.BorderSize = 0;
 
                 form.Controls.Add(label);
                 form.Controls.Add(box);
@@ -1361,7 +1624,7 @@ public static class SteamGuardPrompt
                 form.Shown += (_, __) => { box.Focus(); SystemSounds.Exclamation.Play(); };
 
                 if (form.ShowDialog() == DialogResult.OK)
-                    result = box.Text?.Trim();
+                    result = NormalizeSteamGuardCode(box.Text);
             }
             catch { }
         });

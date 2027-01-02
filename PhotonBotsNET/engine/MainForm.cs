@@ -137,6 +137,8 @@ public sealed class MainForm : Form
         public bool HasLegKneeBend;
         public bool NemesisPuppetRide;
         public bool PuppetWalkSim;
+        public bool PuppetMech;
+        public bool HasPuppetMech;
         public bool HasIkData;
         public Q4 IkBodyInitRot;
         public V3 IkLeftElbow;
@@ -237,6 +239,7 @@ public sealed class MainForm : Form
     private CheckBox chkShowPassword;
     private TextBox txtSharedSecret;
     private CheckBox chkRememberPassword;
+    private CheckBox chkPreferGuardCode;
     private Button btnSignIn;
     private Button btnCancelLogin;
     private Button btnImportAccount;
@@ -807,7 +810,7 @@ public sealed class MainForm : Form
     private void BuildLeftPanel(Panel parent)
     {
         // Steam Login Group
-        var grpLogin = MakeGroupBox("Steam Login", DockStyle.Top, 255);
+        var grpLogin = MakeGroupBox("Steam Login", DockStyle.Top, 282);
 
         int y = 24;
         grpLogin.Controls.Add(MakeLabel("Username:", 12, y + 3, 95));
@@ -848,7 +851,19 @@ public sealed class MainForm : Form
             Checked = true
         };
         grpLogin.Controls.Add(chkRememberPassword);
-        y += 28;
+        y += 24;
+
+        chkPreferGuardCode = new CheckBox
+        {
+            Text = "Enter 2FA code instead of phone push",
+            Location = new Point(12, y),
+            Size = new Size(348, 22),
+            ForeColor = FgMuted,
+            BackColor = BgPanel,
+            Checked = false
+        };
+        grpLogin.Controls.Add(chkPreferGuardCode);
+        y += 26;
 
         btnSignIn = MakeButton("Sign In to Steam", 12, y, 130, 30, AccentBlue);
         btnSignIn.Click += async (_, _) => await SignInFromInputsAsync();
@@ -1136,7 +1151,20 @@ public sealed class MainForm : Form
                 "Rideable King Kong", "Flying Wing / Jet Pack", "Scaled Giant Spider / Hydra",
                 "Monke Throne / Royal Chariot", "Bot Trampoline / Launch Pad",
                 "Bipedal Fight Club", "Bipedal Squad Sync",
-                "Grabbable Linked Bipedal"
+                "Grabbable Linked Bipedal",
+                "Legged Punchable Ragdoll (2-Bot)",
+                "Legged Punch Beatdown (2-Bot)",
+                "Bot Cannon",
+                "Bot Gatling Gun (Minigun)",
+                "Bot Fling (Punch & Throw)",
+                "Tall Spider (2-Bot)",
+                "Fullbox",
+                "Monkey Gun",
+                "Eagle",
+                "Orbit Wave",
+                "Line Up",
+                "Circle",
+                "6-Bot Legged Mech (Legs Edition · Idea: v30n666_alt2)"
             }, 0);
         cmbMode.SelectedIndexChanged += (_, _) =>
         {
@@ -2185,7 +2213,20 @@ public sealed class MainForm : Form
                 "Rideable King Kong", "Flying Wing / Jet Pack", "Scaled Giant Spider / Hydra",
                 "Monke Throne / Royal Chariot", "Bot Trampoline / Launch Pad",
                 "Bipedal Fight Club", "Bipedal Squad Sync",
-                "Grabbable Linked Bipedal"
+                "Grabbable Linked Bipedal",
+                "Legged Punchable Ragdoll (2-Bot)",
+                "Legged Punch Beatdown (2-Bot)",
+                "Bot Cannon",
+                "Bot Gatling Gun (Minigun)",
+                "Bot Fling (Punch & Throw)",
+                "Tall Spider (2-Bot)",
+                "Fullbox",
+                "Monkey Gun",
+                "Eagle",
+                "Orbit Wave",
+                "Line Up",
+                "Circle",
+                "6-Bot Legged Mech (Legs Edition · Idea: v30n666_alt2)"
             }, 0);
         cmbPerBotAction.SelectedIndexChanged += (_, _) =>
         {
@@ -5360,6 +5401,7 @@ public sealed class MainForm : Form
         SetLoginStatus($"Starting Steam login for {account.Username}...");
         AppendLog($"[steam:{account.Username}] signing in...");
 
+        bool preferCode = chkPreferGuardCode != null && chkPreferGuardCode.Checked;
         SteamSession steam = null;
         try
         {
@@ -5370,7 +5412,8 @@ public sealed class MainForm : Form
                     ct,
                     allowInteractive: true,
                     maxAttempts: 2,
-                    skipSavedTokens: skipSavedTokens), ct);
+                    skipSavedTokens: skipSavedTokens,
+                    preferGuardCode: preferCode), ct);
 
             if (!result.ok || result.session == null)
             {
@@ -6336,7 +6379,7 @@ public sealed class MainForm : Form
             zoneName = cmbZone.SelectedItem?.ToString() ?? "forest",
             nickname = txtNickname.Text,
             botCount = botCnt,
-            mode = Math.Max(0, cmbMode.SelectedIndex),
+            mode = ModeIdFromComboIndex(cmbMode.SelectedIndex),
             aiListenEnabled = (chkAiEnabled?.Checked ?? true) && (chkAiListenLobby?.Checked ?? true),
             aiListenMode = cmbAiListenMode != null ? Math.Max(0, cmbAiListenMode.SelectedIndex) : AiBotBrain.Config.ListenMode,
             aiAllowedSpeakers = txtAiAllowedPeople?.Text ?? AiBotBrain.GetAllowedSpeakersCsv(),
@@ -7434,6 +7477,7 @@ public sealed class MainForm : Form
         st.walkSimSlideLeftLead = lp.WalkSimSlideLeftLead;
         st.nemesisPuppetRide = lp.NemesisPuppetRide;
         st.puppetWalkSim = lp.PuppetWalkSim;
+        if (lp.HasPuppetMech) st.puppetMech = lp.PuppetMech;
         if (lp.HasLegTorsoGap) st.legTorsoGap = Math.Clamp(lp.LegTorsoGap, 0.24f, 0.52f);
         if (lp.HasLegKneeBend) st.legKneeBend = Math.Clamp(lp.LegKneeBend, 0.00f, 0.16f);
         SyncPuppetSplitAudio(st);
@@ -7796,6 +7840,8 @@ public sealed class MainForm : Form
                     HasLegKneeBend = root.TryGetProperty("kb", out _),
                     NemesisPuppetRide = GetB(root, "pr"),
                     PuppetWalkSim = GetB(root, "pws"),
+                    HasPuppetMech = root.TryGetProperty("pm", out _),
+                    PuppetMech = GetB(root, "pm"),
                     HasIkData = hik,
                     IkBodyInitRot = hik ? RigMath.Normalize(new Q4 { x = bix, y = biy, z = biz, w = biw }) : RigMath.Identity,
                     IkLeftElbow = new V3(GetF(root, "elx"), GetF(root, "ely"), GetF(root, "elz")),
@@ -9429,8 +9475,11 @@ public sealed class MainForm : Form
                 numOrbitRadius.Value = prefs.OrbitRadius;
             if (numOrbitYOffset != null)
                 numOrbitYOffset.Value = Math.Clamp((decimal)prefs.OrbitYOffset, numOrbitYOffset.Minimum, numOrbitYOffset.Maximum);
-            if (cmbMode != null && prefs.Mode >= 0 && prefs.Mode < cmbMode.Items.Count)
-                cmbMode.SelectedIndex = prefs.Mode;
+            if (cmbMode != null && prefs.Mode >= 0)
+            {
+                int mIdx = ComboIndexFromModeId(prefs.Mode);
+                if (mIdx >= 0 && mIdx < cmbMode.Items.Count) cmbMode.SelectedIndex = mIdx;
+            }
             if (cmbVoiceFilter != null && prefs.VoiceFilter >= 0 && prefs.VoiceFilter < cmbVoiceFilter.Items.Count)
                 cmbVoiceFilter.SelectedIndex = prefs.VoiceFilter;
             MicPipeline.VoiceFilterMode = Math.Clamp(prefs.VoiceFilter, 0, MicPipeline.VoiceFilterLabels.Length - 1);
@@ -9455,6 +9504,9 @@ public sealed class MainForm : Form
         }
     }
 
+    private static int ModeIdFromComboIndex(int idx) => idx >= 94 ? 125 + (idx - 94) : Math.Max(0, idx);
+    private static int ComboIndexFromModeId(int modeId) => (modeId >= 125 && modeId <= 137) ? 94 + (modeId - 125) : Math.Max(0, modeId);
+
     private BotDesktopPrefs BuildCurrentDesktopPrefs(string profileName = null) => new BotDesktopPrefs
     {
         ProfileName = string.IsNullOrWhiteSpace(profileName) ? (string.IsNullOrWhiteSpace(txtProfileName?.Text) ? "Default" : txtProfileName.Text.Trim()) : profileName.Trim(),
@@ -9464,7 +9516,7 @@ public sealed class MainForm : Form
         ColorR = customColorR,
         ColorG = customColorG,
         ColorB = customColorB,
-        Mode = cmbMode != null ? Math.Max(0, cmbMode.SelectedIndex) : 0,
+        Mode = cmbMode != null ? ModeIdFromComboIndex(cmbMode.SelectedIndex) : 0,
         OrbitRadius = numOrbitRadius != null ? (int)numOrbitRadius.Value : 3,
         OrbitYOffset = numOrbitYOffset != null ? (float)numOrbitYOffset.Value : 0f,
         WalkSpeed = 6,

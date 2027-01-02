@@ -271,7 +271,9 @@ public sealed class BotState
     public float legTorsoGap { get; set; } = 0.34f;
     public float legKneeBend { get; set; } = 0.00f;
     public bool nemesisPuppetRide { get; set; }
+    public bool leggedPunchable { get; set; }
     public bool puppetWalkSim { get; set; }
+    public bool puppetMech { get; set; }
     public bool hasLegIkData { get; set; }
     public Q4 legIkBodyInitRot { get; set; } = RigMath.Identity;
     public V3 legIkLeftElbowDir { get; set; }

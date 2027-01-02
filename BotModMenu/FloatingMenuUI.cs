@@ -3933,6 +3933,15 @@ namespace YellowBotMenu
             list.Add(new FeatureItem { Id = "bot_bipedal_squad_follow", Title = "Bipedal Squad Sync (Follow)", Category = "Construct", Initial = "V", IsToggle = true, IsOn = () => bridge.Mode == 92 && bridge.FormationControlMode == 0 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Synced V-formation bipedal squad", OnPrimary = () => { bridge.FormationControlMode = 0; SetMode(92); }, InlineDrawerFactory = () => CreateOrbitRigInlineDrawer() });
             list.Add(new FeatureItem { Id = "bot_bipedal_squad_joy", Title = "Bipedal Squad Sync (Joystick)", Category = "Joystick", Initial = "V", IsToggle = true, IsOn = () => bridge.Mode == 92 && bridge.FormationControlMode == 1 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Drive V-formation bipedal squad", OnPrimary = () => { bridge.FormationControlMode = 1; SetMode(92); }, InlineDrawerFactory = () => CreateOrbitRigInlineDrawer() });
             list.Add(new FeatureItem { Id = "bot_bipedal_grabbable", Title = "Grabbable Linked Bipedal", Category = "Construct", Initial = "G", IsToggle = true, IsOn = () => bridge.Mode == 93 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Grab & orient 2-bot bipedal + pose limbs", OnPrimary = () => { bridge.FormationControlMode = 0; SetMode(93); }, InlineDrawerFactory = () => CreateOrbitRigInlineDrawer() });
+            list.Add(new FeatureItem { Id = "bot_gatling_gun", Title = "Bot Gatling Gun (Minigun)", Category = "Combat", Initial = "G", IsToggle = true, IsOn = () => bridge.Mode == 128 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Spinning rotary barrel firing rapid bots", OnPrimary = () => SetMode(bridge.Mode == 128 ? 0 : 128), CanFavorite = true });
+            list.Add(new FeatureItem { Id = "bot_cannon", Title = "Bot Cannon", Category = "Combat", Initial = "C", IsToggle = true, IsOn = () => bridge.Mode == 127 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Stacked cylinder cannon attached to hand", OnPrimary = () => SetMode(bridge.Mode == 127 ? 0 : 127), CanFavorite = true });
+            list.Add(new FeatureItem { Id = "bot_fling", Title = "Bot Fling (Punch & Throw)", Category = "Combat", Initial = "F", IsToggle = true, IsOn = () => bridge.Mode == 129 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Punch or flick to fling bots across map", OnPrimary = () => SetMode(bridge.Mode == 129 ? 0 : 129), CanFavorite = true });
+            list.Add(new FeatureItem { Id = "bot_monkey_gun", Title = "Monkey Gun", Category = "Combat", Initial = "M", IsToggle = true, IsOn = () => bridge.Mode == 132 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Compact hand gun shooting bot rounds", OnPrimary = () => SetMode(bridge.Mode == 132 ? 0 : 132), CanFavorite = true });
+            list.Add(new FeatureItem { Id = "bot_fullbox", Title = "Fullbox", Category = "Construct", Initial = "B", IsToggle = true, IsOn = () => bridge.Mode == 131 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "3D enclosing box cage around target", OnPrimary = () => SetMode(bridge.Mode == 131 ? 0 : 131), CanFavorite = true });
+            list.Add(new FeatureItem { Id = "bot_eagle", Title = "Eagle", Category = "Construct", Initial = "E", IsToggle = true, IsOn = () => bridge.Mode == 133 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Giant V-winged eagle circling overhead", OnPrimary = () => SetMode(bridge.Mode == 133 ? 0 : 133), CanFavorite = true });
+            list.Add(new FeatureItem { Id = "bot_orbit_wave", Title = "Orbit Wave", Category = "Core", Initial = "O", IsToggle = true, IsOn = () => bridge.Mode == 134 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "3D sine-wave orbital ring around target", OnPrimary = () => SetMode(bridge.Mode == 134 ? 0 : 134), InlineDrawerFactory = () => CreateOrbitRigInlineDrawer() });
+            list.Add(new FeatureItem { Id = "bot_line_up", Title = "Line Up", Category = "Core", Initial = "L", IsToggle = true, IsOn = () => bridge.Mode == 135 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Straight squad salute line facing target", OnPrimary = () => SetMode(bridge.Mode == 135 ? 0 : 135) });
+            list.Add(new FeatureItem { Id = "bot_circle", Title = "Circle", Category = "Core", Initial = "C", IsToggle = true, IsOn = () => bridge.Mode == 136 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Grounded circle surrounding target", OnPrimary = () => SetMode(bridge.Mode == 136 ? 0 : 136), InlineDrawerFactory = () => CreateOrbitRigInlineDrawer() });
             list.Add(new FeatureItem { Id = "bot_mode_escalator", Title = "Bot Escalator / Staircase", Category = "Construct", Initial = "E", IsToggle = true, IsOn = () => bridge.Mode == 106 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Rising diagonal stepping bots", OnPrimary = () => SetMode(106), InlineDrawerFactory = () => CreateOrbitRigInlineDrawer() });
             list.Add(new FeatureItem { Id = "bot_mode_cubecage", Title = "3D Rotating Cube Cage", Category = "Construct", Initial = "C", IsToggle = true, IsOn = () => bridge.Mode == 107 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Tesseract corner cage around target", OnPrimary = () => SetMode(107), InlineDrawerFactory = () => CreateOrbitRigInlineDrawer() });
             list.Add(new FeatureItem { Id = "bot_mode_swarmwings", Title = "Bot Swarm Wings", Category = "Construct", Initial = "W", IsToggle = true, IsOn = () => bridge.Mode == 108 && !bridge.CopyMovement && !bridge.FreezeBots, StatusText = () => "Flapping angel wings behind target", OnPrimary = () => SetMode(108), InlineDrawerFactory = () => CreateOrbitRigInlineDrawer() });
@@ -4193,6 +4202,56 @@ namespace YellowBotMenu
                 },
                 new FeatureItem
                 {
+                    Id = "bot_legged_6bot_mech",
+                    Title = "Puppet: 6-Bot Mech Armor",
+                    Category = "Legs",
+                    Initial = "M",
+                    IsToggle = true,
+                    IsOn = () => bridge != null && bridge.PuppetMechMode,
+                    StatusText = () => (bridge != null && bridge.PuppetMechMode)
+                        ? "ON · 6-bot mech armor on Legged Puppet (Idea: v30n666_alt2)"
+                        : "OFF · Add 6-bot mech armor to Legged Puppet (Idea: v30n666_alt2)",
+                    OnPrimary = () =>
+                    {
+                        if (bridge == null) return;
+                        bridge.PuppetMechMode = !bridge.PuppetMechMode;
+                        if (bridge.PuppetMechMode)
+                        {
+                            if (BananaLegsWalkSim.IsFirstPerson)
+                                BananaLegsWalkSim.SetFirstPersonViewPublic(false);
+                            if (bridge.Mode != 124 || bridge.CopyMovement || bridge.FreezeBots)
+                            {
+                                bridge.TargetMode = 0;
+                                bridge.FormationControlMode = 0;
+                                SetMode(124);
+                            }
+                        }
+                        SaveAllConfig();
+                        bridge.PushStateImmediate();
+                        console?.ShowToast(bridge.PuppetMechMode ? "Puppet 6-Bot Mech: ON (6 bots)" : "Puppet 6-Bot Mech: OFF", 1.8f);
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "bot_puppet_camera_view",
+                    Title = "Puppet / WalkSim 1st Person (V)",
+                    Category = "Legs",
+                    Initial = "V",
+                    IsToggle = true,
+                    IsOn = () => BananaLegsWalkSim.IsFirstPerson,
+                    StatusText = () => BananaLegsWalkSim.IsFirstPerson
+                        ? "1st Person · Press V or click for 3rd Person"
+                        : "3rd Person · Press V or click for 1st Person",
+                    OnPrimary = () =>
+                    {
+                        BananaLegsWalkSim.SetFirstPersonViewPublic(!BananaLegsWalkSim.IsFirstPerson);
+                        console?.ShowToast(BananaLegsWalkSim.IsFirstPerson ? "Camera: 1st Person" : "Camera: 3rd Person", 1.5f);
+                    },
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
                     Id = "bot_creature_snake",
                     Title = "Snake Mode (L)",
                     Category = "Legs",
@@ -4231,6 +4290,62 @@ namespace YellowBotMenu
                         ? $"Hold Space to flap & glide · Toggle: {BananaKeybinds.GetDisplayLabel(BindAction.WalkSimBird)}"
                         : $"Flapping wings & gentle glide flight · Key: {BananaKeybinds.GetDisplayLabel(BindAction.WalkSimBird)}",
                     OnPrimary = () => BananaLegsWalkSim.ToggleBirdMode(console),
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "bot_legged_punchable",
+                    Title = "Legged Punchable Ragdoll (2-Bot)",
+                    Category = "Legs",
+                    Initial = "P",
+                    IsToggle = true,
+                    IsOn = () => bridge != null && bridge.Mode == 125 && !bridge.CopyMovement && !bridge.FreezeBots,
+                    StatusText = () => "Punch any 2-bot legged gorilla to launch as tumbling ragdoll",
+                    OnPrimary = () => SetMode(bridge.Mode == 125 ? 0 : 125),
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "bot_legged_beatdown",
+                    Title = "Legged Punch Beatdown (2-Bot)",
+                    Category = "Legs",
+                    Initial = "H",
+                    IsToggle = true,
+                    IsOn = () => bridge != null && bridge.Mode == 126 && !bridge.CopyMovement && !bridge.FreezeBots,
+                    StatusText = () => "2-bot attacker winds up haymakers launching rival into ragdoll",
+                    OnPrimary = () => SetMode(bridge.Mode == 126 ? 0 : 126),
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "bot_tall_spider",
+                    Title = "Tall Spider (2-Bot)",
+                    Category = "Legs",
+                    Initial = "T",
+                    IsToggle = true,
+                    IsOn = () => bridge != null && bridge.Mode == 130 && !bridge.CopyMovement && !bridge.FreezeBots,
+                    StatusText = () => "Towering lanky stilt spider stalking target",
+                    OnPrimary = () => SetMode(bridge.Mode == 130 ? 0 : 130),
+                    CanFavorite = true
+                },
+                new FeatureItem
+                {
+                    Id = "bot_legged_puppet_punchable",
+                    Title = "Punchable Ragdoll on Legged Puppet",
+                    Category = "Legs",
+                    Initial = "R",
+                    IsToggle = true,
+                    IsOn = () => bridge != null && bridge.LeggedPunchable,
+                    StatusText = () => (bridge != null && bridge.LeggedPunchable)
+                        ? "ON: Players can punch your Mode 124 Legged Puppet into ragdoll"
+                        : "OFF: Mode 124 Legged Puppet ignores punches",
+                    OnPrimary = () =>
+                    {
+                        if (bridge == null) return;
+                        bridge.LeggedPunchable = !bridge.LeggedPunchable;
+                        bridge.PushStateImmediate();
+                        console?.ShowToast(bridge.LeggedPunchable ? "Puppet Punch Ragdoll: ON" : "Puppet Punch Ragdoll: OFF", 1.8f);
+                    },
                     CanFavorite = true
                 },
                 new FeatureItem

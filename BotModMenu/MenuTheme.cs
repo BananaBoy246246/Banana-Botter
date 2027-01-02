@@ -554,6 +554,7 @@ namespace YellowBotMenu
         public float LegKneeBend = 0.00f;
         public float MainRigSyncBufferMs = 0f;
         public bool NemesisPuppetRide = false;
+        public bool PuppetMechMode = false;
         public float TagAuraRadius = 4.5f;
         public bool TagNeverMe = true;
         public string HoloBannerText = "";

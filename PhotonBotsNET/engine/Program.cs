@@ -11485,6 +11485,403 @@ public static class Program
                 Console.WriteLine($"[PASS] Local AI Mode (fast model pick, Ollama payload, spatial context & reply='{ans106}') verified.");
             }
 
+            // Selftest #107: Combat, Ragdoll, Weapon & Formation Modes (125..136)
+            {
+                static bool IsFiniteV3(V3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
+                static bool IsFiniteQ4(Q4 q) => float.IsFinite(q.x) && float.IsFinite(q.y) && float.IsFinite(q.z) && float.IsFinite(q.w);
+
+                for (int m = 125; m <= 136; m++)
+                {
+                    if (!BotFormationCoordinator.IsFormationMode(m))
+                        throw new Exception($"Selftest #107: IsFormationMode({m}) returned false");
+                }
+
+                var bots107 = new List<Bot>();
+                for (int i = 0; i < 6; i++) bots107.Add(new Bot { Slot = i });
+
+                var coord107 = new BotFormationCoordinator();
+                var anchor107 = new V3(0f, 1.0f, 0f);
+                var fwd107 = new V3(0f, 0f, 1f);
+                double t107 = 100.0;
+
+                // Mode 125: Legged Punchable Ragdoll launch + welded pair check
+                var st125 = new BotState
+                {
+                    mode = 125,
+                    pos = anchor107,
+                    forward = fwd107,
+                    poseValid = true,
+                    bodyPos = anchor107,
+                    bodyRot = RigMath.Identity,
+                    rHandPos = new V3(0f, 0.1f, 0.8f),
+                    rHandRot = RigMath.Identity,
+                    lHandPos = new V3(-0.3f, -0.2f, 0.3f),
+                    lHandRot = RigMath.Identity
+                };
+                for (int f = 0; f < 6; f++)
+                    coord107.Update(bots107, st125, anchor107, fwd107, t107 += 0.03, 0.03f, requireJoined: false);
+                coord107.TryGetPose(0, out var preTop);
+                float baseTopY = preTop.Pos.y;
+
+                // Swing local right hand straight through pair 0 torso rapidly
+                st125.rHandPos = new V3(preTop.Pos.x - 0.15f, preTop.Pos.y - anchor107.y, preTop.Pos.z - 0.25f);
+                coord107.Update(bots107, st125, anchor107, fwd107, t107 += 0.03, 0.03f, requireJoined: false);
+                st125.rHandPos = new V3(preTop.Pos.x + 0.10f, preTop.Pos.y - anchor107.y, preTop.Pos.z + 0.35f);
+                coord107.Update(bots107, st125, anchor107, fwd107, t107 += 0.03, 0.03f, requireJoined: false);
+
+                float peakTopY = baseTopY;
+                for (int f = 0; f < 25; f++)
+                {
+                    coord107.Update(bots107, st125, anchor107, fwd107, t107 += 0.03, 0.03f, requireJoined: false);
+                    if (!coord107.TryGetPose(0, out var pTop) || !coord107.TryGetPose(1, out var pLow) || !pTop.Valid || !pLow.Valid)
+                        throw new Exception("Selftest #107: Mode 125 missing pair pose");
+                    if (!IsFiniteV3(pTop.Pos) || !IsFiniteQ4(pTop.BodyRot) || !IsFiniteV3(pLow.Pos) || !IsFiniteQ4(pLow.BodyRot))
+                        throw new Exception("Selftest #107: Mode 125 produced non-finite pose");
+                    if (!pLow.IsLowerLimbRole)
+                        throw new Exception("Selftest #107: Mode 125 lower bot missing IsLowerLimbRole");
+                    if (pTop.Pos.y > peakTopY) peakTopY = pTop.Pos.y;
+                    float dx = pTop.Pos.x - pLow.Pos.x, dy = pTop.Pos.y - pLow.Pos.y, dz = pTop.Pos.z - pLow.Pos.z;
+                    float weldDist = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                    if (weldDist > 0.85f)
+                        throw new Exception($"Selftest #107: Mode 125 pair weld drifted ({weldDist:F2}m)");
+                }
+                if (peakTopY < baseTopY + 0.4f)
+                    throw new Exception($"Selftest #107: Mode 125 punch did not launch ragdoll (base={baseTopY:F2}, peak={peakTopY:F2})");
+
+                // Mode 127 (Bot Cannon) & 128 (Bot Gatling Gun) projectile travel check
+                foreach (int wMode in new[] { 127, 128 })
+                {
+                    coord107.Reset();
+                    var stW = new BotState { mode = wMode, pos = anchor107, forward = fwd107, poseValid = true, bodyPos = anchor107, bodyRot = RigMath.Identity, rHandPos = new V3(0.3f, 0.1f, 0.5f), rHandRot = RigMath.Identity };
+                    double maxProjDist = 0.0;
+                    for (int f = 0; f < 30; f++)
+                    {
+                        coord107.Update(bots107, stW, anchor107, fwd107, t107 += 0.04, 0.04f, requireJoined: false);
+                        for (int i = 0; i < bots107.Count; i++)
+                        {
+                            if (!coord107.TryGetPose(i, out var wp) || !wp.Valid || !IsFiniteV3(wp.Pos) || !IsFiniteQ4(wp.BodyRot))
+                                throw new Exception($"Selftest #107: Mode {wMode} invalid pose on slot {i}");
+                            double d = Math.Sqrt(wp.Pos.x * wp.Pos.x + wp.Pos.z * wp.Pos.z);
+                            if (d > maxProjDist) maxProjDist = d;
+                        }
+                    }
+                    if (maxProjDist < 2.0)
+                        throw new Exception($"Selftest #107: Mode {wMode} projectiles did not travel downrange (maxDist={maxProjDist:F2})");
+                }
+
+                // Mode 129: Bot Fling super-impulse check
+                coord107.Reset();
+                var st129 = new BotState { mode = 129, pos = anchor107, forward = fwd107, poseValid = true, bodyPos = anchor107, bodyRot = RigMath.Identity, rHandPos = new V3(0f, 0.1f, 0.8f), rHandRot = RigMath.Identity };
+                for (int f = 0; f < 4; f++) coord107.Update(bots107, st129, anchor107, fwd107, t107 += 0.03, 0.03f, requireJoined: false);
+                coord107.TryGetPose(0, out var flingHome);
+                st129.rHandPos = new V3(flingHome.Pos.x, flingHome.Pos.y - anchor107.y, flingHome.Pos.z - 0.25f);
+                coord107.Update(bots107, st129, anchor107, fwd107, t107 += 0.03, 0.03f, requireJoined: false);
+                st129.rHandPos = new V3(flingHome.Pos.x, flingHome.Pos.y - anchor107.y, flingHome.Pos.z + 0.45f);
+                coord107.Update(bots107, st129, anchor107, fwd107, t107 += 0.03, 0.03f, requireJoined: false);
+                float maxFlingDisp = 0f;
+                for (int f = 0; f < 20; f++)
+                {
+                    coord107.Update(bots107, st129, anchor107, fwd107, t107 += 0.03, 0.03f, requireJoined: false);
+                    coord107.TryGetPose(0, out var fp);
+                    float dx = fp.Pos.x - flingHome.Pos.x, dy = fp.Pos.y - flingHome.Pos.y, dz = fp.Pos.z - flingHome.Pos.z;
+                    float disp = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                    if (disp > maxFlingDisp) maxFlingDisp = disp;
+                }
+                if (maxFlingDisp < 1.5f)
+                    throw new Exception($"Selftest #107: Mode 129 fling displacement too low ({maxFlingDisp:F2}m)");
+
+                // Remaining modes: 126, 130, 131, 132, 133, 134, 135, 136
+                foreach (int m in new[] { 126, 130, 131, 132, 133, 134, 135, 136 })
+                {
+                    coord107.Reset();
+                    var stM = new BotState { mode = m, pos = anchor107, forward = fwd107, radius = 3, orbitSpeed = 4, poseValid = true, bodyPos = anchor107, bodyRot = RigMath.Identity, rHandPos = new V3(0.3f, 0.1f, 0.5f), rHandRot = RigMath.Identity };
+                    for (int f = 0; f < 15; f++)
+                        coord107.Update(bots107, stM, anchor107, fwd107, t107 += 0.04, 0.04f, requireJoined: false);
+                    for (int i = 0; i < bots107.Count; i++)
+                    {
+                        if (!coord107.TryGetPose(i, out var mp) || !mp.Valid || !IsFiniteV3(mp.Pos) || !IsFiniteQ4(mp.BodyRot))
+                            throw new Exception($"Selftest #107: Mode {m} invalid pose on slot {i}");
+                    }
+                    if ((m == 126 || m == 130) && (!coord107.TryGetPose(1, out var lp) || !lp.IsLowerLimbRole))
+                        throw new Exception($"Selftest #107: Mode {m} lower bot missing IsLowerLimbRole");
+                }
+
+                Console.WriteLine("[PASS] Selftest #107: All 12 combat, ragdoll, weapon & formation modes (125..136) verified.");
+            }
+
+            // Selftest #108: Steam Guard Mobile 2FA "Enter a code instead" flow
+            {
+                if (SteamGuardPrompt.NormalizeSteamGuardCode(" k7x-9p ") != "K7X9P" ||
+                    SteamGuardPrompt.NormalizeSteamGuardCode("  ab c12  ") != "ABC12" ||
+                    SteamGuardPrompt.NormalizeSteamGuardCode("   ") != "" ||
+                    SteamGuardPrompt.NormalizeSteamGuardCode(null) != "")
+                {
+                    throw new Exception("Selftest #108: NormalizeSteamGuardCode failed");
+                }
+
+                // SharedSecret should skip phone push and auto-generate 5-char TOTP
+                var secretAuth = new SteamSession.AutoAuthenticator("JBSWY3DPEHPK3PXP", "botuser", null, allowInteractive: true);
+                if (secretAuth.AcceptDeviceConfirmationAsync().GetAwaiter().GetResult())
+                    throw new Exception("Selftest #108: SharedSecret account should skip device push confirmation");
+                string totpCode = secretAuth.GetDeviceCodeAsync(false).GetAwaiter().GetResult();
+                if (string.IsNullOrEmpty(totpCode) || totpCode.Length != 5)
+                    throw new Exception($"Selftest #108: Expected 5-digit TOTP code, got '{totpCode}'");
+
+                // "Enter a code instead" choice should return false from push and yield normalized code with zero double prompt
+                var codeAuth = new SteamSession.AutoAuthenticator(
+                    "", "mobileuser", null, allowInteractive: true, preferGuardCode: false,
+                    mobilePromptOverride: _ => new SteamGuardMobileChoice(Cancelled: false, UsePushApproval: false, Code: "k7x-9p"));
+                if (codeAuth.AcceptDeviceConfirmationAsync().GetAwaiter().GetResult())
+                    throw new Exception("Selftest #108: 'Enter a code instead' must return false from AcceptDeviceConfirmationAsync");
+                string enteredCode = codeAuth.GetDeviceCodeAsync(false).GetAwaiter().GetResult();
+                if (enteredCode != "K7X9P")
+                    throw new Exception($"Selftest #108: Expected prefilled code 'K7X9P', got '{enteredCode}'");
+
+                // "Approve on Phone" choice should return true to poll push approval
+                var pushAuth = new SteamSession.AutoAuthenticator(
+                    "", "mobileuser", null, allowInteractive: true, preferGuardCode: false,
+                    mobilePromptOverride: _ => new SteamGuardMobileChoice(Cancelled: false, UsePushApproval: true, Code: ""));
+                if (!pushAuth.AcceptDeviceConfirmationAsync().GetAwaiter().GetResult())
+                    throw new Exception("Selftest #108: 'Approve on Phone' must return true");
+
+                // preferGuardCode=true should skip push prompt even without SharedSecret
+                var preferAuth = new SteamSession.AutoAuthenticator("", "mobileuser", null, allowInteractive: true, preferGuardCode: true);
+                if (preferAuth.AcceptDeviceConfirmationAsync().GetAwaiter().GetResult())
+                    throw new Exception("Selftest #108: preferGuardCode=true must skip phone push");
+
+                // Cancel choice must throw OperationCanceledException
+                var cancelAuth = new SteamSession.AutoAuthenticator(
+                    "", "mobileuser", null, allowInteractive: true, preferGuardCode: false,
+                    mobilePromptOverride: _ => new SteamGuardMobileChoice(Cancelled: true, UsePushApproval: false, Code: ""));
+                bool cancelledThrew = false;
+                try { _ = cancelAuth.AcceptDeviceConfirmationAsync().GetAwaiter().GetResult(); }
+                catch (OperationCanceledException) { cancelledThrew = true; }
+                if (!cancelledThrew)
+                    throw new Exception("Selftest #108: Cancel choice must throw OperationCanceledException");
+
+                Console.WriteLine("[PASS] Selftest #108: Steam Guard Mobile 2FA 'Enter a code instead' flow verified.");
+            }
+
+            // Selftest #109: Mode 137 — 6-Bot Legged Mech (Legs Edition)
+            {
+                static bool IsFiniteV3(V3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
+                static bool IsFiniteQ4(Q4 q) => float.IsFinite(q.x) && float.IsFinite(q.y) && float.IsFinite(q.z) && float.IsFinite(q.w);
+                if (!BotFormationCoordinator.IsFormationMode(137))
+                    throw new Exception("Selftest #109: Mode 137 must be registered as a formation mode");
+
+                var coord109 = new BotFormationCoordinator();
+                var bots109 = new List<Bot>();
+                for (int i = 0; i < 6; i++)
+                    bots109.Add(new Bot { Slot = i });
+
+                var anchor109 = new V3(0f, 0.56f, 0f);
+                var fwd109 = new V3(0f, 0f, 1f);
+                double t109 = 100.0;
+
+                // Standing geometry
+                var stStand = new BotState
+                {
+                    mode = 137,
+                    pos = anchor109,
+                    forward = fwd109,
+                    walkSimState = 1,
+                    walkSimSpeed = 0f,
+                    poseValid = false
+                };
+                for (int f = 0; f < 5; f++)
+                    coord109.Update(bots109, stStand, anchor109, fwd109, t109 += 0.03, 0.03f, requireJoined: false);
+
+                var standPoses = new BotFormationPose[6];
+                for (int i = 0; i < 6; i++)
+                {
+                    if (!coord109.TryGetPose(i, out var p) || !p.Valid ||
+                        !IsFiniteV3(p.Pos) || !IsFiniteQ4(p.BodyRot) || !IsFiniteQ4(p.HeadRot) ||
+                        !IsFiniteV3(p.LHandPos) || !IsFiniteV3(p.RHandPos))
+                        throw new Exception($"Selftest #109: Invalid standing pose on slot {i}");
+                    standPoses[i] = p;
+                }
+
+                if (!(standPoses[0].Pos.y > standPoses[1].Pos.y && standPoses[1].Pos.y > standPoses[4].Pos.y))
+                    throw new Exception($"Selftest #109: Hierarchy broken (Bot0.y={standPoses[0].Pos.y:F2}, Bot1.y={standPoses[1].Pos.y:F2}, Bot4.y={standPoses[4].Pos.y:F2})");
+                if (!(standPoses[2].Pos.x < 0f && standPoses[3].Pos.x > 0f))
+                    throw new Exception($"Selftest #109: Shoulders not symmetric (Bot2.x={standPoses[2].Pos.x:F2}, Bot3.x={standPoses[3].Pos.x:F2})");
+                if (!(standPoses[4].Pos.x < 0f && standPoses[5].Pos.x > 0f))
+                    throw new Exception($"Selftest #109: Boots not symmetric (Bot4.x={standPoses[4].Pos.x:F2}, Bot5.x={standPoses[5].Pos.x:F2})");
+                if (!(standPoses[4].LHandPos.y > 0.35f && standPoses[4].RHandPos.y > 0.35f &&
+                      standPoses[5].LHandPos.y > 0.35f && standPoses[5].RHandPos.y > 0.35f))
+                    throw new Exception($"Selftest #109: Boot arms must reach upward into pelvis (L4={standPoses[4].LHandPos.y:F2}, R4={standPoses[4].RHandPos.y:F2}, L5={standPoses[5].LHandPos.y:F2}, R5={standPoses[5].RHandPos.y:F2})");
+
+                // Alternating walk stride
+                var stWalk = new BotState
+                {
+                    mode = 137,
+                    pos = anchor109,
+                    forward = fwd109,
+                    walkSimState = 2,
+                    walkSimSpeed = 1.0f,
+                    poseValid = false
+                };
+                float maxBootDiff = 0f;
+                for (int f = 0; f < 25; f++)
+                {
+                    coord109.Update(bots109, stWalk, anchor109, fwd109, t109 += 0.04, 0.04f, requireJoined: false);
+                    coord109.TryGetPose(4, out var b4);
+                    coord109.TryGetPose(5, out var b5);
+                    if (!IsFiniteV3(b4.Pos) || !IsFiniteV3(b5.Pos))
+                        throw new Exception("Selftest #109: Non-finite boot position while walking");
+                    float zDiff = Math.Abs(b4.Pos.z - b5.Pos.z);
+                    if (zDiff > maxBootDiff) maxBootDiff = zDiff;
+                }
+                if (maxBootDiff < 0.12f)
+                    throw new Exception($"Selftest #109: Alternating boot stride too small ({maxBootDiff:F3}m)");
+
+                // Crouch drop
+                var stCrouch = new BotState
+                {
+                    mode = 137,
+                    pos = anchor109,
+                    forward = fwd109,
+                    walkSimState = 4,
+                    walkSimSpeed = 0f,
+                    walkSimCrouchBlend = 1.0f,
+                    poseValid = false
+                };
+                coord109.Update(bots109, stCrouch, anchor109, fwd109, t109 += 0.04, 0.04f, requireJoined: false);
+                coord109.TryGetPose(0, out var c0);
+                coord109.TryGetPose(1, out var c1);
+                if (!(c0.Pos.y < standPoses[0].Pos.y - 0.20f && c1.Pos.y < standPoses[1].Pos.y - 0.15f))
+                    throw new Exception($"Selftest #109: Crouch drop failed (stand0={standPoses[0].Pos.y:F2} -> crouch0={c0.Pos.y:F2}, stand1={standPoses[1].Pos.y:F2} -> crouch1={c1.Pos.y:F2})");
+
+                Console.WriteLine($"[PASS] Selftest #109: Mode 137 6-Bot Legged Mech verified (stride={maxBootDiff:F2}m, crouchDrop={standPoses[0].Pos.y - c0.Pos.y:F2}m).");
+            }
+
+            // Selftest #110: Mode 124 Puppet + puppetMech 6-Bot Mech addition
+            {
+                static bool IsFiniteV3(V3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
+                static bool IsFiniteQ4(Q4 q) => float.IsFinite(q.x) && float.IsFinite(q.y) && float.IsFinite(q.z) && float.IsFinite(q.w);
+
+                var coord110 = new BotFormationCoordinator();
+                var bots110 = new List<Bot>();
+                for (int i = 0; i < 6; i++)
+                    bots110.Add(new Bot { Slot = i });
+
+                var anchor110 = new V3(0f, 1.18f, 0f);
+                var fwd110 = new V3(0f, 0f, 1f);
+                double t110 = 200.0;
+
+                // Standing Puppet + Mech
+                var stStand = new BotState
+                {
+                    mode = 124,
+                    puppetMech = true,
+                    pos = anchor110,
+                    forward = fwd110,
+                    hasLiveGroundY = true,
+                    liveGroundY = 0f,
+                    walkSimState = 1,
+                    walkSimSpeed = 0f
+                };
+                coord110.Update(bots110, stStand, anchor110, fwd110, t110 += 0.03, 0.03f, requireJoined: false);
+
+                var sp = new BotFormationPose[6];
+                for (int i = 0; i < 6; i++)
+                {
+                    if (!coord110.TryGetPose(i, out var p) || !p.Valid ||
+                        !IsFiniteV3(p.Pos) || !IsFiniteQ4(p.BodyRot) || !IsFiniteQ4(p.HeadRot) ||
+                        !IsFiniteV3(p.LHandPos) || !IsFiniteV3(p.RHandPos))
+                        throw new Exception($"Selftest #110: Invalid Puppet+Mech standing pose on slot {i}");
+                    sp[i] = p;
+                }
+
+                if (!(sp[0].Pos.y > sp[1].Pos.y && sp[1].Pos.y > sp[4].Pos.y))
+                    throw new Exception($"Selftest #110: Hierarchy broken (Bot0.y={sp[0].Pos.y:F2}, Bot1.y={sp[1].Pos.y:F2}, Bot4.y={sp[4].Pos.y:F2})");
+                if (!(sp[2].Pos.x < sp[0].Pos.x && sp[3].Pos.x > sp[0].Pos.x))
+                    throw new Exception($"Selftest #110: Shoulders not symmetric around Bot0 (Bot0.x={sp[0].Pos.x:F2}, Bot2.x={sp[2].Pos.x:F2}, Bot3.x={sp[3].Pos.x:F2})");
+                if (!(sp[4].Pos.x < sp[0].Pos.x && sp[5].Pos.x > sp[0].Pos.x))
+                    throw new Exception($"Selftest #110: Boots not symmetric around Bot0 (Bot0.x={sp[0].Pos.x:F2}, Bot4.x={sp[4].Pos.x:F2}, Bot5.x={sp[5].Pos.x:F2})");
+                if (!(sp[4].LHandPos.y > 0.35f && sp[4].RHandPos.y > 0.35f &&
+                      sp[5].LHandPos.y > 0.35f && sp[5].RHandPos.y > 0.35f))
+                    throw new Exception($"Selftest #110: Boot arms must reach upward into pelvis (L4={sp[4].LHandPos.y:F2}, R4={sp[4].RHandPos.y:F2}, L5={sp[5].LHandPos.y:F2}, R5={sp[5].RHandPos.y:F2})");
+                if (!(Math.Abs(sp[0].LHandPos.x) < 0.35f && Math.Abs(sp[0].RHandPos.x) < 0.35f && sp[0].LHandPos.y < -0.35f))
+                    throw new Exception($"Selftest #110: Bot0 waist-armor arms must stay tight beside Bot1 (L0=({sp[0].LHandPos.x:F2},{sp[0].LHandPos.y:F2}), R0=({sp[0].RHandPos.x:F2},{sp[0].RHandPos.y:F2}))");
+
+                // Walking Puppet + Mech (advancing walkSimPhase drives Mode 124 lower feet -> mech boots)
+                float maxBootDiff = 0f;
+                for (int f = 0; f < 24; f++)
+                {
+                    var stWalk = new BotState
+                    {
+                        mode = 124,
+                        puppetMech = true,
+                        pos = anchor110,
+                        forward = fwd110,
+                        hasLiveGroundY = true,
+                        liveGroundY = 0f,
+                        walkSimState = 2,
+                        walkSimSpeed = 1.0f,
+                        walkSimPhase = (f * 0.08f) % 1.0f,
+                        walkSimDirZ = 1.0f
+                    };
+                    coord110.Update(bots110, stWalk, anchor110, fwd110, t110 += 0.04, 0.04f, requireJoined: false);
+                    coord110.TryGetPose(4, out var b4);
+                    coord110.TryGetPose(5, out var b5);
+                    if (!IsFiniteV3(b4.Pos) || !IsFiniteV3(b5.Pos))
+                        throw new Exception("Selftest #110: Non-finite boot pos while walking");
+                    float zDiff = Math.Abs(b4.Pos.z - b5.Pos.z);
+                    if (zDiff > maxBootDiff) maxBootDiff = zDiff;
+                }
+                if (maxBootDiff < 0.10f)
+                    throw new Exception($"Selftest #110: Puppet+Mech live boot stride too small ({maxBootDiff:F3}m)");
+
+                // Crouch Puppet + Mech
+                var stCrouch = new BotState
+                {
+                    mode = 124,
+                    puppetMech = true,
+                    pos = anchor110,
+                    forward = fwd110,
+                    hasLiveGroundY = true,
+                    liveGroundY = 0f,
+                    walkSimState = 4,
+                    walkSimSpeed = 0f,
+                    walkSimCrouchBlend = 1.0f
+                };
+                coord110.Update(bots110, stCrouch, anchor110, fwd110, t110 += 0.04, 0.04f, requireJoined: false);
+                coord110.TryGetPose(0, out var c0);
+                coord110.TryGetPose(2, out var c2);
+                coord110.TryGetPose(3, out var c3);
+                float crouchDrop = sp[0].Pos.y - c0.Pos.y;
+                if (crouchDrop < 0.18f)
+                    throw new Exception($"Selftest #110: Puppet+Mech crouch drop too small ({crouchDrop:F2}m)");
+                V3 cLOff = RigMath.Rotate(RigMath.Normalize(c2.BodyRot), c2.LHandPos);
+                V3 cROff = RigMath.Rotate(RigMath.Normalize(c3.BodyRot), c3.RHandPos);
+                V3 cLWorld = new(c2.Pos.x + cLOff.x, c2.Pos.y + cLOff.y, c2.Pos.z + cLOff.z);
+                V3 cRWorld = new(c3.Pos.x + cROff.x, c3.Pos.y + cROff.y, c3.Pos.z + cROff.z);
+                if (!(cLWorld.y < c2.Pos.y - 0.25f && cLWorld.y > 0.20f && cLWorld.x < c2.Pos.x - 0.15f &&
+                      cRWorld.y < c3.Pos.y - 0.25f && cRWorld.y > 0.20f && cRWorld.x > c3.Pos.x + 0.15f))
+                    throw new Exception($"Selftest #110: Crouch outer claws distorted (c2={c2.Pos.x:F2},{c2.Pos.y:F2} cL={cLWorld.x:F2},{cLWorld.y:F2} | c3={c3.Pos.x:F2},{c3.Pos.y:F2} cR={cRWorld.x:F2},{cRWorld.y:F2})");
+
+                // Toggle OFF reverts cleanly to normal 2-bot Puppet pairs (Bot0..Bot1 stacked, Bot2..Bot3 offset laterally beside pair 0)
+                var stOff = new BotState
+                {
+                    mode = 124,
+                    puppetMech = false,
+                    pos = anchor110,
+                    forward = fwd110,
+                    hasLiveGroundY = true,
+                    liveGroundY = 0f,
+                    walkSimState = 1
+                };
+                coord110.Update(bots110, stOff, anchor110, fwd110, t110 += 0.04, 0.04f, requireJoined: false);
+                coord110.TryGetPose(0, out var o0);
+                coord110.TryGetPose(2, out var o2);
+                coord110.TryGetPose(4, out var o4);
+                if (!(o0.Pos.y < 1.35f && Math.Abs(o2.Pos.x - o0.Pos.x) > 1.0f && Math.Abs(o4.Pos.x - o2.Pos.x) > 0.8f))
+                    throw new Exception($"Selftest #110: Disabling puppetMech did not revert to normal Mode 124 pairs (o0=({o0.Pos.x:F2},{o0.Pos.y:F2}), o2.x={o2.Pos.x:F2}, o4.x={o4.Pos.x:F2})");
+
+                Console.WriteLine($"[PASS] Selftest #110: Mode 124 Puppet + 6-Bot Mech addition verified (stride={maxBootDiff:F2}m, crouchDrop={crouchDrop:F2}m, revertOK=true).");
+            }
+
             Console.WriteLine("ALL SELFTESTS PASSED.");
             return 0;
         }

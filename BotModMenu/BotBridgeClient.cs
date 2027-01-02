@@ -1027,6 +1027,8 @@ namespace YellowBotMenu
         public bool EmoteAudio = true;
         public bool ConcertAnchorActive = false;
         public bool LeggedEmotesAnchorAtSpawn = false;
+        public bool LeggedPunchable = false;
+        public bool PuppetMechMode = false;
         public Vector3 ConcertAnchorPos = Vector3.zero;
         public float ConcertAnchorYaw = 0f;
         public float ConcertAnchorGroundY = 0f;
@@ -1540,6 +1542,28 @@ namespace YellowBotMenu
                     }
                 }
                 return 0;
+            }
+        }
+
+        public int GetFirstActiveBotActorNumber()
+        {
+            lock (telemetryLock)
+            {
+                if (lastBotActors == null || lastBotActors.Length == 0) return 0;
+                int bestSlot = int.MaxValue;
+                int bestActor = 0;
+                for (int i = 0; i < lastBotActors.Length; i++)
+                {
+                    int a = lastBotActors[i];
+                    if (a <= 0) continue;
+                    int sl = (lastBotSlots != null && i < lastBotSlots.Length) ? lastBotSlots[i] : i;
+                    if (sl < bestSlot)
+                    {
+                        bestSlot = sl;
+                        bestActor = a;
+                    }
+                }
+                return bestActor;
             }
         }
 
@@ -5814,6 +5838,7 @@ namespace YellowBotMenu
             BananaLegsWalkSim.MainRigSyncBufferMs = Mathf.Clamp(cfg.MainRigSyncBufferMs, 0f, 50f);
             // Always launch on the user's real main rig in Stump; never strand a launch pre-parked before spawn.
             NemesisPuppetRide = false;
+            PuppetMechMode = cfg.PuppetMechMode;
             TagAuraRadius = Mathf.Clamp(cfg.TagAuraRadius <= 0f ? 4.5f : cfg.TagAuraRadius, 1.5f, 10f);
             TagNeverMe = cfg.TagNeverMe;
             CustomFormationOffsets = cfg.CustomFormationOffsets != null ? new List<Vector3>(cfg.CustomFormationOffsets) : new List<Vector3>();
@@ -6175,6 +6200,7 @@ namespace YellowBotMenu
             cfg.LegKneeBend = Mathf.Clamp(BananaLegsWalkSim.LegKneeBend, 0.00f, 0.16f);
             cfg.MainRigSyncBufferMs = Mathf.Clamp(BananaLegsWalkSim.MainRigSyncBufferMs, 0f, 50f);
             cfg.NemesisPuppetRide = false;
+            cfg.PuppetMechMode = PuppetMechMode;
             cfg.TagAuraRadius = Mathf.Clamp(TagAuraRadius, 1.5f, 10f);
             cfg.TagNeverMe = TagNeverMe;
             cfg.CustomFormationOffsets = CustomFormationOffsets != null ? new List<Vector3>(CustomFormationOffsets) : new List<Vector3>();
@@ -8880,14 +8906,14 @@ namespace YellowBotMenu
 
             if ((!Summoned && EngineJoinedCount <= 0) || ConnectedClientCount == 0) return;
 
-            bool legZeroDelay = (Mode == 120 || EngineMode == 120 || BananaLegsWalkSim.BotLegsModeRequested || ((Mode == 124 || EngineMode == 124) && (NemesisPuppetRide || BananaLegsWalkSim.IsPuppetWalkSimActive || QuestFullBodyTracker.Enabled))) && !CopyMovement && !FreezeBots;
-            float fastPushThreshold = ((Mode == 124 || EngineMode == 124) && (NemesisPuppetRide || BananaLegsWalkSim.IsPuppetWalkSimActive)) ? 0.016f : 0.035f;
+            bool legZeroDelay = (Mode == 120 || EngineMode == 120 || Mode == 137 || EngineMode == 137 || BananaLegsWalkSim.BotLegsModeRequested || ((Mode == 124 || EngineMode == 124) && (NemesisPuppetRide || BananaLegsWalkSim.IsPuppetWalkSimActive || QuestFullBodyTracker.Enabled))) && !CopyMovement && !FreezeBots;
+            float fastPushThreshold = (((Mode == 124 || EngineMode == 124) && (NemesisPuppetRide || BananaLegsWalkSim.IsPuppetWalkSimActive)) || Mode == 137 || EngineMode == 137) ? 0.016f : 0.035f;
             if (legZeroDelay && (Time.realtimeSinceStartup - lastFastLegPushAt) >= fastPushThreshold)
             {
                 try { PushLegStatePostTick(networkSyncTick: false); } catch { }
             }
             if (Time.realtimeSinceStartup < nextSendTime) return;
-            bool highRate = legZeroDelay || anyBotPhysics || physicsProxies.Count > 0 || (CopyMovement && CopyDelaySeconds <= 0.05f) || GrabMode != 0 || Mode == 102 || Mode == 109 || Mode == 121 || Mode == 123 || Mode == 124 || RigRecMode != 0;
+            bool highRate = legZeroDelay || anyBotPhysics || physicsProxies.Count > 0 || (CopyMovement && CopyDelaySeconds <= 0.05f) || GrabMode != 0 || Mode == 102 || Mode == 109 || Mode == 121 || Mode == 123 || Mode == 124 || Mode == 137 || RigRecMode != 0;
             int targetHz = config != null ? config.GetBotUpdateRateHz() : 60;
             float streamHz = legZeroDelay
                 ? 30f
@@ -8915,7 +8941,7 @@ namespace YellowBotMenu
         internal void PushLegStatePostTick(bool networkSyncTick = false)
         {
             if (ConnectedClientCount == 0 || (!Summoned && EngineJoinedCount <= 0)) return;
-            if (!((Mode == 120 || Mode == 124 || EngineMode == 120 || EngineMode == 124 || BananaLegsWalkSim.BotLegsModeRequested) && !CopyMovement && !FreezeBots)) return;
+            if (!((Mode == 120 || Mode == 124 || Mode == 137 || EngineMode == 120 || EngineMode == 124 || EngineMode == 137 || BananaLegsWalkSim.BotLegsModeRequested) && !CopyMovement && !FreezeBots)) return;
             VRRig rig = VRRig.LocalRig;
             if (rig == null) return;
 
@@ -8928,7 +8954,7 @@ namespace YellowBotMenu
             }
             else
             {
-                float minPushInterval = (Mode == 124 && (NemesisPuppetRide || puppetWs)) ? 0.014f : 0.030f;
+                float minPushInterval = ((Mode == 124 && (NemesisPuppetRide || puppetWs)) || Mode == 137) ? 0.014f : 0.030f;
                 if (now - lastFastLegPushAt < minPushInterval) return;
             }
 
@@ -9046,6 +9072,7 @@ namespace YellowBotMenu
                 BananaLegsWalkSim.LegKneeBend,
                 NemesisPuppetRide ? 1 : 0,
                 puppetWs ? 1 : 0);
+            line += PuppetMechMode ? ",\"pm\":1" : ",\"pm\":0";
             if (BananaLegsWalkSim.HasSpiderSurfaceData &&
                 BananaLegsWalkSim.CurrentAnimState == BananaLegsWalkSim.WalkSimAnimState.Spider)
             {
@@ -9551,6 +9578,8 @@ namespace YellowBotMenu
                 concertAnchorGroundY = ConcertAnchorGroundY,
                 concertAnchorSeq = ConcertAnchorSeq,
                 leggedEmotesAtSpawn = LeggedEmotesAnchorAtSpawn,
+                leggedPunchable = LeggedPunchable,
+                puppetMech = PuppetMechMode,
                 emoteVolume = Mathf.Clamp(EmoteVolume, 1, 10),
                 micVolume = 10,
                 visualizer = VisualizerMode > 0 ? VisualizerMode : (VisualizerEnabled ? 1 : 0),
@@ -12303,6 +12332,8 @@ namespace YellowBotMenu
             public float concertAnchorGroundY;
             public int concertAnchorSeq;
             public bool leggedEmotesAtSpawn;
+            public bool leggedPunchable;
+            public bool puppetMech;
             public int visualizer, visualizerStrength;
             public float micLevel;
             public int serializationRate;
